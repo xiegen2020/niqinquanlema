@@ -83,9 +83,9 @@ Skill 摘要结果、限制和下一步建议
 
 ### 5.1 输入与素材盘点
 
-`inventory` 负责递归遍历、相对路径规范化、MIME 推断、大小和 SHA-256。首版使用 Python 标准库 `mimetypes` 和明确的素材类型映射；无法可靠判断时使用 `application/octet-stream` 和 `kind=unknown`，不得猜测。
+`inventory` 负责递归遍历、相对路径规范化、MIME 推断、大小和 SHA-256。目录输入的相对路径以扫描根目录为基准；单文件输入使用文件名。首版使用 Python 标准库 `mimetypes` 和明确的素材类型映射；无法可靠判断时使用 `application/octet-stream` 和 `kind=unknown`，不得猜测。
 
-如果输出目录位于输入目录内，遍历必须排除该输出目录。扫描不得写入源文件。
+首版不跟随符号链接，跳过的链接在运行记录中写入 `symlink_skipped` 警告，不将其计为扫描成功。如果输出目录位于输入目录内，遍历必须排除该输出目录。扫描不得写入源文件。
 
 ### 5.2 检测器接口
 
@@ -202,6 +202,7 @@ rights-precheck-output/
         ├── assets.jsonl
         ├── findings.jsonl
         ├── raw/
+        ├── errors.log
         ├── report.md
         └── review-queue.csv
 ```
@@ -232,7 +233,8 @@ python scripts/rights_precheck.py scan PATH [--output OUTPUT] [--context CONTEXT
 - `PATH` 是必须存在的本地文件或目录。
 - `OUTPUT` 默认为当前工作目录下的 `rights-precheck-output/`。
 - `CONTEXT` 是 JSON 文件；省略时业务字段为 `unknown`，外部服务关闭。
-- `--allow-network` 是未来检测器的显式授权；本阶段没有联网实现。
+- `--allow-network` 是未来检测器的命令行授权开关，默认关闭；本阶段没有联网实现。
+- 未来只有命令行包含 `--allow-network` 且使用场景中的 `allow_external_services` 为 `true` 时，才允许调度联网检测器；两项未同时允许时均按未授权处理。
 
 stdout 只输出一份 JSON 摘要，包含 `run_id`、运行目录、运行状态、素材数、发现数、失败数和报告路径。日志写 stderr。输出写失败时允许无法生成报告，但必须向 stderr 给出明确错误并返回非零退出码。
 
@@ -242,7 +244,7 @@ stdout 只输出一份 JSON 摘要，包含 `run_id`、运行目录、运行状�
 
 1. 确认待扫描路径并收集一次全局使用场景。
 2. 将路径解析为绝对路径，安全处理空格和特殊字符。
-3. 调用 CLI，不由模型重写遍历、哈希或缓存逻辑。
+3. 调用 CLI，不由模型重写遍历、哈希或缓存逻辑；只有用户明确允许外部服务时，才同时设置使用场景授权和 `--allow-network`。
 4. 解析 JSON 摘要，读取 `report.md`。
 5. 展示报告位置、主要发现、待补证项目和覆盖限制。
 6. 部分失败时明确说明扫描不完整，不自动重试，不隐藏失败项。
@@ -259,7 +261,7 @@ stdout 只输出一份 JSON 摘要，包含 `run_id`、运行目录、运行状�
 - `completed_with_errors`
 - `failed`
 
-异常中断留下的 `running` 目录不得被视为完整报告。后续读取时应将其标记为中断或失败，不得自动删除。
+异常中断留下的 `running` 目录不得被视为完整报告。报告读取器必须将其显示为“扫描中断”；新扫描必须创建新的 `RUN_ID`，不得续写或自动删除遗留目录。
 
 ### 10.2 退出码
 
