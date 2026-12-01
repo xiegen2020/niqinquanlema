@@ -110,11 +110,21 @@ def _extract_audio_metadata(path: Path, ffmpeg_build: dict[str, Any]) -> dict[st
     return {"tool": "none", "failed": True, "failure_reason": "ffprobe not available and format is not WAV"}
 
 
-def _compute_chromaprint(path: Path, ffmpeg_build: dict[str, Any]) -> dict[str, Any] | None:
+def _compute_chromaprint(
+    path: Path,
+    ffmpeg_build: dict[str, Any],
+    *,
+    network_allowed: bool = False,
+) -> dict[str, Any] | None:
     """Compute local offline Chromaprint fingerprint via fpcalc or ffmpeg --enable-chromaprint."""
     fpcalc = find_executable(["fpcalc"], env_var="RIGHTS_PRECHECK_FPCALC")
     if fpcalc:
-        res = run_cli([fpcalc, "-json", str(path)], timeout_seconds=45.0)
+        sub_env = dict(os.environ)
+        if not network_allowed:
+            sub_env["NO_PROXY"] = "*"
+            for pvar in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+                sub_env.pop(pvar, None)
+        res = run_cli([fpcalc, "-json", str(path)], timeout_seconds=45.0, env=sub_env)
         if not res.timed_out and res.returncode == 0:
             try:
                 data = json.loads(res.stdout)
@@ -343,7 +353,11 @@ class AudioInspectionDetector(Detector):
                 overlap_ms=self.overlap_ms,
             )
             tags = meta.get("tags") or {}
-            chromaprint = _compute_chromaprint(item.absolute_path, build_info)
+            chromaprint = _compute_chromaprint(
+                item.absolute_path,
+                build_info,
+                network_allowed=run_ctx.network_allowed,
+            )
             if chromaprint and chromaprint.get("fingerprint"):
                 fp_index.setdefault(chromaprint["fingerprint"], []).append(asset.path)
 

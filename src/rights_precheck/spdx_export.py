@@ -70,6 +70,31 @@ def _normalize_single_token(token: str, extracted_refs: dict[str, dict[str, str]
     return ref_id
 
 
+_SPDX_TOK_RE = re.compile(r"\(|\)|\bAND\b|\bOR\b|\bWITH\b|[^\s()]+", re.IGNORECASE)
+_SPDX_EXC_RE = re.compile(r"^[A-Za-z0-9.-]+$")
+
+
+def _format_spdx_ast(node: Any, extracted_refs: dict[str, dict[str, str]]) -> str:
+    kind = node[0]
+    if kind == "ATOM":
+        return _normalize_single_token(node[1], extracted_refs)
+    if kind == "WITH":
+        base = _normalize_single_token(node[1], extracted_refs)
+        exc = node[2]
+        if _SPDX_EXC_RE.fullmatch(exc):
+            return f"{base} WITH {exc}"
+        return _normalize_single_token(f"{node[1]} WITH {exc}", extracted_refs)
+    if kind == "AND":
+        parts = []
+        for child in node[1]:
+            text = _format_spdx_ast(child, extracted_refs)
+            parts.append(f"({text})" if child[0] == "OR" else text)
+        return " AND ".join(parts)
+    if kind == "OR":
+        return " OR ".join(_format_spdx_ast(child, extracted_refs) for child in node[1])
+    return "NOASSERTION"
+
+
 def _to_spdx_expression(raw: str | None, extracted_refs: dict[str, dict[str, str]]) -> str:
     if not raw or not raw.strip():
         return "NOASSERTION"
@@ -79,33 +104,17 @@ def _to_spdx_expression(raw: str | None, extracted_refs: dict[str, dict[str, str
     if cleaned.upper() in {"NOASSERTION", "NONE"}:
         return cleaned.upper()
 
-    # Check simple SPDX boolean expressions (tokens joined by AND / OR)
-    parts = re.split(r"(\s+(?:AND|OR)\s+)", cleaned)
-    if len(parts) > 1 and all(
-        (idx % 2 == 1) or bool(part.strip("() "))
-        for idx, part in enumerate(parts)
-    ):
-        rebuilt: list[str] = []
-        valid = True
-        for idx, part in enumerate(parts):
-            if idx % 2 == 1:
-                rebuilt.append(f" {part.strip().upper()} ")
-            else:
-                stripped = part.strip()
-                lead = ""
-                trail = ""
-                while stripped.startswith("("):
-                    lead += "("
-                    stripped = stripped[1:].lstrip()
-                while stripped.endswith(")"):
-                    trail += ")"
-                    stripped = stripped[:-1].rstrip()
-                if not stripped:
-                    valid = False
-                    break
-                rebuilt.append(f"{lead}{_normalize_single_token(stripped, extracted_refs)}{trail}")
-        if valid:
-            return "".join(rebuilt)
+    # Use strict recursive-descent parser to validate balanced parens and operator grammar
+    from .detectors.policy import _SpdxExprParser
+
+    tokens = _SPDX_TOK_RE.findall(cleaned)
+    if tokens and any(t.upper() in {"AND", "OR", "WITH"} or t in {"(", ")"} for t in tokens):
+        try:
+            ast = _SpdxExprParser(tokens).parse()
+            return _format_spdx_ast(ast, extracted_refs)
+        except ValueError:
+            # Unbalanced parens or invalid syntax: wrap raw string safely as a single LicenseRef-*
+            return _normalize_single_token(cleaned, extracted_refs)
 
     return _normalize_single_token(cleaned, extracted_refs)
 

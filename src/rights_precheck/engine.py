@@ -487,14 +487,18 @@ class ScanEngine:
                         findings.extend(expanded)
                         failed_items = [it for it in applicable_items if it.asset.asset_id in failed_ids]
                         ok_items = [it for it in applicable_items if it.asset.asset_id not in failed_ids]
+                        is_skipped = bool(isinstance(evaluated.raw, dict) and evaluated.raw.get("skipped") is True)
                         _mark(ok_items, "checked")
                         _mark(failed_items, "failed")
-                        manifest_record["execution_status"] = (
-                            "completed_with_errors" if (failed_ids or evaluated.errors) else (
-                                "cache_hit" if cache_hit else "completed"
+                        if is_skipped:
+                            manifest_record["execution_status"] = "skipped"
+                        else:
+                            manifest_record["execution_status"] = (
+                                "completed_with_errors" if (failed_ids or evaluated.errors) else (
+                                    "cache_hit" if cache_hit else "completed"
+                                )
                             )
-                        )
-                        actually_run_detectors.append(detector.detector_id)
+                            actually_run_detectors.append(detector.detector_id)
                     except ToolMissingError as exc:
                         manifest_record["execution_status"] = "failed"
                         _mark(applicable_items, "failed")

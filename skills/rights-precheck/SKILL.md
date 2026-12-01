@@ -62,7 +62,7 @@ description: Cross-media copyright and license risk precheck for code repositori
 ]
 ```
 
-> 含 `sha256` 的记录只精确按哈希命中，不会跨内容沿用旧路径授权；若场景要求修改或对外分发原文件，须显式提供 `modification_ok: true` / `redistribution_ok: true`。
+> 含 `sha256` 的记录只精确按哈希命中，不会跨内容沿用旧路径授权；若场景指定了具体 `platforms`/`regions`、修改或对外分发原文件，须显式填写对应字段（全球/全平台可用 `["global"]` / `["all"]`，`CC0-1.0`/`Unlicense` 例外）。
 
 ### 3. 字体白名单 `--font-whitelist font_whitelist.json`（JSON 数组或 `{"fonts": [...]}`）
 
@@ -75,12 +75,14 @@ description: Cross-media copyright and license risk precheck for code repositori
     "source_url": "https://github.com/notofonts/noto-cjk",
     "license": "OFL-1.1",
     "checked_at": "2026-12-01",
-    "commercial_use": true
+    "commercial_use": true,
+    "redistribution_allowed": true,
+    "modification_allowed": true
   }
 ]
 ```
 
-> 需具备具体 `version`、`checked_at`、`source_url`、`license` 及显式 `commercial_use: true`（商用场景）才可判定 `verified_license`。
+> 需具备具体 `version`、`checked_at`、`source_url`、`license` 及对应布尔字段（如 `commercial_use: true`；对外分发/修改场景还需 `redistribution_allowed: true` / `modification_allowed: true`）才可判定 `verified_license`。
 
 ## 工作流程
 

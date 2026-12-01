@@ -343,6 +343,8 @@ class VideoPipelineDetector(Detector):
         raw_videos: list[dict[str, Any]] = []
         raw_subtitles: list[dict[str, Any]] = []
         video_warnings: list[dict[str, Any]] = []
+        failed_asset_ids: list[str] = []
+        video_errors: list[dict[str, Any]] = []
 
         for item in items:
             asset = item.asset
@@ -480,11 +482,13 @@ class VideoPipelineDetector(Detector):
                     )
                     if s_res.timed_out or s_res.returncode != 0 or not tmp_srt.is_file() or tmp_srt.stat().st_size == 0:
                         tmp_srt.unlink(missing_ok=True)
-                        video_warnings.append({
+                        err_msg = f"ffmpeg subtitle export failed (exit {s_res.returncode}): {(s_res.stderr or s_res.stdout).strip()[:200]}"
+                        failed_asset_ids.append(asset.asset_id)
+                        video_errors.append({
                             "code": "subtitle_export_failed",
-                            "detector": self.detector_id,
                             "path": f"{asset.path}#stream:subtitle:{s_idx}",
-                            "message": f"ffmpeg subtitle export failed (exit {s_res.returncode}): {(s_res.stderr or s_res.stdout).strip()[:200]}",
+                            "message": err_msg,
+                            "retryable": True,
                         })
                         continue
                     tmp_srt.replace(srt_out)
@@ -550,7 +554,8 @@ class VideoPipelineDetector(Detector):
             if video_streams:
                 proxy_res = run_cli(
                     [
-                        ffmpeg_bin, "-y", "-v", "error", "-i", str(item.absolute_path),
+                        ffmpeg_bin, "-y", "-v", "error", "-protocol_whitelist", "file,pipe",
+                        "-i", str(item.absolute_path),
                         "-an", "-vf", "scale=480:-2", "-preset", "ultrafast", "-crf", "30",
                         str(proxy_path),
                     ],
@@ -623,8 +628,17 @@ class VideoPipelineDetector(Detector):
             for f_idx, pick in enumerate(chosen_pts):
                 pts_ms = int(pick["pts_ms"])
                 frame_out = video_derived_dir / f"frame_{f_idx:02d}_{pts_ms}ms.png"
-                if not frame_out.is_file():
-                    self._extract_full_res_frame(ffmpeg_bin, item.absolute_path, pts_ms, frame_out)
+                # Always regenerate atomically from original video so tampered derived frames can never be re-accepted
+                extracted_ok = self._extract_full_res_frame(ffmpeg_bin, item.absolute_path, pts_ms, frame_out)
+                if not extracted_ok or not frame_out.is_file():
+                    failed_asset_ids.append(asset.asset_id)
+                    video_errors.append({
+                        "code": "frame_extract_failed",
+                        "path": f"{asset.path}#frame:pts_{pts_ms}ms",
+                        "message": f"ffmpeg failed to extract representative frame at {pts_ms}ms",
+                        "retryable": True,
+                    })
+                    continue
                 if frame_out.is_file():
                     f_cid = "sha256:" + sha256_file(frame_out)
                     f_container = f"frame:pts_{pts_ms}ms"
@@ -739,5 +753,7 @@ class VideoPipelineDetector(Detector):
             },
             findings_by_asset=findings_by_asset,
             derived_assets=derived_assets,
+            failed_asset_ids=sorted(set(failed_asset_ids)),
+            errors=video_errors,
             warnings=video_warnings,
         )

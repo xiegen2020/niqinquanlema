@@ -7,6 +7,7 @@ from html.parser import HTMLParser
 import importlib
 from importlib import metadata as importlib_metadata
 import json
+import os
 from pathlib import Path
 import re
 from typing import TYPE_CHECKING, Any
@@ -634,7 +635,12 @@ def _extract_docx(path: Path, work_dir: Path | None) -> ExtractedArticle:
     return result
 
 
-def _extract_via_docling(path: Path, work_dir: Path | None) -> ExtractedArticle:
+def _extract_via_docling(
+    path: Path,
+    work_dir: Path | None,
+    *,
+    network_allowed: bool = False,
+) -> ExtractedArticle:
     binary = find_executable(["docling"], env_var="RIGHTS_PRECHECK_DOCLING")
     if not binary:
         return ExtractedArticle(
@@ -649,7 +655,20 @@ def _extract_via_docling(path: Path, work_dir: Path | None) -> ExtractedArticle:
     doc_slug = hashlib.sha256(str(path).encode("utf-8")).hexdigest()[:12]
     out_dir = (work_dir / "docling_out" / doc_slug) if work_dir is not None else path.parent
     out_dir.mkdir(parents=True, exist_ok=True)
-    cmd = run_cli([binary, "--to", "md", "--output", str(out_dir), str(path)], cwd=out_dir, timeout_seconds=300.0)
+    sub_env = dict(os.environ)
+    if not network_allowed:
+        sub_env["HF_HUB_OFFLINE"] = "1"
+        sub_env["TRANSFORMERS_OFFLINE"] = "1"
+        sub_env["HF_DATASETS_OFFLINE"] = "1"
+        sub_env["NO_PROXY"] = "*"
+        for proxy_var in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+            sub_env.pop(proxy_var, None)
+    cmd = run_cli(
+        [binary, "--to", "md", "--output", str(out_dir), str(path)],
+        cwd=out_dir,
+        timeout_seconds=300.0,
+        env=sub_env,
+    )
     if cmd.timed_out or cmd.returncode != 0:
         detail = (cmd.stderr or cmd.stdout).strip()[:300]
         return ExtractedArticle(
@@ -681,13 +700,14 @@ def extract_article_document(
     *,
     source_url: str | None = None,
     work_dir: Path | None = None,
+    network_allowed: bool = False,
 ) -> ExtractedArticle:
     if kind == "webpage" or path.suffix.lower() in {".html", ".htm", ".xhtml"}:
         return _extract_html(path, source_url=source_url)
     if path.suffix.lower() == ".docx":
         return _extract_docx(path, work_dir=work_dir)
     if kind == "document":
-        return _extract_via_docling(path, work_dir=work_dir)
+        return _extract_via_docling(path, work_dir=work_dir, network_allowed=network_allowed)
     return _extract_markdown_or_text(path)
 
 
@@ -788,6 +808,7 @@ class ArticleInspectionDetector(Detector):
                 asset.kind,
                 source_url=asset.source_url,
                 work_dir=run_ctx.derived_dir or run_ctx.work_dir,
+                network_allowed=run_ctx.network_allowed,
             )
             salient = extract_salient_sentences(extracted.text) if not extracted.failed else []
 
@@ -843,17 +864,27 @@ class ArticleInspectionDetector(Detector):
                     mime = media.get("mime") or guess_mime(Path(src))
                     src_url = None
                 else:
-                    # Strictly resolve local relative media paths ONLY inside run_ctx.input_root (block UNC / .. / symlinks / junctions)
+                    # Strictly resolve local relative media paths ONLY in directory-scan mode inside run_ctx.input_root.
+                    # Decode BEFORE lexical checks so %5C%5C (encoded UNC) NEVER touches exists()/stat()/SMB!
                     local_candidate: Path | None = None
-                    if (
-                        src
-                        and not src.startswith(("http://", "https://", "data:", "//", "\\\\"))
-                        and not Path(src).is_absolute()
-                    ):
-                        clean_src = urllib_parse.unquote(src.split("#", 1)[0].split("?", 1)[0])
-                        probe = item.absolute_path.parent / clean_src
-                        if probe.exists() and is_safe_child_path(probe, run_ctx.input_root) and probe.is_file():
-                            local_candidate = probe.resolve()
+                    if src and not run_ctx.input_is_file:
+                        raw_clean = src.split("#", 1)[0].split("?", 1)[0]
+                        decoded_src = urllib_parse.unquote(raw_clean).strip()
+                        lowered_dec = decoded_src.lower()
+                        is_remote_or_device = (
+                            not decoded_src
+                            or lowered_dec.startswith(("http://", "https://", "data:", "file:", "ftp:", "//", "\\\\"))
+                            or decoded_src.startswith(("/", "\\"))
+                            or (len(decoded_src) >= 2 and decoded_src[1] == ":")
+                            or "\x00" in decoded_src
+                        )
+                        if not is_remote_or_device:
+                            rel_parts = Path(decoded_src.replace("\\", "/")).parts
+                            if rel_parts and ".." not in rel_parts and not Path(decoded_src).is_absolute():
+                                probe = item.absolute_path.parent / Path(*rel_parts)
+                                # Verify safe containment BEFORE checking exists/is_file
+                                if is_safe_child_path(probe, run_ctx.input_root) and probe.is_file():
+                                    local_candidate = probe.resolve()
                     if local_candidate is not None:
                         cid = "sha256:" + sha256_file(local_candidate)
                         size = local_candidate.stat().st_size

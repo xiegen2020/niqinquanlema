@@ -6,19 +6,19 @@ from typing import Any
 from ..models import UsageContext
 
 PERMISSIVE_RE = re.compile(
-    r"(?<![a-z0-9-])("
+    r"^(?:"
     r"mit(?:-0)?|apache-2\.0|apache\s+2\.0|bsd-[023]-clause(?:-clear)?|0bsd|"
     r"isc|unlicense|cc0-1\.0|zlib|bsl-1\.0|wtfpl|artistic-2\.0|psf-2\.0|"
     r"ofl-1\.1(?:-no-rfn|-rfn)?|cc-by-(?:3\.0|4\.0)"
-    r")(?![a-z0-9-])",
+    r")$",
     re.IGNORECASE,
 )
 WEAK_COPYLEFT_RE = re.compile(
-    r"(?<![a-z0-9-])(lgpl-[0-9.]+[^\s)]*|mpl-(?:1\.1|2\.0)|epl-(?:1\.0|2\.0)|cddl-[0-9.]+|cc-by-sa[^\s)]*)(?![a-z0-9-])",
+    r"^(?:lgpl-[0-9.]+[^\s)]*|mpl-(?:1\.1|2\.0)|epl-(?:1\.0|2\.0)|cddl-[0-9.]+|cc-by-sa[^\s)]*)$",
     re.IGNORECASE,
 )
 STRONG_COPYLEFT_RE = re.compile(
-    r"(?<![a-z0-9-])(agpl-[0-9.]+[^\s)]*|gpl-[0-9.]+[^\s)]*|sspl-[0-9.]+|eupl-[0-9.]+|oscl-[0-9.]+)(?![a-z0-9-])",
+    r"^(?:agpl-[0-9.]+[^\s)]*|gpl-[0-9.]+[^\s)]*|sspl-[0-9.]+|eupl-[0-9.]+|oscl-[0-9.]+)$",
     re.IGNORECASE,
 )
 
@@ -35,35 +35,24 @@ UNKNOWN_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
+# Precedence when combining conjunctive (AND) operands: strictest / most uncertain governs!
+_AND_SEVERITY = {
+    "non_commercial": 70,
+    "proprietary": 60,
+    "unknown": 55,
+    "other": 50,
+    "strong_copyleft": 40,
+    "weak_copyleft": 30,
+    "dual_or_choice": 25,
+    "permissive": 10,
+    "missing": 55,
+}
 
-def _split_top_level_or(expression: str) -> list[str]:
-    """Split an SPDX-like expression on top-level OR operators outside parentheses."""
-    branches: list[str] = []
-    depth = 0
-    buf: list[str] = []
-    tokens = re.split(r"(\s+|\(|\))", expression)
-    for tok in tokens:
-        if tok == "(":
-            depth += 1
-            buf.append(tok)
-        elif tok == ")":
-            depth = max(0, depth - 1)
-            buf.append(tok)
-        elif depth == 0 and tok.upper() == "OR":
-            part = "".join(buf).strip()
-            if part:
-                branches.append(part)
-            buf = []
-        else:
-            buf.append(tok)
-    tail = "".join(buf).strip()
-    if tail:
-        branches.append(tail)
-    return branches or [expression.strip()]
+_EXPR_TOKEN_RE = re.compile(r"\(|\)|\bAND\b|\bOR\b|\bWITH\b|[^\s()]+", re.IGNORECASE)
 
 
-def _classify_conjunctive_branch(branch: str) -> str:
-    cleaned = branch.strip().strip("()").strip()
+def _classify_atom(atom: str) -> str:
+    cleaned = atom.strip()
     if not cleaned:
         return "missing"
     lowered = cleaned.lower()
@@ -73,37 +62,128 @@ def _classify_conjunctive_branch(branch: str) -> str:
         return "non_commercial"
     if PROPRIETARY_PATTERN.search(lowered):
         return "proprietary"
-    # Check strong copyleft with word boundary so LGPL never matches GPL!
-    if STRONG_COPYLEFT_RE.search(cleaned):
+    if STRONG_COPYLEFT_RE.fullmatch(cleaned):
         return "strong_copyleft"
-    if WEAK_COPYLEFT_RE.search(cleaned):
+    if WEAK_COPYLEFT_RE.fullmatch(cleaned):
         return "weak_copyleft"
-    if PERMISSIVE_RE.search(cleaned):
+    if PERMISSIVE_RE.fullmatch(cleaned):
         return "permissive"
     return "other"
 
 
+class _SpdxExprParser:
+    """Recursive-descent SPDX expression parser supporting nested parentheses, OR, AND, and WITH."""
+
+    def __init__(self, tokens: list[str]) -> None:
+        self.tokens = tokens
+        self.pos = 0
+
+    def peek(self) -> str | None:
+        return self.tokens[self.pos] if self.pos < len(self.tokens) else None
+
+    def consume(self) -> str:
+        tok = self.tokens[self.pos]
+        self.pos += 1
+        return tok
+
+    def parse(self) -> Any:
+        node = self.parse_or()
+        if self.pos != len(self.tokens):
+            raise ValueError("unexpected trailing token")
+        return node
+
+    def parse_or(self) -> Any:
+        left = self.parse_and()
+        branches = [left]
+        while (tok := self.peek()) is not None and tok.upper() == "OR":
+            self.consume()
+            branches.append(self.parse_and())
+        return ("OR", branches) if len(branches) > 1 else left
+
+    def parse_and(self) -> Any:
+        left = self.parse_primary()
+        terms = [left]
+        while (tok := self.peek()) is not None and tok.upper() == "AND":
+            self.consume()
+            terms.append(self.parse_primary())
+        return ("AND", terms) if len(terms) > 1 else left
+
+    def parse_primary(self) -> Any:
+        tok = self.peek()
+        if tok is None:
+            raise ValueError("unexpected end of expression")
+        if tok == "(":
+            self.consume()
+            inner = self.parse_or()
+            if self.peek() != ")":
+                raise ValueError("unbalanced parenthesis")
+            self.consume()
+            return inner
+        if tok == ")" or tok.upper() in {"AND", "OR", "WITH"}:
+            raise ValueError(f"unexpected operator {tok}")
+        atom = self.consume()
+        if (nxt := self.peek()) is not None and nxt.upper() == "WITH":
+            self.consume()
+            exc = self.peek()
+            if exc is None or exc in {"(", ")"} or exc.upper() in {"AND", "OR", "WITH"}:
+                raise ValueError("expected exception identifier after WITH")
+            self.consume()
+            return ("WITH", atom, exc)
+        return ("ATOM", atom)
+
+
+def _eval_ast(node: Any) -> str:
+    kind = node[0]
+    if kind == "ATOM":
+        return _classify_atom(node[1])
+    if kind == "WITH":
+        # Base license governs category (e.g., GPL-2.0-only WITH Classpath-exception-2.0)
+        return _classify_atom(node[1])
+    if kind == "AND":
+        cats = [_eval_ast(child) for child in node[1]]
+        return max(cats, key=lambda c: _AND_SEVERITY.get(c, 50))
+    if kind == "OR":
+        cats = [_eval_ast(child) for child in node[1]]
+        if all(c == "non_commercial" for c in cats):
+            return "non_commercial"
+        if all(c == "proprietary" for c in cats):
+            return "proprietary"
+        return "dual_or_choice"
+    return "other"
+
+
 def classify_license_expression(expression: str | None) -> str:
-    """Categorize a license string respecting SPDX OR/AND semantics without legal determination."""
+    """Categorize a license expression using a real AST for AND/OR/WITH/parentheses."""
     if not expression or not expression.strip():
         return "missing"
     normalized = expression.strip()
-    branches = _split_top_level_or(normalized)
-    if len(branches) > 1:
-        branch_cats = [_classify_conjunctive_branch(b) for b in branches]
-        if any(cat == "permissive" for cat in branch_cats):
-            return "dual_or_choice"
-        if all(cat == "non_commercial" for cat in branch_cats):
-            return "non_commercial"
-        if any(cat == "weak_copyleft" for cat in branch_cats) and any(
-            cat in {"strong_copyleft", "non_commercial", "proprietary"} for cat in branch_cats
-        ):
-            return "dual_or_choice"
-        if all(cat == branch_cats[0] for cat in branch_cats):
-            return branch_cats[0]
-        return "dual_or_choice"
+    lowered = normalized.lower()
 
-    return _classify_conjunctive_branch(normalized)
+    # Check free-form prose phrases first (e.g. "Personal use only", "All rights reserved", "Apache 2.0")
+    if UNKNOWN_PATTERN.search(lowered):
+        return "unknown"
+    if "(" not in normalized and " and " not in lowered and " or " not in lowered:
+        if NON_COMMERCIAL_PATTERN.search(lowered):
+            return "non_commercial"
+        if PROPRIETARY_PATTERN.search(lowered):
+            return "proprietary"
+        atom_cat = _classify_atom(normalized)
+        if atom_cat != "other":
+            return atom_cat
+
+    tokens = _EXPR_TOKEN_RE.findall(normalized)
+    if not tokens:
+        return "missing"
+    try:
+        ast = _SpdxExprParser(tokens).parse()
+        return _eval_ast(ast)
+    except ValueError:
+        # Malformed or prose expression: never silently downgrade to permissive
+        if NON_COMMERCIAL_PATTERN.search(lowered):
+            return "non_commercial"
+        if PROPRIETARY_PATTERN.search(lowered):
+            return "proprietary"
+        return "other"
 
 
 def evaluate_license_finding(
@@ -120,7 +200,6 @@ def evaluate_license_finding(
     missing_evidence: list[str] = []
     recommendations: list[str] = []
 
-    # Low-score rule matches MUST NOT escalate to confirmed_conflict before human review
     if raw_score is not None and raw_score < 85.0:
         missing_evidence.append(f"规则匹配原始分数较低（{raw_score:.1f}），可能为片段或近似文本")
         recommendations.append("人工复核原始匹配片段与源码上下文，确认实际适用许可证")

@@ -415,6 +415,9 @@ class FontInspectionDetector(Detector):
                         missing.append("字体白名单缺少具体官方版本号（version）")
                     if not (wl.get("checked_at") or wl.get("reviewed_at")):
                         missing.append("字体白名单缺少审核日期（checked_at/reviewed_at）")
+                    for bool_field in ("commercial_use", "redistribution_allowed", "embedding_allowed", "modification_allowed"):
+                        if bool_field in wl and wl[bool_field] is not None and not isinstance(wl[bool_field], bool):
+                            missing.append(f"字体白名单字段 {bool_field} 类型无效（必须为布尔值 true/false）")
                     if usage.commercial_use == "yes":
                         if wl.get("commercial_use") is False:
                             template["status"] = "confirmed_conflict"
@@ -433,6 +436,18 @@ class FontInspectionDetector(Detector):
                             template["recommendations"] = [SAFE_OPEN_FONT_RECOMMENDATIONS]
                             out_list.append(template)
                             continue
+                        if wl.get("redistribution_allowed") is not True:
+                            missing.append("对外分发字体文件需白名单显式确认 redistribution_allowed == true")
+                    if usage.modifications == "yes":
+                        if wl.get("modification_allowed") is False:
+                            template["status"] = "confirmed_conflict"
+                            template["risk"] = "high"
+                            template["missing_evidence"] = ["白名单明确禁止修改或子集化该字体"]
+                            template["recommendations"] = [SAFE_OPEN_FONT_RECOMMENDATIONS]
+                            out_list.append(template)
+                            continue
+                        if wl.get("modification_allowed") is not True and not wl.get("reserved_font_name"):
+                            missing.append("修改或子集化字体需白名单显式确认 modification_allowed == true")
                     if wl.get("reserved_font_name"):
                         conditions.append(f"reserved_font_name:{wl['reserved_font_name']}")
                         if usage.modifications == "yes" or has_subset:

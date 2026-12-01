@@ -3,11 +3,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
+import http.client
 import ipaddress
 import json
 import os
 from pathlib import Path
 import socket
+import ssl
 from typing import Any
 from urllib import error as urllib_error
 from urllib import parse as urllib_parse
@@ -63,58 +65,125 @@ def _is_non_public_ip(raw_ip: str) -> bool:
     return not addr.is_global
 
 
-def validate_url_destination(url: str, *, allow_private: bool = False) -> None:
-    """Validate URL scheme and block loopback/private/link-local targets unless explicitly allowed."""
+def resolve_and_validate_url(url: str, *, allow_private: bool = False) -> tuple[str, int, str]:
+    """Validate URL scheme/destination and return (hostname, port, pinned_ip) to defeat DNS rebinding."""
     parsed = urllib_parse.urlparse(url.strip())
     if parsed.scheme not in {"http", "https"} or not parsed.netloc or not parsed.hostname:
         raise SnapshotError(f"unsupported URL scheme or host (only http/https allowed): {url}")
-    if allow_private:
-        return
 
     host = parsed.hostname.strip().lower()
-    if host in {"localhost", "localhost.localdomain"} or host.endswith(".local"):
-        raise SnapshotError(
-            f"blocked non-public host '{host}' (pass --allow-private-urls only for explicit local preview testing)"
-        )
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+
+    if not allow_private:
+        if host in {"localhost", "localhost.localdomain"} or host.endswith(".local"):
+            raise SnapshotError(
+                f"blocked non-public host '{host}' (pass --allow-private-urls only for explicit local preview testing)"
+            )
+
     try:
-        if _is_non_public_ip(host):
+        ipaddress.ip_address(host)
+        is_literal_ip = True
+    except ValueError:
+        is_literal_ip = False
+
+    if is_literal_ip:
+        if not allow_private and _is_non_public_ip(host):
             raise SnapshotError(
                 f"blocked non-public IP '{host}' (pass --allow-private-urls only for explicit local preview testing)"
             )
-        return
-    except ValueError:
-        pass
+        return host, port, host
 
-    port = parsed.port or (443 if parsed.scheme == "https" else 80)
     try:
         infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except OSError as exc:
         raise SnapshotError(f"DNS resolution failed for {host}: {exc}") from exc
     if not infos:
         raise SnapshotError(f"DNS resolution returned no addresses for {host}")
+
+    pinned_ip: str | None = None
     for entry in infos:
         ip_str = entry[4][0]
-        if _is_non_public_ip(ip_str):
+        if not allow_private and _is_non_public_ip(ip_str):
             raise SnapshotError(
                 f"blocked non-public resolved address '{ip_str}' for host '{host}' "
                 "(pass --allow-private-urls only for explicit local preview testing)"
             )
+        if pinned_ip is None:
+            pinned_ip = ip_str
+    assert pinned_ip is not None
+    return host, port, pinned_ip
 
 
-class _SafeRedirectHandler(urllib_request.HTTPRedirectHandler):
-    def __init__(self, *, allow_private: bool, max_redirects: int = MAX_REDIRECTS) -> None:
+def validate_url_destination(url: str, *, allow_private: bool = False) -> None:
+    """Validate URL scheme and block loopback/private/link-local targets unless explicitly allowed."""
+    resolve_and_validate_url(url, allow_private=allow_private)
+
+
+class _PinnedHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, host: str, port: int | None = None, *, pinned_ip: str, **kwargs: Any) -> None:
+        super().__init__(host, port=port, **kwargs)
+        self._pinned_ip = pinned_ip
+
+    def connect(self) -> None:
+        self.sock = socket.create_connection(
+            (self._pinned_ip, self.port),
+            self.timeout,
+            self.source_address,
+        )
+        if self._tunnel_host:
+            self._tunnel()
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(
+        self,
+        host: str,
+        port: int | None = None,
+        *,
+        pinned_ip: str,
+        context: ssl.SSLContext | None = None,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(host, port=port, context=context or ssl.create_default_context(), **kwargs)
+        self._pinned_ip = pinned_ip
+
+    def connect(self) -> None:
+        raw_sock = socket.create_connection(
+            (self._pinned_ip, self.port),
+            self.timeout,
+            self.source_address,
+        )
+        server_hostname = self._tunnel_host if self._tunnel_host else self.host
+        self.sock = self._context.wrap_socket(raw_sock, server_hostname=server_hostname)
+
+
+class _PinnedHTTPHandler(urllib_request.HTTPHandler):
+    def __init__(self, pinned_ip: str) -> None:
         super().__init__()
-        self._allow_private = allow_private
-        self._max_redirects = max_redirects
-        self._hops = 0
+        self._pinned_ip = pinned_ip
 
+    def http_open(self, req: urllib_request.Request):
+        return self.do_open(
+            lambda host, **kw: _PinnedHTTPConnection(host, pinned_ip=self._pinned_ip, **kw),
+            req,
+        )
+
+
+class _PinnedHTTPSHandler(urllib_request.HTTPSHandler):
+    def __init__(self, pinned_ip: str) -> None:
+        super().__init__()
+        self._pinned_ip = pinned_ip
+
+    def https_open(self, req: urllib_request.Request):
+        return self.do_open(
+            lambda host, **kw: _PinnedHTTPSConnection(host, pinned_ip=self._pinned_ip, **kw),
+            req,
+        )
+
+
+class _NoAutoRedirectHandler(urllib_request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        self._hops += 1
-        if self._hops > self._max_redirects:
-            raise SnapshotError(f"exceeded maximum redirects ({self._max_redirects})")
-        resolved = urllib_parse.urljoin(req.full_url, newurl)
-        validate_url_destination(resolved, allow_private=self._allow_private)
-        return super().redirect_request(req, fp, code, msg, headers, resolved)
+        return None
 
 
 def _extension_for_snapshot(final_url: str, content_type: str) -> str:
@@ -147,50 +216,71 @@ def fetch_url_snapshot(
         allow_private = os.environ.get("RIGHTS_PRECHECK_ALLOW_PRIVATE_URLS", "").strip().lower() in {
             "1", "true", "yes"
         }
-    validate_url_destination(cleaned, allow_private=allow_private)
 
     snapshot_dir.mkdir(parents=True, exist_ok=True)
-    req = urllib_request.Request(
-        cleaned,
-        headers={
-            "User-Agent": DEFAULT_USER_AGENT,
-            "Accept": "text/html,application/xhtml+xml,text/markdown,text/plain;q=0.9,*/*;q=0.5",
-        },
-        method="GET",
-    )
-    opener = urllib_request.build_opener(_SafeRedirectHandler(allow_private=allow_private))
+    current_url = cleaned
     fetched_at = datetime.now(timezone.utc).isoformat()
-    try:
-        with opener.open(req, timeout=timeout_seconds) as resp:
-            final_url = resp.geturl()
-            validate_url_destination(final_url, allow_private=allow_private)
-            status_code = int(getattr(resp, "status", 200))
-            content_type = resp.headers.get("Content-Type", "application/octet-stream")
-            chunks: list[bytes] = []
-            total = 0
-            while True:
-                block = resp.read(65536)
-                if not block:
-                    break
-                total += len(block)
-                if total > max_bytes:
-                    raise SnapshotError(f"remote response exceeded max_bytes ({max_bytes}): {final_url}")
-                chunks.append(block)
-            body = b"".join(chunks)
-            selected_headers = {
-                key.lower(): resp.headers.get(key, "")
-                for key in ("Content-Type", "Last-Modified", "ETag", "Link", "X-Robots-Tag")
-                if resp.headers.get(key) is not None
-            }
-    except SnapshotError:
-        raise
-    except urllib_error.HTTPError as exc:
-        raise SnapshotError(f"HTTP {exc.code} fetching {cleaned}: {exc.reason}") from exc
-    except urllib_error.URLError as exc:
-        raise SnapshotError(f"network error fetching {cleaned}: {exc.reason}") from exc
-    except TimeoutError as exc:
-        raise SnapshotError(f"timeout after {timeout_seconds}s fetching {cleaned}") from exc
+    status_code = 200
+    content_type = "application/octet-stream"
+    body = b""
+    selected_headers: dict[str, str] = {}
 
+    for hop in range(MAX_REDIRECTS + 1):
+        _host, _port, pinned_ip = resolve_and_validate_url(current_url, allow_private=allow_private)
+        req = urllib_request.Request(
+            current_url,
+            headers={
+                "User-Agent": DEFAULT_USER_AGENT,
+                "Accept": "text/html,application/xhtml+xml,text/markdown,text/plain;q=0.9,*/*;q=0.5",
+            },
+            method="GET",
+        )
+        # Disable ambient proxies so SSRF IP pinning cannot be bypassed by HTTP_PROXY/HTTPS_PROXY
+        opener = urllib_request.build_opener(
+            urllib_request.ProxyHandler({}),
+            _NoAutoRedirectHandler(),
+            _PinnedHTTPHandler(pinned_ip),
+            _PinnedHTTPSHandler(pinned_ip),
+        )
+        try:
+            with opener.open(req, timeout=timeout_seconds) as resp:
+                status_code = int(getattr(resp, "status", 200))
+                content_type = resp.headers.get("Content-Type", "application/octet-stream")
+                chunks: list[bytes] = []
+                total = 0
+                while True:
+                    block = resp.read(65536)
+                    if not block:
+                        break
+                    total += len(block)
+                    if total > max_bytes:
+                        raise SnapshotError(f"remote response exceeded max_bytes ({max_bytes}): {current_url}")
+                    chunks.append(block)
+                body = b"".join(chunks)
+                selected_headers = {
+                    key.lower(): resp.headers.get(key, "")
+                    for key in ("Content-Type", "Last-Modified", "ETag", "Link", "X-Robots-Tag")
+                    if resp.headers.get(key) is not None
+                }
+                break
+        except urllib_error.HTTPError as exc:
+            if exc.code in {301, 302, 303, 307, 308}:
+                location = exc.headers.get("Location") if exc.headers else None
+                if not location:
+                    raise SnapshotError(f"HTTP {exc.code} redirect without Location header: {current_url}") from exc
+                if hop >= MAX_REDIRECTS:
+                    raise SnapshotError(f"exceeded maximum redirects ({MAX_REDIRECTS})") from exc
+                current_url = urllib_parse.urljoin(current_url, location.strip())
+                continue
+            raise SnapshotError(f"HTTP {exc.code} fetching {current_url}: {exc.reason}") from exc
+        except SnapshotError:
+            raise
+        except urllib_error.URLError as exc:
+            raise SnapshotError(f"network error fetching {current_url}: {exc.reason}") from exc
+        except TimeoutError as exc:
+            raise SnapshotError(f"timeout after {timeout_seconds}s fetching {current_url}") from exc
+
+    final_url = current_url
     ext = _extension_for_snapshot(final_url, content_type)
     target_file = snapshot_dir / f"{filename_stem}{ext}"
     target_file.write_bytes(body)

@@ -187,9 +187,15 @@ def _check_string_list_scope(
     allowed_raw: Any,
     label: str,
     wildcards: set[str],
+    *,
+    require_explicit: bool = True,
 ) -> str | None:
     meaningful_req = [item for item in requested if item.strip() and item.strip().lower() != "unknown"]
-    if not meaningful_req or allowed_raw is None:
+    if not meaningful_req:
+        return None
+    if allowed_raw is None:
+        if require_explicit:
+            return f"授权台账未明确声明允许的{label}范围（请求：{', '.join(meaningful_req)}；若全球/全平台适用请显式填写 global/all）"
         return None
     if not isinstance(allowed_raw, list) or not all(isinstance(x, str) for x in allowed_raw):
         return f"授权台账 {label} 字段类型无效（必须为字符串数组）"
@@ -214,11 +220,16 @@ def ledger_covers_usage(record: dict[str, Any], usage: UsageContext) -> tuple[bo
     if usage.modifications == "yes" and record.get("modification_ok") is not True:
         gaps.append("授权台账未明确确认允许修改或二次创作（modification_ok != true）")
 
+    # Public-domain dedications (CC0-1.0 / Unlicense) are globally/platform-unrestricted by license definition
+    lic_lower = str(record.get("license") or "").strip().lower()
+    is_public_domain = lic_lower in {"cc0-1.0", "unlicense"}
+
     region_gap = _check_string_list_scope(
         usage.regions,
         record.get("regions"),
         "地区",
         {"global", "worldwide", "*"},
+        require_explicit=not is_public_domain,
     )
     if region_gap:
         gaps.append(region_gap)
@@ -228,6 +239,7 @@ def ledger_covers_usage(record: dict[str, Any], usage: UsageContext) -> tuple[bo
         record.get("platforms"),
         "平台",
         {"all", "global", "*"},
+        require_explicit=not is_public_domain,
     )
     if platform_gap:
         gaps.append(platform_gap)
