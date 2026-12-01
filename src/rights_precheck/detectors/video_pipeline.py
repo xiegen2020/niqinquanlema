@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from fractions import Fraction
 import hashlib
 import importlib
 from importlib import metadata as importlib_metadata
@@ -119,6 +120,48 @@ def _detect_scene_pts_ms(proxy_path: Path) -> tuple[list[int], str | None]:
         return sorted(set(pts)), f"PySceneDetect@{ver}"
     except Exception:
         return [], None
+
+
+_DURATION_TAG_RE = re.compile(r"^(\d+):(\d{2}):(\d{2})(?:\.(\d+))?$")
+
+
+def _parse_stream_duration_ms(stream: dict[str, Any]) -> int | None:
+    """Resolve video stream duration from duration, duration_ts*time_base, or Matroska DURATION tags."""
+    if not isinstance(stream, dict):
+        return None
+    raw_dur = stream.get("duration")
+    if raw_dur is not None:
+        try:
+            ms = int(round(float(raw_dur) * 1000))
+            if ms > 0:
+                return ms
+        except (TypeError, ValueError):
+            pass
+    dur_ts = stream.get("duration_ts")
+    tb = stream.get("time_base")
+    if dur_ts is not None and isinstance(tb, str) and "/" in tb:
+        try:
+            frac = Fraction(tb)
+            if frac > 0:
+                ms = int(round(float(int(dur_ts) * frac) * 1000))
+                if ms > 0:
+                    return ms
+        except (TypeError, ValueError, ZeroDivisionError):
+            pass
+    tags = stream.get("tags")
+    if isinstance(tags, dict):
+        for k, v in tags.items():
+            if not isinstance(k, str) or not isinstance(v, str):
+                continue
+            if k.upper() == "DURATION" or k.upper().startswith("DURATION-"):
+                m = _DURATION_TAG_RE.match(v.strip())
+                if m:
+                    h, mn, s, frac_s = m.groups()
+                    sub_ms = int(round(float(f"0.{frac_s}") * 1000)) if frac_s else 0
+                    ms = ((int(h) * 3600 + int(mn) * 60 + int(s)) * 1000) + sub_ms
+                    if ms > 0:
+                        return ms
+    return None
 
 
 def _merge_sample_timestamps(
@@ -389,13 +432,9 @@ class VideoPipelineDetector(Detector):
 
             primary_v = video_streams[0] if video_streams else {}
             video_stream_duration_ms = duration_ms
-            if primary_v and primary_v.get("duration") is not None:
-                try:
-                    v_ms = int(round(float(primary_v["duration"]) * 1000))
-                    if v_ms > 0:
-                        video_stream_duration_ms = min(duration_ms, v_ms) if duration_ms > 0 else v_ms
-                except (TypeError, ValueError):
-                    pass
+            parsed_v_ms = _parse_stream_duration_ms(primary_v)
+            if parsed_v_ms is not None and parsed_v_ms > 0:
+                video_stream_duration_ms = min(duration_ms, parsed_v_ms) if duration_ms > 0 else parsed_v_ms
             vfr_suspected = (
                 primary_v.get("avg_frame_rate") != primary_v.get("r_frame_rate")
                 if primary_v.get("avg_frame_rate") and primary_v.get("r_frame_rate")

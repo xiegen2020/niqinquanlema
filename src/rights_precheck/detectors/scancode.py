@@ -369,7 +369,18 @@ class ScanCodeDetector(Detector):
                     "raw_score": min_score,
                     "calibrated_confidence": None,
                     "matched_fragments": [m["matched_text"] for m in matches if m.get("matched_text")][:5],
-                    "matches": matches[:20],
+                    "matches": sorted(
+                        matches,
+                        key=lambda m: float(m.get("score") or 0.0),
+                        reverse=True,
+                    )[:20],
+                    "_policy_matches": [
+                        {
+                            "license_expression_spdx": m.get("license_expression_spdx"),
+                            "score": m.get("score"),
+                        }
+                        for m in matches
+                    ],
                     "copyrights": copyrights[:20],
                     "packages": pkg_summaries[:10],
                     "license_conflict": has_conflict,

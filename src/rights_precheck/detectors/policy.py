@@ -450,7 +450,12 @@ def normalize_license_fields(template: dict[str, Any], usage: UsageContext, sour
     raw_score = evidence.get("raw_score")
     score_val = float(raw_score) if isinstance(raw_score, (int, float)) else None
     has_conflict = bool(evidence.get("license_conflict"))
-    matches = evidence.get("matches") if isinstance(evidence.get("matches"), list) else None
+    policy_matches = evidence.pop("_policy_matches", None)
+    matches = (
+        policy_matches
+        if isinstance(policy_matches, list)
+        else (evidence.get("matches") if isinstance(evidence.get("matches"), list) else None)
+    )
 
     status, risk, conditions, missing, recs = evaluate_license_finding(
         expression=expression,
@@ -476,6 +481,7 @@ def normalize_license_fields(template: dict[str, Any], usage: UsageContext, sour
     updated["status"] = status
     updated["risk"] = risk
     updated["license"] = license_info
+    updated["evidence"] = evidence
     updated["missing_evidence"] = existing_missing
     updated["recommendations"] = existing_recs
     return updated
