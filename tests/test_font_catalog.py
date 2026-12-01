@@ -1006,3 +1006,76 @@ def test_sync_security_bounds_stdlib_fallback_and_stale_index_handling(
     assert idx_corrupt.fingerprint() is None
 
 
+def test_tier2_strict_boundaries_prevent_commercial_and_lookalike_bypass() -> None:
+    from rights_precheck.font_catalog import FontCatalog
+
+    catalog = FontCatalog.load_builtin()
+
+    # Commercial foundry prefix + free font alias MUST hit Tier 3 commercial risk
+    hit_founder = catalog.match_metadata({"family": "方正 粉圆体", "full_name": "方正 粉圆体"})
+    assert hit_founder is not None
+    assert hit_founder["commercial_foundry_hit"] is True
+    assert hit_founder["id"] == "founder_type"
+
+    hit_monotype = catalog.match_metadata(
+        {"family": "Monotype Inter", "full_name": "Monotype Inter Bold"}
+    )
+    assert hit_monotype is not None
+    assert hit_monotype["commercial_foundry_hit"] is True
+    assert hit_monotype["id"] == "monotype_type"
+
+    # Unrelated CJK/CamelCase lookalikes MUST return None (never bypass into open_source)
+    assert catalog.match_metadata({"family": "粉圆黑体", "full_name": "粉圆黑体"}) is None
+    assert (
+        catalog.match_metadata(
+            {
+                "family": "InterFace",
+                "full_name": "InterFace Regular",
+                "postscript_name": "InterFace-Regular",
+            }
+        )
+        is None
+    )
+    assert (
+        catalog.match_metadata(
+            {
+                "family": "InterState",
+                "full_name": "InterState Bold",
+                "postscript_name": "InterState-Bold",
+            }
+        )
+        is None
+    )
+
+    # Legitimate CamelCase/script variants still match properly
+    m_zhuque = catalog.match_metadata(
+        {"family": "Zhuque Fangsong", "full_name": "Zhuque Fangsong Regular"}
+    )
+    assert m_zhuque is not None and m_zhuque["font_id"] == "zhuque-fangsong"
+    assert m_zhuque["commercial_foundry_hit"] is False
+
+    m_sarasa = catalog.match_metadata({"postscript_name": "SarasaMonoSC-Regular"})
+    assert m_sarasa is not None and m_sarasa["font_id"] == "sarasa-gothic"
+
+    m_inter_var = catalog.match_metadata({"postscript_name": "InterDisplay-Bold"})
+    assert m_inter_var is not None and m_inter_var["font_id"] == "inter"
+
+    # Every single built-in catalog font's family_names and postscript_prefixes MUST self-match
+    assert len(catalog.fonts) >= 106
+    for entry in catalog.fonts:
+        fid = entry["font_id"]
+        for fname in entry["family_names"]:
+            m = catalog.match_metadata({"family": fname, "full_name": f"{fname} Regular"})
+            assert m is not None, f"{fid} family_name {fname!r} returned None"
+            assert m.get("font_id") == fid, f"{fid} family_name {fname!r} matched {m.get('id')!r}"
+            assert m.get("commercial_foundry_hit") is False
+        for ps_prefix in entry["postscript_prefixes"]:
+            m = catalog.match_metadata({"postscript_name": f"{ps_prefix}-Regular"})
+            assert m is not None, f"{fid} postscript_prefix {ps_prefix!r} returned None"
+            assert m.get("font_id") == fid, (
+                f"{fid} postscript_prefix {ps_prefix!r} matched {m.get('id')!r}"
+            )
+            assert m.get("commercial_foundry_hit") is False
+
+
+

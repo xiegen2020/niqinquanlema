@@ -462,22 +462,69 @@ def _read_cmap_codepoints(path: Path) -> frozenset[int]:
 # ---------------------------------------------------------------------------
 
 
+_CJK_TRAILING_BOUNDARY = (
+    r"(?:$|[^\u4e00-\u9fff]|"
+    r"(?:常规体?|标准体?|细体|特细|极细|纤细|中黑|粗体|特粗|重黑|极粗|斜体|简体|繁体)"
+    r"(?:$|[^\u4e00-\u9fff]))"
+)
+
+_POSTSCRIPT_VARIANT_TOKENS = _STYLE_TOKENS | frozenset(
+    {
+        "variable",
+        "vf",
+        "tight",
+        "display",
+        "text",
+        "condensed",
+        "narrow",
+        "extended",
+        "expanded",
+        "mono",
+        "sans",
+        "serif",
+        "slab",
+        "flex",
+        "ui",
+        "nl",
+        "nf",
+        "pl",
+        "gothic",
+        "mincho",
+        "rounded",
+        "font",
+        "ti",
+        "jianti",
+        "fanti",
+        "sc",
+        "tc",
+        "cn",
+        "tw",
+        "hk",
+        "jp",
+        "kr",
+        "cjk",
+        "gb",
+        "gbk",
+        "pro",
+        *(f"w{i}" for i in range(0, 11)),
+    }
+)
+
+_CAMEL_TOKEN_RE = re.compile(r"^[A-Z][0-9]+|^[A-Z][a-z]+|^[A-Z]+(?=[A-Z][a-z]|[^A-Za-z]|$)")
+
+
 def _compile_family_boundary_pattern(family_name: str) -> re.Pattern[str]:
     norm = _normalize_spaces(family_name)
     parts = [re.escape(tok) for tok in norm.split(" ") if tok]
     body = r"\s+".join(parts)
-    prefix = ""
     suffix = ""
     if norm:
-        first = norm[0]
         last = norm[-1]
-        if first.isascii() and first.isalnum():
-            prefix = r"(?<![A-Za-z0-9])"
-        elif "\u4e00" <= first <= "\u9fff":
-            prefix = r"(?<![\u4e00-\u9fff])"
         if last.isascii() and last.isalnum():
             suffix = r"(?![A-Za-z0-9])"
-    return re.compile(f"{prefix}{body}{suffix}", re.IGNORECASE)
+        elif "\u4e00" <= last <= "\u9fff":
+            suffix = _CJK_TRAILING_BOUNDARY
+    return re.compile(f"^{body}{suffix}", re.IGNORECASE)
 
 
 def _match_postscript_prefix(candidate: str, prefix: str, *, strict_exact_only: bool) -> bool:
@@ -485,23 +532,33 @@ def _match_postscript_prefix(candidate: str, prefix: str, *, strict_exact_only: 
     pref = prefix.strip()
     if not cand or not pref:
         return False
-    cand_cf = cand.casefold()
-    pref_cf = pref.casefold()
-    if cand_cf == pref_cf:
+    cand_low = cand.lower()
+    pref_low = pref.lower()
+    if cand_low == pref_low:
         return True
-    if not cand_cf.startswith(pref_cf):
+    if not cand_low.startswith(pref_low):
         return False
-    rest = cand[len(pref) :]
-    if not rest:
+    rest_low = cand_low[len(pref_low) :]
+    if not rest_low:
         return True
-    first = rest[0]
+    rest_orig = (
+        cand[len(pref) :]
+        if len(cand_low) == len(cand) and len(pref_low) == len(pref)
+        else rest_low
+    )
+    first = rest_orig[0]
     if strict_exact_only:
         if first in "-_ ":
             return True
-        return rest.casefold() in _STYLE_TOKENS
-    if first in "-_ " or first.isdigit() or first.isupper():
+        return rest_low in _STYLE_TOKENS
+    if first in "-_ " or first.isdigit():
         return True
-    return rest.casefold() in _STYLE_TOKENS
+    if first.isupper():
+        token_match = _CAMEL_TOKEN_RE.match(rest_orig)
+        if token_match and token_match.group(0).lower() in _POSTSCRIPT_VARIANT_TOKENS:
+            return True
+        return False
+    return rest_low in _STYLE_TOKENS
 
 
 class FontCatalog:
