@@ -18,7 +18,9 @@ SCANCODE_VERSION_RE = re.compile(r"ScanCode version:?\s+([^\s]+)", re.IGNORECASE
 
 
 def _normalize_rel_path(raw_path: str, root_name: str, known_paths: set[str]) -> str | None:
-    cleaned = raw_path.replace("\\", "/").lstrip("./")
+    cleaned = raw_path.replace("\\", "/")
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
     if cleaned in known_paths:
         return cleaned
     prefix = f"{root_name}/"
@@ -213,6 +215,11 @@ class ScanCodeDetector(Detector):
         if not avail.available or not avail.resolved_binary:
             raise ToolMissingError(avail.reason or "scancode executable not found")
 
+        scan_target = (
+            run_ctx.target_path
+            if (run_ctx.input_is_file and run_ctx.target_path is not None)
+            else run_ctx.input_root
+        )
         output_json = run_ctx.work_dir / "scancode-raw.json"
         command = [
             avail.resolved_binary,
@@ -226,7 +233,7 @@ class ScanCodeDetector(Detector):
             *self._build_ignore_args(run_ctx),
             "--json-pp",
             str(output_json),
-            str(run_ctx.input_root),
+            str(scan_target),
         ]
         result = run_cli(command, cwd=run_ctx.work_dir, timeout_seconds=self.timeout_seconds)
         if result.timed_out:
@@ -236,7 +243,7 @@ class ScanCodeDetector(Detector):
             raise ToolExecutionError(f"scancode exited with code {result.returncode}: {detail}")
 
         payload = json.loads(output_json.read_text(encoding="utf-8"))
-        return self.parse_scancode_payload(payload, items, run_ctx.input_root.name)
+        return self.parse_scancode_payload(payload, items, scan_target.name)
 
     def parse_scancode_payload(
         self,
@@ -247,6 +254,8 @@ class ScanCodeDetector(Detector):
         path_to_asset = {item.asset.path: item.asset.asset_id for item in items}
         known_paths = set(path_to_asset)
         findings_by_asset: dict[str, list[dict[str, Any]]] = {}
+        failed_asset_ids: list[str] = []
+        scan_error_records: list[dict[str, Any]] = []
         headers = payload.get("headers") or []
         tool_version = (
             headers[0].get("tool_version")
@@ -310,6 +319,13 @@ class ScanCodeDetector(Detector):
 
             scan_errors = [err for err in (entry.get("scan_errors") or []) if isinstance(err, str)]
             if scan_errors:
+                failed_asset_ids.append(asset_id)
+                scan_error_records.append({
+                    "code": "scancode_scan_error",
+                    "path": normalized,
+                    "message": "; ".join(scan_errors[:3]),
+                    "retryable": True,
+                })
                 findings_by_asset.setdefault(asset_id, []).append({
                     "method": "scancode_scan_error",
                     "status": "not_detectable",
@@ -365,7 +381,12 @@ class ScanCodeDetector(Detector):
                 },
             })
 
-        return WorkspaceDetectorResult(raw=payload, findings_by_asset=findings_by_asset)
+        return WorkspaceDetectorResult(
+            raw=payload,
+            findings_by_asset=findings_by_asset,
+            failed_asset_ids=sorted(set(failed_asset_ids)),
+            errors=scan_error_records,
+        )
 
     def evaluate_with_context(
         self,
@@ -378,4 +399,11 @@ class ScanCodeDetector(Detector):
                 normalize_license_fields(deepcopy(template), usage, source_kind="scancode_scan")
                 for template in templates
             ]
-        return WorkspaceDetectorResult(raw=result.raw, findings_by_asset=evaluated_map)
+        return WorkspaceDetectorResult(
+            raw=result.raw,
+            findings_by_asset=evaluated_map,
+            derived_assets=result.derived_assets,
+            failed_asset_ids=result.failed_asset_ids,
+            errors=result.errors,
+            warnings=result.warnings,
+        )

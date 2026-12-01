@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import importlib
 from importlib import metadata as importlib_metadata
+import os
 from pathlib import Path
 import re
 from typing import TYPE_CHECKING, Any
@@ -231,7 +232,7 @@ class VideoPipelineDetector(Detector):
     ) -> None:
         self.sample_interval_ms = max(500, int(sample_interval_ms))
         self.max_representative_frames = max(1, int(max_representative_frames))
-        self._build_info = inspect_ffmpeg_build()
+        self._build_info_cache: dict[str, Any] | None = None
         super().__init__(
             detector_id="video_pipeline",
             version=__version__,
@@ -242,23 +243,29 @@ class VideoPipelineDetector(Detector):
             config={
                 "sample_interval_ms": self.sample_interval_ms,
                 "max_representative_frames": self.max_representative_frames,
-                "ffmpeg_version": self._build_info.get("version"),
             },
             rules_version="video-pipeline-2026-12",
         )
 
+    def _get_build_info(self) -> dict[str, Any]:
+        if self._build_info_cache is None:
+            self._build_info_cache = inspect_ffmpeg_build()
+            self.config["ffmpeg_version"] = self._build_info_cache.get("version")
+        return self._build_info_cache
+
     def check_available(self) -> AvailabilityResult:
-        ffmpeg_bin = self._build_info.get("ffmpeg_path")
-        ffprobe_bin = self._build_info.get("ffprobe_path")
+        build_info = self._get_build_info()
+        ffmpeg_bin = build_info.get("ffmpeg_path")
+        ffprobe_bin = build_info.get("ffprobe_path")
         if ffmpeg_bin and ffprobe_bin:
             return AvailabilityResult(
                 available=True,
                 reason="FFmpeg/ffprobe available for video stream inventory, audio extraction, and frame sampling",
                 resolved_binary=str(ffmpeg_bin),
-                detected_version=str(self._build_info.get("version")),
+                detected_version=str(build_info.get("version")),
                 build_info={
-                    "effective_license": self._build_info.get("effective_license"),
-                    "enable_nonfree": self._build_info.get("enable_nonfree"),
+                    "effective_license": build_info.get("effective_license"),
+                    "enable_nonfree": build_info.get("enable_nonfree"),
                 },
             )
         return AvailabilityResult(
@@ -267,6 +274,7 @@ class VideoPipelineDetector(Detector):
         )
 
     def components(self) -> list[ComponentRecord]:
+        build_info = self._get_build_info()
         records = [
             ComponentRecord(
                 name="rights-precheck-video-orchestrator",
@@ -277,8 +285,8 @@ class VideoPipelineDetector(Detector):
                 notes="视频拆包、字幕导出、一次抽音轨、场景+周期并集采样与原视频重取全分辨率代表帧；不修改原视频，不擦除烧录文字",
             )
         ]
-        if self._build_info.get("ffmpeg_path"):
-            records.append(ffmpeg_component_record(self._build_info))
+        if build_info.get("ffmpeg_path"):
+            records.append(ffmpeg_component_record(build_info))
         for pkg, lic in (("pysubs2", "MIT"), ("scenedetect", "BSD-3-Clause"), ("scikit-learn", "BSD-3-Clause")):
             try:
                 ver = importlib_metadata.version(pkg)
@@ -295,37 +303,46 @@ class VideoPipelineDetector(Detector):
         out_png: Path,
     ) -> bool:
         pts_sec = f"{max(0, pts_ms) / 1000.0:.3f}"
+        tmp_png = out_png.with_name(f"{out_png.stem}.{os.getpid()}.tmp.png")
         res = run_cli(
             [
                 ffmpeg_bin,
                 "-y",
                 "-v",
                 "error",
+                "-protocol_whitelist",
+                "file,pipe",
                 "-ss",
                 pts_sec,
                 "-i",
                 str(video_path),
                 "-frames:v",
                 "1",
-                str(out_png),
+                str(tmp_png),
             ],
             timeout_seconds=45.0,
         )
-        return (not res.timed_out) and res.returncode == 0 and out_png.is_file() and out_png.stat().st_size > 0
+        if (not res.timed_out) and res.returncode == 0 and tmp_png.is_file() and tmp_png.stat().st_size > 0:
+            tmp_png.replace(out_png)
+            return True
+        tmp_png.unlink(missing_ok=True)
+        return False
 
     def detect_workspace(
         self,
         items: list["InventoryItem"],
         run_ctx: RunContext,
     ) -> WorkspaceDetectorResult:
-        ffmpeg_bin = self._build_info.get("ffmpeg_path")
-        ffprobe_bin = self._build_info.get("ffprobe_path")
+        build_info = self._get_build_info()
+        ffmpeg_bin = build_info.get("ffmpeg_path")
+        ffprobe_bin = build_info.get("ffprobe_path")
         derived_base = run_ctx.derived_dir or run_ctx.work_dir
 
         findings_by_asset: dict[str, list[dict[str, Any]]] = {}
         derived_assets: list[dict[str, Any]] = []
         raw_videos: list[dict[str, Any]] = []
         raw_subtitles: list[dict[str, Any]] = []
+        video_warnings: list[dict[str, Any]] = []
 
         for item in items:
             asset = item.asset
@@ -391,23 +408,26 @@ class VideoPipelineDetector(Detector):
             extracted_audio_refs: list[str] = []
             extracted_subtitle_refs: list[str] = []
             extracted_frame_refs: list[str] = []
-            tool_versions: dict[str, str] = {"ffmpeg": str(self._build_info.get("version"))}
+            tool_versions: dict[str, str] = {"ffmpeg": str(build_info.get("version"))}
 
             # 1. Single-pass primary audio track extraction -> flows to audio_inspect
             if audio_streams:
                 a_stream = audio_streams[0]
                 a_idx = int(a_stream.get("index", 0))
                 audio_out = video_derived_dir / f"audio_stream_{a_idx}.wav"
-                if not audio_out.is_file():
-                    a_res = run_cli(
-                        [
-                            ffmpeg_bin, "-y", "-v", "error", "-i", str(item.absolute_path),
-                            "-map", f"0:{a_idx}", "-vn", "-ac", "2", "-ar", "44100", str(audio_out),
-                        ],
-                        timeout_seconds=180.0,
-                    )
-                    if a_res.timed_out or a_res.returncode != 0:
-                        raise ToolExecutionError(f"ffmpeg audio extraction failed: {(a_res.stderr or a_res.stdout)[:300]}")
+                tmp_audio = audio_out.with_name(f"{audio_out.stem}.{os.getpid()}.tmp.wav")
+                a_res = run_cli(
+                    [
+                        ffmpeg_bin, "-y", "-v", "error", "-protocol_whitelist", "file,pipe",
+                        "-i", str(item.absolute_path),
+                        "-map", f"0:{a_idx}", "-vn", "-ac", "2", "-ar", "44100", str(tmp_audio),
+                    ],
+                    timeout_seconds=180.0,
+                )
+                if a_res.timed_out or a_res.returncode != 0 or not tmp_audio.is_file():
+                    tmp_audio.unlink(missing_ok=True)
+                    raise ToolExecutionError(f"ffmpeg audio extraction failed: {(a_res.stderr or a_res.stdout)[:300]}")
+                tmp_audio.replace(audio_out)
                 if audio_out.is_file():
                     a_cid = "sha256:" + sha256_file(audio_out)
                     a_container = f"stream:audio:{a_idx}"
@@ -433,7 +453,7 @@ class VideoPipelineDetector(Detector):
                         },
                         "extraction": {
                             "tool": "ffmpeg",
-                            "version": str(self._build_info.get("version")),
+                            "version": str(build_info.get("version")),
                             "parameters": {"single_pass": True, "stream_index": a_idx},
                             "warnings": [],
                         },
@@ -449,14 +469,25 @@ class VideoPipelineDetector(Detector):
                     continue
                 if codec in TEXT_SUBTITLE_CODECS or not codec:
                     srt_out = video_derived_dir / f"subtitle_stream_{s_idx}.srt"
-                    if not srt_out.is_file():
-                        run_cli(
-                            [
-                                ffmpeg_bin, "-y", "-v", "error", "-i", str(item.absolute_path),
-                                "-map", f"0:{s_idx}", "-c:s", "srt", str(srt_out),
-                            ],
-                            timeout_seconds=60.0,
-                        )
+                    tmp_srt = srt_out.with_name(f"{srt_out.stem}.{os.getpid()}.tmp.srt")
+                    s_res = run_cli(
+                        [
+                            ffmpeg_bin, "-y", "-v", "error", "-protocol_whitelist", "file,pipe",
+                            "-i", str(item.absolute_path),
+                            "-map", f"0:{s_idx}", "-c:s", "srt", str(tmp_srt),
+                        ],
+                        timeout_seconds=60.0,
+                    )
+                    if s_res.timed_out or s_res.returncode != 0 or not tmp_srt.is_file() or tmp_srt.stat().st_size == 0:
+                        tmp_srt.unlink(missing_ok=True)
+                        video_warnings.append({
+                            "code": "subtitle_export_failed",
+                            "detector": self.detector_id,
+                            "path": f"{asset.path}#stream:subtitle:{s_idx}",
+                            "message": f"ffmpeg subtitle export failed (exit {s_res.returncode}): {(s_res.stderr or s_res.stdout).strip()[:200]}",
+                        })
+                        continue
+                    tmp_srt.replace(srt_out)
                     if srt_out.is_file() and srt_out.stat().st_size > 0:
                         events, sub_tool, sub_ver = parse_subtitle_file(srt_out)
                         tool_versions["subtitle_parser"] = f"{sub_tool}@{sub_ver}"
@@ -620,7 +651,7 @@ class VideoPipelineDetector(Detector):
                         },
                         "extraction": {
                             "tool": "ffmpeg",
-                            "version": str(self._build_info.get("version")),
+                            "version": str(build_info.get("version")),
                             "parameters": {"pts_ms": pts_ms, "source": "original_video"},
                             "warnings": [],
                         },
@@ -702,10 +733,11 @@ class VideoPipelineDetector(Detector):
 
         return WorkspaceDetectorResult(
             raw={
-                "ffmpeg_build": self._build_info,
+                "ffmpeg_build": build_info,
                 "videos": raw_videos,
                 "subtitles": raw_subtitles,
             },
             findings_by_asset=findings_by_asset,
             derived_assets=derived_assets,
+            warnings=video_warnings,
         )

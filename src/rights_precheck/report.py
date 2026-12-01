@@ -2,16 +2,29 @@ from __future__ import annotations
 
 import csv
 import json
+import os
 from pathlib import Path
 from typing import Any
+import uuid
 
 from .models import Asset, ErrorRecord, Finding
 
+_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
 
 def _atomic_text(path: Path, text: str) -> None:
-    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary = path.with_name(f"{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
     temporary.write_text(text, encoding="utf-8")
     temporary.replace(path)
+
+
+def _csv_safe(value: Any) -> str:
+    """Neutralize spreadsheet formula injection (CSV/DDE) while keeping human readability."""
+    text = "" if value is None else str(value)
+    stripped = text.lstrip(" ")
+    if stripped and stripped[0] in _CSV_FORMULA_PREFIXES:
+        return "'" + text
+    return text
 
 
 def read_run_document(run_dir: Path) -> dict[str, Any]:
@@ -31,7 +44,14 @@ def _jsonl(path: Path, records: list[Any]) -> None:
 
 
 def _cell(value: Any) -> str:
-    return str(value).replace("|", "\\|").replace("\n", " ")
+    text = "" if value is None else str(value)
+    return (
+        text.replace("\\", "\\\\")
+        .replace("|", "\\|")
+        .replace("`", "\\`")
+        .replace("\r", " ")
+        .replace("\n", " ")
+    )
 
 
 def _format_location(path_text: str, location: dict[str, Any] | None) -> str:
@@ -114,21 +134,22 @@ def _markdown(
         "",
         "## 检测器与组件登记",
         "",
-        "| 检测器 | 粒度 | 可用性 | 组件与许可 |",
-        "|---|---|---|---|",
+        "| 检测器 | 粒度 | 可用性 | 本次执行 | 组件与许可 |",
+        "|---|---|---|---|---|",
     ]
     if not detectors_manifest:
-        lines.append("| （当前未启用内容检测器，本次仅完成素材盘点） | - | - | - |")
+        lines.append("| （当前未启用内容检测器，本次仅完成素材盘点） | - | - | - | - |")
     for entry in detectors_manifest:
         avail = entry.get("availability", {})
         avail_text = "available" if avail.get("available") else f"unavailable: {avail.get('reason', '')}"
+        exec_status = entry.get("execution_status", "not_applicable")
         components = entry.get("components", [])
         comp_text = "；".join(
             f"{item.get('name', '?')} ({item.get('code_license', '?')})" for item in components
         ) or "-"
         lines.append(
             f"| {_cell(entry.get('detector_id', '?'))}@{_cell(entry.get('version', '?'))} | "
-            f"{_cell(entry.get('scope', 'file'))} | {_cell(avail_text)} | {_cell(comp_text)} |"
+            f"{_cell(entry.get('scope', 'file'))} | {_cell(avail_text)} | {_cell(exec_status)} | {_cell(comp_text)} |"
         )
 
     lines.extend([
@@ -143,15 +164,20 @@ def _markdown(
         "",
         "## 素材清单",
         "",
-        "| 路径 | 类型 | MIME | 覆盖状态 | SHA-256 |",
+        "| 路径 | 类型 | MIME | 覆盖状态 | SHA-256 / 引用标识 |",
         "|---|---|---|---|---|",
     ])
     if not assets:
         lines.append("| （没有读取到素材） | - | - | - | - |")
     for asset in assets:
+        cid_display = (
+            f"{asset.content_id} (未下载外部引用)"
+            if asset.content_id.startswith("urlref:")
+            else asset.content_id
+        )
         lines.append(
             f"| {_cell(asset.path)} | {asset.kind} | {_cell(asset.mime)} | "
-            f"{asset.coverage} | `{asset.content_id}` |"
+            f"{asset.coverage} | `{_cell(cid_display)}` |"
         )
 
     lines.extend([
@@ -213,41 +239,41 @@ def _review_csv(
 ) -> None:
     asset_paths = {asset.asset_id: asset.path for asset in assets}
     fields = ["entry_type", "entry_id", "location", "asset_id", "status", "risk", "reason", "recommendation"]
-    temporary = path.with_suffix(".csv.tmp")
+    temporary = path.with_name(f"{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
     with temporary.open("w", encoding="utf-8", newline="") as target:
         writer = csv.DictWriter(target, fieldnames=fields)
         writer.writeheader()
         for finding in findings:
             writer.writerow({
                 "entry_type": "finding",
-                "entry_id": finding.finding_id,
-                "location": asset_paths.get(finding.asset_id, finding.asset_id),
-                "asset_id": finding.asset_id,
-                "status": finding.status,
-                "risk": finding.risk,
-                "reason": "；".join(finding.missing_evidence),
-                "recommendation": "；".join(finding.recommendations),
+                "entry_id": _csv_safe(finding.finding_id),
+                "location": _csv_safe(asset_paths.get(finding.asset_id, finding.asset_id)),
+                "asset_id": _csv_safe(finding.asset_id),
+                "status": _csv_safe(finding.status),
+                "risk": _csv_safe(finding.risk),
+                "reason": _csv_safe("；".join(finding.missing_evidence)),
+                "recommendation": _csv_safe("；".join(finding.recommendations)),
             })
         for error in errors:
             writer.writerow({
                 "entry_type": "error",
-                "entry_id": error.code,
-                "location": error.path or error.detector or "run",
+                "entry_id": _csv_safe(error.code),
+                "location": _csv_safe(error.path or error.detector or "run"),
                 "asset_id": "",
                 "status": "not_detectable",
                 "risk": "not_assessable",
-                "reason": error.message,
+                "reason": _csv_safe(error.message),
                 "recommendation": "Retry after correcting the error" if error.retryable else "Manual review",
             })
         for warning in warnings:
             writer.writerow({
                 "entry_type": "warning",
-                "entry_id": warning.get("code", "warning"),
-                "location": warning.get("path", "run"),
+                "entry_id": _csv_safe(warning.get("code", "warning")),
+                "location": _csv_safe(warning.get("path", "run")),
                 "asset_id": "",
                 "status": "not_detectable",
                 "risk": "not_assessable",
-                "reason": warning.get("message", ""),
+                "reason": _csv_safe(warning.get("message", "")),
                 "recommendation": "Review the skipped input explicitly if it is in scope",
             })
     temporary.replace(path)

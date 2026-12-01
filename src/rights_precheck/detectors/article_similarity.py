@@ -260,14 +260,15 @@ class ArticleSimilarityDetector(Detector):
             return None
         entries: list[str] = []
         if self.reference_corpus.is_file():
-            st = self.reference_corpus.stat()
-            entries.append(f"{self.reference_corpus.name}:{st.st_size}:{st.st_mtime_ns}")
+            digest = hashlib.sha256(self.reference_corpus.read_bytes()[:4 * 1024 * 1024]).hexdigest()
+            entries.append(f"{self.reference_corpus.name}:{digest}")
         else:
             for path in sorted(self.reference_corpus.rglob("*")):
                 if path.is_file() and ".git" not in path.parts:
-                    st = path.stat()
                     rel = path.relative_to(self.reference_corpus).as_posix()
-                    entries.append(f"{rel}:{st.st_size}:{st.st_mtime_ns}")
+                    with path.open("rb") as fh:
+                        digest = hashlib.sha256(fh.read(4 * 1024 * 1024)).hexdigest()
+                    entries.append(f"{rel}:{digest}")
         return hashlib.sha256("\n".join(entries).encode("utf-8")).hexdigest()[:16]
 
     def check_available(self) -> AvailabilityResult:

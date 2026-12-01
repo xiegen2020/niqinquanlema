@@ -12,7 +12,7 @@ from urllib import request as urllib_request
 import wave
 
 from .. import __version__
-from ..ledger import RightsLedger, ledger_covers_usage
+from ..ledger import RightsLedger, ledger_covers_usage, summarize_ledger_record
 from ..models import ComponentRecord, UsageContext
 from ..snapshot import DEFAULT_USER_AGENT
 from .base import AvailabilityResult, Detector, RunContext, WorkspaceDetectorResult
@@ -130,7 +130,20 @@ def _compute_chromaprint(path: Path, ffmpeg_build: dict[str, Any]) -> dict[str, 
     ffmpeg_bin = ffmpeg_build.get("ffmpeg_path")
     if ffmpeg_bin and "chromaprint" in (ffmpeg_build.get("notable_external_libs") or []):
         res = run_cli(
-            [ffmpeg_bin, "-v", "error", "-i", str(path), "-f", "chromaprint", "-fp_format", "base64", "-"],
+            [
+                ffmpeg_bin,
+                "-v",
+                "error",
+                "-protocol_whitelist",
+                "file,pipe",
+                "-i",
+                str(path),
+                "-f",
+                "chromaprint",
+                "-fp_format",
+                "base64",
+                "-",
+            ],
             timeout_seconds=45.0,
         )
         fp = res.stdout.strip()
@@ -160,8 +173,8 @@ def _query_acoustid(fingerprint: str, duration_s: int, api_key: str) -> dict[str
         return {"ok": False, "error": str(exc)}
 
 
-def _try_faster_whisper(path: Path) -> dict[str, Any] | None:
-    """Only runs when explicitly enabled via env to prevent unrequested model downloads."""
+def _try_faster_whisper(path: Path, *, network_allowed: bool = False) -> dict[str, Any] | None:
+    """Only runs when explicitly enabled via env; forces local_files_only=True whenever offline."""
     if os.environ.get("RIGHTS_PRECHECK_ENABLE_WHISPER", "").strip().lower() not in {"1", "true", "yes"}:
         return None
     try:
@@ -170,7 +183,8 @@ def _try_faster_whisper(path: Path) -> dict[str, Any] | None:
     except Exception:
         return None
     model_id = os.environ.get("RIGHTS_PRECHECK_WHISPER_MODEL", "base").strip() or "base"
-    local_only = os.environ.get("RIGHTS_PRECHECK_WHISPER_LOCAL_ONLY", "true").strip().lower() != "false"
+    env_local_only = os.environ.get("RIGHTS_PRECHECK_WHISPER_LOCAL_ONLY", "true").strip().lower() != "false"
+    local_only = True if not network_allowed else env_local_only
     try:
         model = fw.WhisperModel(model_id, device="cpu", compute_type="int8", local_files_only=local_only)
         segments, info = model.transcribe(str(path), beam_size=3, vad_filter=True)
@@ -209,9 +223,13 @@ class AudioInspectionDetector(Detector):
         self.rights_ledger = rights_ledger or RightsLedger()
         self.window_ms = max(2000, int(window_ms))
         self.overlap_ms = max(0, min(int(overlap_ms), self.window_ms - 1000))
-        self._build_info = inspect_ffmpeg_build()
+        self._build_info_cache: dict[str, Any] | None = None
         acoustid_key = os.environ.get("RIGHTS_PRECHECK_ACOUSTID_API_KEY", "").strip()
         self._acoustid_key = acoustid_key or None
+        self._acoustid_commercial_approved = (
+            os.environ.get("RIGHTS_PRECHECK_ACOUSTID_COMMERCIAL_APPROVED", "").strip().lower() == "true"
+        )
+        self._network_enabled = bool(network_enabled)
 
         super().__init__(
             detector_id="audio_inspect",
@@ -219,29 +237,37 @@ class AudioInspectionDetector(Detector):
             supported_kinds={"audio"},
             scope="workspace",
             requires_network=False,
-            context_sensitive=False,
+            context_sensitive=bool(self._network_enabled and self._acoustid_key),
             config={
                 "window_ms": self.window_ms,
                 "overlap_ms": self.overlap_ms,
                 "ledger_fingerprint": self.rights_ledger.fingerprint(),
-                "acoustid_enabled": bool(network_enabled and self._acoustid_key),
-                "ffmpeg_version": self._build_info.get("version"),
+                "acoustid_enabled": bool(self._network_enabled and self._acoustid_key),
+                "acoustid_commercial_approved": self._acoustid_commercial_approved,
+                "whisper_enabled": os.environ.get("RIGHTS_PRECHECK_ENABLE_WHISPER", "").strip().lower() in {"1", "true", "yes"},
             },
             rules_version="audio-rules-2026-12",
         )
 
+    def _get_build_info(self) -> dict[str, Any]:
+        if self._build_info_cache is None:
+            self._build_info_cache = inspect_ffmpeg_build()
+            self.config["ffmpeg_version"] = self._build_info_cache.get("version")
+        return self._build_info_cache
+
     def check_available(self) -> AvailabilityResult:
-        ffprobe = self._build_info.get("ffprobe_path")
+        build_info = self._get_build_info()
+        ffprobe = build_info.get("ffprobe_path")
         if ffprobe:
             return AvailabilityResult(
                 available=True,
                 reason="ffprobe/ffmpeg available for audio stream inspection and local Chromaprint",
                 resolved_binary=str(ffprobe),
-                detected_version=str(self._build_info.get("version")),
+                detected_version=str(build_info.get("version")),
                 build_info={
-                    "effective_license": self._build_info.get("effective_license"),
-                    "enable_nonfree": self._build_info.get("enable_nonfree"),
-                    "has_chromaprint": "chromaprint" in (self._build_info.get("notable_external_libs") or []),
+                    "effective_license": build_info.get("effective_license"),
+                    "enable_nonfree": build_info.get("enable_nonfree"),
+                    "has_chromaprint": "chromaprint" in (build_info.get("notable_external_libs") or []),
                 },
             )
         return AvailabilityResult(
@@ -251,6 +277,7 @@ class AudioInspectionDetector(Detector):
         )
 
     def components(self) -> list[ComponentRecord]:
+        build_info = self._get_build_info()
         records = [
             ComponentRecord(
                 name="rights-precheck-audio-inspector",
@@ -261,8 +288,8 @@ class AudioInspectionDetector(Detector):
                 notes="区分录音制品权与词曲作品权两层授权台账；Demucs 默认不启用；Panako/Olaf 默认不打包",
             )
         ]
-        if self._build_info.get("ffmpeg_path"):
-            records.append(ffmpeg_component_record(self._build_info))
+        if build_info.get("ffmpeg_path"):
+            records.append(ffmpeg_component_record(build_info))
         if os.environ.get("RIGHTS_PRECHECK_PANAKO_CMD", "").strip():
             records.append(ComponentRecord(
                 name="panako-isolated-poc",
@@ -280,14 +307,24 @@ class AudioInspectionDetector(Detector):
         items: list["InventoryItem"],
         run_ctx: RunContext,
     ) -> WorkspaceDetectorResult:
+        build_info = self._get_build_info()
         findings_by_asset: dict[str, list[dict[str, Any]]] = {}
         raw_audio_entries: list[dict[str, Any]] = []
         fp_index: dict[str, list[str]] = {}
+        failed_asset_ids: list[str] = []
+        audio_errors: list[dict[str, Any]] = []
 
         for item in items:
             asset = item.asset
-            meta = _extract_audio_metadata(item.absolute_path, self._build_info)
+            meta = _extract_audio_metadata(item.absolute_path, build_info)
             if meta.get("failed"):
+                failed_asset_ids.append(asset.asset_id)
+                audio_errors.append({
+                    "code": "audio_probe_failed",
+                    "path": asset.path,
+                    "message": str(meta.get("failure_reason", "audio probe failed")),
+                    "retryable": True,
+                })
                 raw_audio_entries.append({"asset_id": asset.asset_id, "path": asset.path, "error": meta["failure_reason"]})
                 findings_by_asset.setdefault(asset.asset_id, []).append({
                     "method": "audio_probe",
@@ -306,19 +343,19 @@ class AudioInspectionDetector(Detector):
                 overlap_ms=self.overlap_ms,
             )
             tags = meta.get("tags") or {}
-            chromaprint = _compute_chromaprint(item.absolute_path, self._build_info)
+            chromaprint = _compute_chromaprint(item.absolute_path, build_info)
             if chromaprint and chromaprint.get("fingerprint"):
                 fp_index.setdefault(chromaprint["fingerprint"], []).append(asset.path)
 
             acoustid_result: dict[str, Any] | None = None
             acoustid_skipped_reason: str | None = None
             if self._acoustid_key and chromaprint and chromaprint.get("fingerprint"):
-                comm_approved = os.environ.get("RIGHTS_PRECHECK_ACOUSTID_COMMERCIAL_APPROVED", "").lower() == "true"
+                comm_approved = self._acoustid_commercial_approved
                 if not run_ctx.network_allowed:
                     acoustid_skipped_reason = "AcoustID lookup skipped: dual network consent not enabled"
-                elif run_ctx.usage.commercial_use == "yes" and not comm_approved:
+                elif run_ctx.usage.commercial_use in {"yes", "unknown"} and not comm_approved:
                     acoustid_skipped_reason = (
-                        "AcoustID public free service is non-commercial only; skipped for commercial_use=yes"
+                        f"AcoustID public free service is non-commercial only; skipped for commercial_use={run_ctx.usage.commercial_use}"
                     )
                 else:
                     acoustid_result = _query_acoustid(
@@ -327,7 +364,7 @@ class AudioInspectionDetector(Detector):
                         self._acoustid_key,
                     )
 
-            asr_result = _try_faster_whisper(item.absolute_path)
+            asr_result = _try_faster_whisper(item.absolute_path, network_allowed=run_ctx.network_allowed)
             ledger_entry = self.rights_ledger.lookup(asset.content_id, asset.path)
 
             entry_record = {
@@ -425,7 +462,7 @@ class AudioInspectionDetector(Detector):
                     "acoustid_hit": acoustid_hit,
                     "acoustid_skipped_reason": acoustid_skipped_reason,
                     "asr_lyrics_segments": (asr_result or {}).get("segments", [])[:10],
-                    "ledger_record": ledger_entry,
+                    "ledger_record": summarize_ledger_record(ledger_entry),
                 },
                 "coverage": {
                     "database": "local-metadata-and-rights-ledger" + (" + AcoustID" if acoustid_hit else ""),
@@ -456,10 +493,12 @@ class AudioInspectionDetector(Detector):
 
         return WorkspaceDetectorResult(
             raw={
-                "ffmpeg_build": self._build_info,
+                "ffmpeg_build": build_info,
                 "audio_items": raw_audio_entries,
             },
             findings_by_asset=findings_by_asset,
+            failed_asset_ids=sorted(set(failed_asset_ids)),
+            errors=audio_errors,
         )
 
     def evaluate_with_context(
@@ -527,10 +566,16 @@ class AudioInspectionDetector(Detector):
                         template["missing_evidence"] = missing
                         template["recommendations"] = ["在授权台账中补齐录音制品权与词曲作品权两层清权证据及适用场景"]
                 else:
+                    acoustid_hit = bool(evidence.get("acoustid_hit"))
                     template["status"] = "needs_information"
                     template["risk"] = "medium" if usage.commercial_use == "yes" else "needs_evidence"
+                    lead_gap = (
+                        "已获得 AcoustID 录音候选，但授权状态仍待核验"
+                        if acoustid_hit
+                        else "未识别／曲库未命中，版权状态未知"
+                    )
                     template["missing_evidence"] = [
-                        "未识别／曲库未命中，版权状态未知",
+                        lead_gap,
                         "缺少录音制品权（recording_rights）授权凭证",
                         "缺少词曲作品权（composition_rights）授权凭证",
                     ]
@@ -539,4 +584,11 @@ class AudioInspectionDetector(Detector):
                     ]
                 out_list.append(template)
             evaluated_map[asset_key] = out_list
-        return WorkspaceDetectorResult(raw=result.raw, findings_by_asset=evaluated_map)
+        return WorkspaceDetectorResult(
+            raw=result.raw,
+            findings_by_asset=evaluated_map,
+            derived_assets=result.derived_assets,
+            failed_asset_ids=result.failed_asset_ids,
+            errors=result.errors,
+            warnings=result.warnings,
+        )

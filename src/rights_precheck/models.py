@@ -48,10 +48,14 @@ class UsageContext:
     def from_dict(cls, payload: dict[str, Any]) -> "UsageContext":
         if not isinstance(payload, dict):
             raise ValueError("context must be a JSON object")
-        unknown = set(payload) - set(cls.__dataclass_fields__)
+        allowed = set(cls.__dataclass_fields__) | {"schema_version"}
+        unknown = set(payload) - allowed
         if unknown:
             raise ValueError(f"unknown context fields: {sorted(unknown)}")
         values = dict(payload)
+        schema_ver = values.pop("schema_version", None)
+        if schema_ver is not None and schema_ver != SCHEMA_VERSION:
+            raise ValueError(f"unsupported context schema_version: {schema_ver}")
         for name in ("commercial_use", "modifications", "evidence_available"):
             if values.get(name, "unknown") not in {"yes", "no", "unknown"}:
                 raise ValueError(f"{name} must be yes, no, or unknown")

@@ -15,7 +15,7 @@ import xml.etree.ElementTree as ET
 import zipfile
 
 from .. import __version__
-from ..inventory import guess_mime, kind_for
+from ..inventory import guess_mime, is_safe_child_path, kind_for, sha256_file
 from ..models import ComponentRecord, UsageContext, make_asset_id
 from .base import AvailabilityResult, Detector, RunContext, WorkspaceDetectorResult
 from .cli_tool import find_executable, run_cli
@@ -25,6 +25,22 @@ if TYPE_CHECKING:
     from ..inventory import InventoryItem
 
 MAX_ARTICLE_BYTES = 4 * 1024 * 1024
+MAX_DOCX_MEMBERS = 250
+MAX_DOCX_MEMBER_BYTES = 20 * 1024 * 1024
+MAX_DOCX_TOTAL_BYTES = 50 * 1024 * 1024
+
+
+def _read_bounded_bytes(path: Path, limit: int = MAX_ARTICLE_BYTES) -> bytes:
+    with path.open("rb") as fh:
+        return fh.read(limit)
+
+
+def _read_zip_member_bounded(archive: zipfile.ZipFile, member: str, limit: int) -> bytes:
+    with archive.open(member, "r") as fh:
+        data = fh.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError(f"DOCX member '{member}' exceeded uncompressed limit ({limit} bytes)")
+    return data
 
 CC_OR_LICENSE_INLINE_RE = re.compile(
     r"\b(CC[- ]BY(?:[- ]NC)?(?:[- ]SA|[- ]ND)?(?:[- ]\d\.\d)?|CC0[- ]1\.0|"
@@ -378,7 +394,7 @@ def _try_extruct(html_text: str, base_url: str | None) -> tuple[dict[str, Any] |
 
 
 def _extract_html(path: Path, source_url: str | None) -> ExtractedArticle:
-    raw_bytes = path.read_bytes()[:MAX_ARTICLE_BYTES]
+    raw_bytes = _read_bounded_bytes(path, MAX_ARTICLE_BYTES)
     html_text = raw_bytes.decode("utf-8", errors="replace")
 
     inspector = _HtmlDomInspector(base_url=source_url)
@@ -431,7 +447,7 @@ def _extract_html(path: Path, source_url: str | None) -> ExtractedArticle:
 
 
 def _extract_markdown_or_text(path: Path) -> ExtractedArticle:
-    raw_text = path.read_bytes()[:MAX_ARTICLE_BYTES].decode("utf-8", errors="replace").replace("\r\n", "\n")
+    raw_text = _read_bounded_bytes(path, MAX_ARTICLE_BYTES).decode("utf-8", errors="replace").replace("\r\n", "\n")
     result = ExtractedArticle(
         extractor_tool="builtin-markdown" if path.suffix.lower() == ".md" else "builtin-plaintext",
         extractor_version=__version__,
@@ -527,9 +543,15 @@ def _extract_docx(path: Path, work_dir: Path | None) -> ExtractedArticle:
     )
     try:
         with zipfile.ZipFile(path, "r") as archive:
-            names = archive.namelist()
+            infos = archive.infolist()
+            if len(infos) > MAX_DOCX_MEMBERS:
+                raise ValueError(f"DOCX archive exceeded max member count ({MAX_DOCX_MEMBERS})")
+            names = [info.filename for info in infos]
+            total_extracted = 0
             if "word/document.xml" in names:
-                root = ET.fromstring(archive.read("word/document.xml"))
+                doc_bytes = _read_zip_member_bounded(archive, "word/document.xml", MAX_ARTICLE_BYTES)
+                total_extracted += len(doc_bytes)
+                root = ET.fromstring(doc_bytes)
                 paragraphs: list[str] = []
                 for para in root.iter():
                     if para.tag.endswith("}p") or para.tag == "p":
@@ -545,7 +567,9 @@ def _extract_docx(path: Path, work_dir: Path | None) -> ExtractedArticle:
                     result.title = paragraphs[0][:120]
 
             if "docProps/core.xml" in names:
-                core = ET.fromstring(archive.read("docProps/core.xml"))
+                core_bytes = _read_zip_member_bounded(archive, "docProps/core.xml", 1024 * 1024)
+                total_extracted += len(core_bytes)
+                core = ET.fromstring(core_bytes)
                 for elem in core.iter():
                     local = elem.tag.rsplit("}", 1)[-1].lower()
                     val = (elem.text or "").strip()
@@ -563,7 +587,9 @@ def _extract_docx(path: Path, work_dir: Path | None) -> ExtractedArticle:
                         })
 
             if "word/_rels/document.xml.rels" in names:
-                rels = ET.fromstring(archive.read("word/_rels/document.xml.rels"))
+                rels_bytes = _read_zip_member_bounded(archive, "word/_rels/document.xml.rels", 1024 * 1024)
+                total_extracted += len(rels_bytes)
+                rels = ET.fromstring(rels_bytes)
                 for rel in rels:
                     target_mode = rel.attrib.get("TargetMode", "")
                     target = rel.attrib.get("Target", "")
@@ -572,7 +598,10 @@ def _extract_docx(path: Path, work_dir: Path | None) -> ExtractedArticle:
 
             media_entries = sorted(n for n in names if n.startswith("word/media/") and not n.endswith("/"))
             for member in media_entries:
-                data = archive.read(member)
+                data = _read_zip_member_bounded(archive, member, MAX_DOCX_MEMBER_BYTES)
+                total_extracted += len(data)
+                if total_extracted > MAX_DOCX_TOTAL_BYTES:
+                    raise ValueError(f"DOCX archive exceeded cumulative uncompressed limit ({MAX_DOCX_TOTAL_BYTES} bytes)")
                 digest = "sha256:" + hashlib.sha256(data).hexdigest()
                 member_path = Path(member)
                 mime = guess_mime(member_path)
@@ -583,7 +612,9 @@ def _extract_docx(path: Path, work_dir: Path | None) -> ExtractedArticle:
                 if work_dir is not None:
                     dest_dir = work_dir / "docx_media" / hashlib.sha256(str(path).encode("utf-8")).hexdigest()[:12]
                     dest_dir.mkdir(parents=True, exist_ok=True)
-                    dest = dest_dir / member_path.name
+                    member_slug = hashlib.sha256(member.encode("utf-8")).hexdigest()[:8]
+                    safe_base = re.sub(r"[^A-Za-z0-9._-]", "_", member_path.name) or "media.bin"
+                    dest = dest_dir / f"{member_slug}_{safe_base}"
                     dest.write_bytes(data)
                     extracted_file = str(dest)
                 result.embedded_media.append({
@@ -597,7 +628,7 @@ def _extract_docx(path: Path, work_dir: Path | None) -> ExtractedArticle:
                     "mime": mime,
                     "local_extracted_path": extracted_file,
                 })
-    except (zipfile.BadZipFile, ET.ParseError, OSError) as exc:
+    except (zipfile.BadZipFile, ET.ParseError, OSError, ValueError) as exc:
         result.failed = True
         result.failure_reason = f"failed to parse DOCX archive: {exc}"
     return result
@@ -615,7 +646,8 @@ def _extract_via_docling(path: Path, work_dir: Path | None) -> ExtractedArticle:
                 "(install via `uv tool install docling` or set RIGHTS_PRECHECK_DOCLING)"
             ),
         )
-    out_dir = (work_dir / "docling_out") if work_dir is not None else path.parent
+    doc_slug = hashlib.sha256(str(path).encode("utf-8")).hexdigest()[:12]
+    out_dir = (work_dir / "docling_out" / doc_slug) if work_dir is not None else path.parent
     out_dir.mkdir(parents=True, exist_ok=True)
     cmd = run_cli([binary, "--to", "md", "--output", str(out_dir), str(path)], cwd=out_dir, timeout_seconds=300.0)
     if cmd.timed_out or cmd.returncode != 0:
@@ -629,7 +661,7 @@ def _extract_via_docling(path: Path, work_dir: Path | None) -> ExtractedArticle:
     md_candidate = out_dir / f"{path.stem}.md"
     if not md_candidate.is_file():
         candidates = sorted(out_dir.glob("*.md"))
-        md_candidate = candidates[0] if candidates else md_candidate
+        md_candidate = candidates[0] if len(candidates) == 1 else md_candidate
     if not md_candidate.is_file():
         return ExtractedArticle(
             extractor_tool="docling",
@@ -746,6 +778,8 @@ class ArticleInspectionDetector(Detector):
         findings_by_asset: dict[str, list[dict[str, Any]]] = {}
         derived_assets: list[dict[str, Any]] = []
         raw_articles: list[dict[str, Any]] = []
+        failed_asset_ids: list[str] = []
+        article_errors: list[dict[str, Any]] = []
 
         for item in items:
             asset = item.asset
@@ -779,6 +813,13 @@ class ArticleInspectionDetector(Detector):
             })
 
             if extracted.failed:
+                failed_asset_ids.append(asset.asset_id)
+                article_errors.append({
+                    "code": "article_extraction_failed",
+                    "path": asset.path,
+                    "message": extracted.failure_reason or "文档正文提取失败",
+                    "retryable": True,
+                })
                 findings_by_asset.setdefault(asset.asset_id, []).append({
                     "method": "article_extraction",
                     "status": "not_detectable",
@@ -792,25 +833,36 @@ class ArticleInspectionDetector(Detector):
 
             # 1. Emit derived embedded media assets (images / audio / video) into unified inventory
             for idx, media in enumerate(extracted.embedded_media):
-                src = media.get("src", "")
+                src = str(media.get("src", "") or "").strip()
                 container_path = media.get("container_path") or f"embedded[{idx}]"
                 media_kind = media.get("kind", "image")
+                resolved_local_extracted: str | None = media.get("local_extracted_path")
                 if media.get("sha256"):
                     cid = media["sha256"]
                     size = int(media.get("size", 0))
                     mime = media.get("mime") or guess_mime(Path(src))
                     src_url = None
                 else:
-                    # Try resolving local relative image path if present on disk
-                    local_candidate = (item.absolute_path.parent / src).resolve() if src and not src.startswith(("http://", "https://", "data:")) else None
-                    if local_candidate and local_candidate.is_file():
-                        data = local_candidate.read_bytes()
-                        cid = "sha256:" + hashlib.sha256(data).hexdigest()
-                        size = len(data)
+                    # Strictly resolve local relative media paths ONLY inside run_ctx.input_root (block UNC / .. / symlinks / junctions)
+                    local_candidate: Path | None = None
+                    if (
+                        src
+                        and not src.startswith(("http://", "https://", "data:", "//", "\\\\"))
+                        and not Path(src).is_absolute()
+                    ):
+                        clean_src = urllib_parse.unquote(src.split("#", 1)[0].split("?", 1)[0])
+                        probe = item.absolute_path.parent / clean_src
+                        if probe.exists() and is_safe_child_path(probe, run_ctx.input_root) and probe.is_file():
+                            local_candidate = probe.resolve()
+                    if local_candidate is not None:
+                        cid = "sha256:" + sha256_file(local_candidate)
+                        size = local_candidate.stat().st_size
                         mime = guess_mime(local_candidate)
                         src_url = None
+                        resolved_local_extracted = str(local_candidate)
                     else:
-                        cid = "sha256:" + hashlib.sha256(f"ref:{src}".encode("utf-8")).hexdigest()
+                        # Un-downloaded external URL or unresolved reference: NEVER fake a file SHA-256
+                        cid = "urlref:" + hashlib.sha256(f"ref:{src}".encode("utf-8")).hexdigest()
                         size = 0
                         mime = guess_mime(Path(urllib_parse.urlparse(src).path or "media.bin"))
                         src_url = src if src.startswith(("http://", "https://")) else None
@@ -832,7 +884,7 @@ class ArticleInspectionDetector(Detector):
                         "embedded_src": src,
                         "alt": media.get("alt", ""),
                         "caption": media.get("caption", ""),
-                        "local_extracted_path": media.get("local_extracted_path"),
+                        "local_extracted_path": resolved_local_extracted,
                     },
                     "extraction": {
                         "tool": extracted.extractor_tool,
@@ -962,6 +1014,8 @@ class ArticleInspectionDetector(Detector):
             raw={"articles": raw_articles},
             findings_by_asset=findings_by_asset,
             derived_assets=derived_assets,
+            failed_asset_ids=sorted(set(failed_asset_ids)),
+            errors=article_errors,
         )
 
     def evaluate_with_context(
@@ -979,4 +1033,7 @@ class ArticleInspectionDetector(Detector):
             raw=result.raw,
             findings_by_asset=evaluated_map,
             derived_assets=result.derived_assets,
+            failed_asset_ids=result.failed_asset_ids,
+            errors=result.errors,
+            warnings=result.warnings,
         )

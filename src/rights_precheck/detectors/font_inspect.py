@@ -53,9 +53,15 @@ def _decode_sfnt_name_bytes(raw: bytes, platform_id: int, encoding_id: int) -> s
     return raw.decode("utf-8", errors="replace").strip("\x00").strip()
 
 
+MAX_FONT_BYTES = 32 * 1024 * 1024
+
+
 def parse_sfnt_name_table_stdlib(path: Path) -> dict[str, Any]:
     """Pure standard-library SFNT (TTF/OTF) `name` table parser for zero-dependency inspection."""
-    data = path.read_bytes()
+    with path.open("rb") as fh:
+        data = fh.read(MAX_FONT_BYTES + 1)
+    if len(data) > MAX_FONT_BYTES:
+        return {"failed": True, "failure_reason": f"font file exceeded {MAX_FONT_BYTES} byte safety bound"}
     if len(data) < 12:
         return {"failed": True, "failure_reason": "file too small to be a valid SFNT font"}
     sfnt_version = data[:4]
@@ -273,6 +279,8 @@ class FontInspectionDetector(Detector):
     ) -> WorkspaceDetectorResult:
         findings_by_asset: dict[str, list[dict[str, Any]]] = {}
         raw_fonts: list[dict[str, Any]] = []
+        failed_asset_ids: list[str] = []
+        font_errors: list[dict[str, Any]] = []
 
         for item in items:
             asset = item.asset
@@ -293,6 +301,13 @@ class FontInspectionDetector(Detector):
             })
 
             if parsed.get("failed"):
+                failed_asset_ids.append(asset.asset_id)
+                font_errors.append({
+                    "code": "font_parse_failed",
+                    "path": asset.path,
+                    "message": parsed.get("failure_reason") or "字体元数据解析失败",
+                    "retryable": True,
+                })
                 findings_by_asset.setdefault(asset.asset_id, []).append({
                     "method": "font_file_parse",
                     "status": "not_detectable",
@@ -355,6 +370,8 @@ class FontInspectionDetector(Detector):
         return WorkspaceDetectorResult(
             raw={"fonts": raw_fonts},
             findings_by_asset=findings_by_asset,
+            failed_asset_ids=sorted(set(failed_asset_ids)),
+            errors=font_errors,
         )
 
     def evaluate_with_context(
@@ -394,13 +411,28 @@ class FontInspectionDetector(Detector):
                     conditions: list[str] = ["retain_font_copyright_and_license"]
                     if not wl.get("source_url") or not wl.get("license"):
                         missing.append("字体白名单记录不完整（缺少官方来源 URL 或逐字体 LICENSE 字段）")
-                    if usage.commercial_use == "yes" and wl.get("commercial_use") is False:
-                        template["status"] = "confirmed_conflict"
-                        template["risk"] = "high"
-                        template["missing_evidence"] = ["白名单明确标明该字体不允许商业使用"]
-                        template["recommendations"] = [SAFE_OPEN_FONT_RECOMMENDATIONS]
-                        out_list.append(template)
-                        continue
+                    if not wl.get("version"):
+                        missing.append("字体白名单缺少具体官方版本号（version）")
+                    if not (wl.get("checked_at") or wl.get("reviewed_at")):
+                        missing.append("字体白名单缺少审核日期（checked_at/reviewed_at）")
+                    if usage.commercial_use == "yes":
+                        if wl.get("commercial_use") is False:
+                            template["status"] = "confirmed_conflict"
+                            template["risk"] = "high"
+                            template["missing_evidence"] = ["白名单明确标明该字体不允许商业使用"]
+                            template["recommendations"] = [SAFE_OPEN_FONT_RECOMMENDATIONS]
+                            out_list.append(template)
+                            continue
+                        if wl.get("commercial_use") is not True:
+                            missing.append("字体白名单未显式确认允许商业使用（commercial_use != true）")
+                    if usage.distribution == "distribution":
+                        if wl.get("redistribution_allowed") is False or wl.get("embedding_allowed") is False:
+                            template["status"] = "confirmed_conflict"
+                            template["risk"] = "high"
+                            template["missing_evidence"] = ["白名单标明该字体限制嵌入或对外再分发"]
+                            template["recommendations"] = [SAFE_OPEN_FONT_RECOMMENDATIONS]
+                            out_list.append(template)
+                            continue
                     if wl.get("reserved_font_name"):
                         conditions.append(f"reserved_font_name:{wl['reserved_font_name']}")
                         if usage.modifications == "yes" or has_subset:
@@ -446,4 +478,11 @@ class FontInspectionDetector(Detector):
                 ]
                 out_list.append(template)
             evaluated_map[asset_key] = out_list
-        return WorkspaceDetectorResult(raw=result.raw, findings_by_asset=evaluated_map)
+        return WorkspaceDetectorResult(
+            raw=result.raw,
+            findings_by_asset=evaluated_map,
+            derived_assets=result.derived_assets,
+            failed_asset_ids=result.failed_asset_ids,
+            errors=result.errors,
+            warnings=result.warnings,
+        )

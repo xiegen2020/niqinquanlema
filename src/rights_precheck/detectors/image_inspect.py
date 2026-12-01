@@ -13,7 +13,7 @@ import xml.etree.ElementTree as ET
 import zlib
 
 from .. import __version__
-from ..ledger import RightsLedger, ledger_covers_usage
+from ..ledger import RightsLedger, ledger_covers_usage, summarize_ledger_record
 from ..models import ComponentRecord, UsageContext
 from .base import AvailabilityResult, Detector, RunContext, WorkspaceDetectorResult
 from .cli_tool import find_executable, run_cli
@@ -49,8 +49,21 @@ def _extract_xmp_fields(xml_bytes: bytes) -> dict[str, str]:
     return fields
 
 
+MAX_IMAGE_METADATA_BYTES = 8 * 1024 * 1024
+MAX_ZLIB_TEXT_BYTES = 512 * 1024
+
+
+def _safe_zlib_decompress(payload: bytes, max_bytes: int = MAX_ZLIB_TEXT_BYTES) -> bytes:
+    decompressor = zlib.decompressobj()
+    out = decompressor.decompress(payload, max_bytes + 1)
+    if len(out) > max_bytes or decompressor.unconsumed_tail:
+        raise zlib.error("compressed text chunk exceeded safety bound")
+    return out
+
+
 def _builtin_image_metadata(path: Path) -> dict[str, Any]:
-    raw = path.read_bytes()[: 8 * 1024 * 1024]
+    with path.open("rb") as fh:
+        raw = fh.read(MAX_IMAGE_METADATA_BYTES)
     meta: dict[str, Any] = {
         "tool": "builtin-image-parser",
         "width": None,
@@ -81,7 +94,7 @@ def _builtin_image_metadata(path: Path) -> dict[str, Any]:
                 key_b, rest = chunk.split(b"\x00", 1)
                 if len(rest) >= 2 and rest[0] == 0:
                     try:
-                        val = zlib.decompress(rest[1:]).decode("latin-1", errors="replace").strip()
+                        val = _safe_zlib_decompress(rest[1:]).decode("latin-1", errors="replace").strip()
                         meta["fields"][f"png:{key_b.decode('latin-1', errors='replace').lower()}"] = val[:400]
                     except zlib.error:
                         pass
@@ -93,7 +106,7 @@ def _builtin_image_metadata(path: Path) -> dict[str, Any]:
                     text_bytes = parts[4]
                     if comp_flag == b"\x01":
                         try:
-                            text_bytes = zlib.decompress(text_bytes)
+                            text_bytes = _safe_zlib_decompress(text_bytes)
                         except zlib.error:
                             text_bytes = b""
                     val = text_bytes.decode("utf-8", errors="replace").strip()
@@ -158,28 +171,52 @@ def _extract_image_metadata(path: Path, exiftool_bin: str | None) -> dict[str, A
     return _builtin_image_metadata(path)
 
 
-def _check_c2pa(path: Path, c2patool_bin: str | None) -> dict[str, Any] | None:
+def _check_c2pa(
+    path: Path,
+    c2patool_bin: str | None,
+    *,
+    work_dir: Path | None = None,
+    network_allowed: bool = False,
+) -> dict[str, Any] | None:
     if not c2patool_bin:
         return None
-    # Offline-safe invocation: do not fetch remote trust lists by default
-    res = run_cli([c2patool_bin, str(path), "--no_trust"], timeout_seconds=30.0)
+    # Offline-safe invocation: explicitly disable remote manifest fetches and remote trust checks
+    cmd = [c2patool_bin, str(path), "--no_trust"]
+    if not network_allowed and work_dir is not None:
+        settings_path = work_dir / "c2pa_offline_settings.json"
+        if not settings_path.is_file():
+            settings_path.write_text(
+                json.dumps({
+                    "verify": {
+                        "remote_manifest_fetch": False,
+                        "verify_trust": False,
+                    }
+                }),
+                encoding="utf-8",
+            )
+        cmd.extend(["--settings", str(settings_path)])
+    res = run_cli(cmd, timeout_seconds=30.0)
     if res.timed_out:
-        return {"tool": "c2patool", "present": False, "error": "timeout"}
+        return {"tool": "c2patool", "status": "error", "present": False, "error": "timeout"}
     if res.returncode != 0:
-        # c2patool exits non-zero when no manifest is present; capture cleanly
         stderr = (res.stderr or res.stdout).strip()[:300]
-        return {"tool": "c2patool", "present": False, "note": stderr}
+        lowered = stderr.lower()
+        if "no claim" in lowered or "no jumb" in lowered or "no manifest" in lowered or "not found" in lowered:
+            return {"tool": "c2patool", "status": "no_manifest", "present": False, "note": stderr}
+        return {"tool": "c2patool", "status": "error", "present": False, "error": stderr}
     try:
         payload = json.loads(res.stdout)
         return {
             "tool": "c2patool",
+            "status": "verified_offline",
             "present": True,
             "network_trust_checked": False,
+            "remote_manifest_fetch_allowed": bool(network_allowed),
             "active_manifest": payload.get("active_manifest") if isinstance(payload, dict) else None,
             "raw": payload,
         }
     except json.JSONDecodeError:
-        return {"tool": "c2patool", "present": False, "note": "non-JSON output"}
+        return {"tool": "c2patool", "status": "error", "present": False, "error": "non-JSON output"}
 
 
 def _compute_perceptual_hashes(path: Path) -> dict[str, Any] | None:
@@ -249,8 +286,9 @@ class ImageInspectionDetector(Detector):
 
     def __init__(self, *, rights_ledger: RightsLedger | None = None) -> None:
         self.rights_ledger = rights_ledger or RightsLedger()
-        self._exiftool = find_executable(["exiftool"], env_var="RIGHTS_PRECHECK_EXIFTOOL")
-        self._c2patool = find_executable(["c2patool"], env_var="RIGHTS_PRECHECK_C2PATOOL")
+        self._exiftool_cache: str | None = None
+        self._c2patool_cache: str | None = None
+        self._tools_resolved = False
         super().__init__(
             detector_id="image_inspect",
             version=__version__,
@@ -259,22 +297,31 @@ class ImageInspectionDetector(Detector):
             requires_network=False,
             context_sensitive=False,
             config={
-                "has_exiftool": bool(self._exiftool),
-                "has_c2patool": bool(self._c2patool),
                 "ledger_fingerprint": self.rights_ledger.fingerprint(),
             },
             rules_version="image-rules-2026-12",
         )
 
+    def _resolve_tools(self) -> tuple[str | None, str | None]:
+        if not self._tools_resolved:
+            self._exiftool_cache = find_executable(["exiftool"], env_var="RIGHTS_PRECHECK_EXIFTOOL")
+            self._c2patool_cache = find_executable(["c2patool"], env_var="RIGHTS_PRECHECK_C2PATOOL")
+            self._tools_resolved = True
+            self.config["has_exiftool"] = bool(self._exiftool_cache)
+            self.config["has_c2patool"] = bool(self._c2patool_cache)
+        return self._exiftool_cache, self._c2patool_cache
+
     def check_available(self) -> AvailabilityResult:
+        exiftool, c2patool = self._resolve_tools()
         return AvailabilityResult(
             available=True,
             reason="Built-in image metadata & ledger inspection ready (optional ExifTool/c2patool/ImageHash/OpenCV)",
-            resolved_binary=self._exiftool or self._c2patool,
+            resolved_binary=exiftool or c2patool,
             detected_version=__version__,
         )
 
     def components(self) -> list[ComponentRecord]:
+        exiftool, c2patool = self._resolve_tools()
         records = [
             ComponentRecord(
                 name="rights-precheck-image-inspector",
@@ -285,7 +332,7 @@ class ImageInspectionDetector(Detector):
                 notes="图片元数据、C2PA 离线核验、本地近重复预分组与人脸最小存在性提醒",
             )
         ]
-        if self._exiftool:
+        if exiftool:
             records.append(ComponentRecord(
                 name="exiftool",
                 version="external",
@@ -294,7 +341,7 @@ class ImageInspectionDetector(Detector):
                 source_url="https://exiftool.org/",
                 commercial_status="verified",
             ))
-        if self._c2patool:
+        if c2patool:
             records.append(ComponentRecord(
                 name="c2patool",
                 version="external",
@@ -322,11 +369,17 @@ class ImageInspectionDetector(Detector):
         hash_entries: list[dict[str, Any]] = []
         sha_groups: dict[str, list[InventoryItem]] = {}
 
+        exiftool, c2patool = self._resolve_tools()
         for item in items:
             asset = item.asset
             sha_groups.setdefault(asset.content_id, []).append(item)
-            meta = _extract_image_metadata(item.absolute_path, self._exiftool)
-            c2pa = _check_c2pa(item.absolute_path, self._c2patool)
+            meta = _extract_image_metadata(item.absolute_path, exiftool)
+            c2pa = _check_c2pa(
+                item.absolute_path,
+                c2patool,
+                work_dir=run_ctx.work_dir,
+                network_allowed=run_ctx.network_allowed,
+            )
             phash_info = _compute_perceptual_hashes(item.absolute_path)
             face_info = _detect_face_presence_yunet(item.absolute_path)
             ledger_entry = self.rights_ledger.lookup(asset.content_id, asset.path)
@@ -375,8 +428,9 @@ class ImageInspectionDetector(Detector):
                     "metadata_tool": meta.get("tool"),
                     "metadata_fields": meta.get("fields", {}),
                     "c2pa_present": bool(c2pa and c2pa.get("present")),
+                    "c2pa_status": c2pa.get("status") if c2pa else "not_installed",
                     "perceptual_hash": phash_info["phash"] if phash_info else None,
-                    "ledger_record": ledger_entry,
+                    "ledger_record": summarize_ledger_record(ledger_entry),
                 },
                 "coverage": {
                     "database": "local-image-metadata-and-ledger",
@@ -510,4 +564,11 @@ class ImageInspectionDetector(Detector):
                     ]
                 out_list.append(template)
             evaluated_map[asset_key] = out_list
-        return WorkspaceDetectorResult(raw=result.raw, findings_by_asset=evaluated_map)
+        return WorkspaceDetectorResult(
+            raw=result.raw,
+            findings_by_asset=evaluated_map,
+            derived_assets=result.derived_assets,
+            failed_asset_ids=result.failed_asset_ids,
+            errors=result.errors,
+            warnings=result.warnings,
+        )

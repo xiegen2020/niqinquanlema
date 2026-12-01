@@ -51,6 +51,11 @@ def _parser() -> argparse.ArgumentParser:
         help="Also export an optional SPDX 2.3 JSON supplement (spdx.json) alongside internal evidence files",
     )
     scan.add_argument("--allow-network", action="store_true")
+    scan.add_argument(
+        "--allow-private-urls",
+        action="store_true",
+        help="Explicit opt-in to allow fetching localhost/private-network URLs when dual network consent is enabled",
+    )
     subcommands.add_parser(
         "doctor",
         help="Inspect local Python runtime, built-in detectors, optional packages, FFmpeg buildconf, and external CLI availability",
@@ -149,6 +154,7 @@ def main(argv: list[str] | None = None) -> int:
         summary = ScanEngine(
             detectors=detectors,
             allow_network=args.allow_network,
+            allow_private_urls=args.allow_private_urls,
             optional_detector_ids=optional_ids,
             export_spdx=args.export_spdx,
         ).run(

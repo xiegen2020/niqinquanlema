@@ -18,6 +18,8 @@ class RunContext:
     work_dir: Path
     network_allowed: bool
     derived_dir: Path | None = None
+    target_path: Path | None = None
+    input_is_file: bool = False
 
 
 @dataclass(frozen=True)
@@ -68,6 +70,9 @@ class WorkspaceDetectorResult:
     raw: dict[str, Any]
     findings_by_asset: dict[str, list[dict[str, Any]]]
     derived_assets: list[dict[str, Any]] = field(default_factory=list)
+    failed_asset_ids: list[str] = field(default_factory=list)
+    errors: list[dict[str, Any]] = field(default_factory=list)
+    warnings: list[dict[str, Any]] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         if not isinstance(self.raw, dict):
@@ -83,6 +88,10 @@ class WorkspaceDetectorResult:
             isinstance(entry, dict) for entry in self.derived_assets
         ):
             raise ValueError("derived_assets must be a list of dictionaries")
+        if not isinstance(self.failed_asset_ids, list) or not all(
+            isinstance(aid, str) for aid in self.failed_asset_ids
+        ):
+            raise ValueError("failed_asset_ids must be a list of strings")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -90,6 +99,9 @@ class WorkspaceDetectorResult:
             "raw": self.raw,
             "findings_by_asset": self.findings_by_asset,
             "derived_assets": self.derived_assets,
+            "failed_asset_ids": self.failed_asset_ids,
+            "errors": self.errors,
+            "warnings": self.warnings,
         }
 
     @classmethod
@@ -102,6 +114,9 @@ class WorkspaceDetectorResult:
             raw=payload["raw"],
             findings_by_asset=payload["findings_by_asset"],
             derived_assets=payload.get("derived_assets", []),
+            failed_asset_ids=payload.get("failed_asset_ids", []),
+            errors=payload.get("errors", []),
+            warnings=payload.get("warnings", []),
         )
 
 

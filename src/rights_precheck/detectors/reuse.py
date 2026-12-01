@@ -24,7 +24,10 @@ def _norm_path(raw_path: str, input_root: Path | None = None) -> str:
             return candidate.resolve().relative_to(input_root.resolve()).as_posix()
         except ValueError:
             pass
-    return raw_path.replace("\\", "/").lstrip("./")
+    cleaned = raw_path.replace("\\", "/")
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    return cleaned
 
 
 def _extract_id_list(raw: Any) -> list[str]:
@@ -64,7 +67,7 @@ class ReuseDetector(Detector):
         super().__init__(
             detector_id="reuse",
             version="external",
-            supported_kinds={"code", "text", "webpage"},
+            supported_kinds={"code"},
             scope="workspace",
             requires_network=False,
             context_sensitive=False,
@@ -145,6 +148,18 @@ class ReuseDetector(Detector):
         avail = self.check_available()
         if not avail.available or not avail.resolved_binary:
             raise ToolMissingError(avail.reason or "reuse executable not found")
+
+        if run_ctx.input_is_file:
+            return WorkspaceDetectorResult(
+                raw={"skipped": True, "reason": "single_file_input"},
+                findings_by_asset={},
+                warnings=[{
+                    "code": "reuse_skipped_single_file",
+                    "detector": self.detector_id,
+                    "path": str(run_ctx.target_path or run_ctx.input_root),
+                    "message": "REUSE lint requires a repository root; skipped for isolated single-file target to avoid reading sibling files",
+                }],
+            )
 
         command = [
             avail.resolved_binary,
@@ -274,10 +289,19 @@ class ReuseDetector(Detector):
                 ],
             })
 
+        failed_asset_ids: list[str] = []
+        reuse_errors: list[dict[str, Any]] = []
         for rel_path in sorted(read_error_paths):
             asset_id = path_to_asset.get(rel_path)
             if asset_id is None:
                 continue
+            failed_asset_ids.append(asset_id)
+            reuse_errors.append({
+                "code": "reuse_read_error",
+                "path": rel_path,
+                "message": "REUSE could not read file declaration",
+                "retryable": True,
+            })
             findings_by_asset.setdefault(asset_id, []).append({
                 "method": "reuse_read_error",
                 "status": "not_detectable",
@@ -343,7 +367,12 @@ class ReuseDetector(Detector):
         if workspace_findings:
             findings_by_asset["__workspace__"] = workspace_findings
 
-        return WorkspaceDetectorResult(raw=payload, findings_by_asset=findings_by_asset)
+        return WorkspaceDetectorResult(
+            raw=payload,
+            findings_by_asset=findings_by_asset,
+            failed_asset_ids=sorted(set(failed_asset_ids)),
+            errors=reuse_errors,
+        )
 
     def evaluate_with_context(
         self,
@@ -356,4 +385,11 @@ class ReuseDetector(Detector):
                 normalize_license_fields(deepcopy(template), usage, source_kind="declaration_only")
                 for template in templates
             ]
-        return WorkspaceDetectorResult(raw=result.raw, findings_by_asset=evaluated_map)
+        return WorkspaceDetectorResult(
+            raw=result.raw,
+            findings_by_asset=evaluated_map,
+            derived_assets=result.derived_assets,
+            failed_asset_ids=result.failed_asset_ids,
+            errors=result.errors,
+            warnings=result.warnings,
+        )

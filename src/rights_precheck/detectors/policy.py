@@ -5,40 +5,21 @@ from typing import Any
 
 from ..models import UsageContext
 
-PERMISSIVE_TOKENS = (
-    "mit",
-    "apache-2.0",
-    "apache 2.0",
-    "bsd-2-clause",
-    "bsd-3-clause",
-    "bsd-0-clause",
-    "0bsd",
-    "isc",
-    "unlicense",
-    "cc0-1.0",
-    "zlib",
-    "bsl-1.0",
-    "wtfpl",
-    "artistic-2.0",
-    "psf-2.0",
+PERMISSIVE_RE = re.compile(
+    r"(?<![a-z0-9-])("
+    r"mit(?:-0)?|apache-2\.0|apache\s+2\.0|bsd-[023]-clause(?:-clear)?|0bsd|"
+    r"isc|unlicense|cc0-1\.0|zlib|bsl-1\.0|wtfpl|artistic-2\.0|psf-2\.0|"
+    r"ofl-1\.1(?:-no-rfn|-rfn)?|cc-by-(?:3\.0|4\.0)"
+    r")(?![a-z0-9-])",
+    re.IGNORECASE,
 )
-
-WEAK_COPYLEFT_TOKENS = (
-    "lgpl-",
-    "mpl-2.0",
-    "mpl-1.1",
-    "epl-1.0",
-    "epl-2.0",
-    "cddl-",
-    "cc-by-sa",
+WEAK_COPYLEFT_RE = re.compile(
+    r"(?<![a-z0-9-])(lgpl-[0-9.]+[^\s)]*|mpl-(?:1\.1|2\.0)|epl-(?:1\.0|2\.0)|cddl-[0-9.]+|cc-by-sa[^\s)]*)(?![a-z0-9-])",
+    re.IGNORECASE,
 )
-
-STRONG_COPYLEFT_TOKENS = (
-    "agpl-",
-    "gpl-",
-    "sspl-",
-    "eupl-",
-    "oscl-",
+STRONG_COPYLEFT_RE = re.compile(
+    r"(?<![a-z0-9-])(agpl-[0-9.]+[^\s)]*|gpl-[0-9.]+[^\s)]*|sspl-[0-9.]+|eupl-[0-9.]+|oscl-[0-9.]+)(?![a-z0-9-])",
+    re.IGNORECASE,
 )
 
 NON_COMMERCIAL_PATTERN = re.compile(
@@ -50,37 +31,79 @@ PROPRIETARY_PATTERN = re.compile(
     re.IGNORECASE,
 )
 UNKNOWN_PATTERN = re.compile(
-    r"(^unknown$|unknown-license|licenseref-scancode-unknown|noassertion|none)",
+    r"(^unknown$|unknown-license|licenseref-scancode-unknown|^noassertion$|^none$)",
     re.IGNORECASE,
 )
 
 
-def classify_license_expression(expression: str | None) -> str:
-    """Categorize a license string into broad evidence buckets without legal determination."""
-    if not expression or not expression.strip():
-        return "missing"
-    normalized = expression.strip()
-    lowered = normalized.lower()
+def _split_top_level_or(expression: str) -> list[str]:
+    """Split an SPDX-like expression on top-level OR operators outside parentheses."""
+    branches: list[str] = []
+    depth = 0
+    buf: list[str] = []
+    tokens = re.split(r"(\s+|\(|\))", expression)
+    for tok in tokens:
+        if tok == "(":
+            depth += 1
+            buf.append(tok)
+        elif tok == ")":
+            depth = max(0, depth - 1)
+            buf.append(tok)
+        elif depth == 0 and tok.upper() == "OR":
+            part = "".join(buf).strip()
+            if part:
+                branches.append(part)
+            buf = []
+        else:
+            buf.append(tok)
+    tail = "".join(buf).strip()
+    if tail:
+        branches.append(tail)
+    return branches or [expression.strip()]
 
+
+def _classify_conjunctive_branch(branch: str) -> str:
+    cleaned = branch.strip().strip("()").strip()
+    if not cleaned:
+        return "missing"
+    lowered = cleaned.lower()
     if UNKNOWN_PATTERN.search(lowered):
         return "unknown"
     if NON_COMMERCIAL_PATTERN.search(lowered):
         return "non_commercial"
     if PROPRIETARY_PATTERN.search(lowered):
         return "proprietary"
-
-    # Check strong copyleft before permissive so dual/AND expressions don't silently downgrade.
-    if any(token in lowered for token in STRONG_COPYLEFT_TOKENS):
-        if " or " in lowered and any(token in lowered for token in PERMISSIVE_TOKENS):
-            return "dual_or_choice"
+    # Check strong copyleft with word boundary so LGPL never matches GPL!
+    if STRONG_COPYLEFT_RE.search(cleaned):
         return "strong_copyleft"
-    if any(token in lowered for token in WEAK_COPYLEFT_TOKENS):
-        if " or " in lowered and any(token in lowered for token in PERMISSIVE_TOKENS):
-            return "dual_or_choice"
+    if WEAK_COPYLEFT_RE.search(cleaned):
         return "weak_copyleft"
-    if any(token in lowered for token in PERMISSIVE_TOKENS):
+    if PERMISSIVE_RE.search(cleaned):
         return "permissive"
     return "other"
+
+
+def classify_license_expression(expression: str | None) -> str:
+    """Categorize a license string respecting SPDX OR/AND semantics without legal determination."""
+    if not expression or not expression.strip():
+        return "missing"
+    normalized = expression.strip()
+    branches = _split_top_level_or(normalized)
+    if len(branches) > 1:
+        branch_cats = [_classify_conjunctive_branch(b) for b in branches]
+        if any(cat == "permissive" for cat in branch_cats):
+            return "dual_or_choice"
+        if all(cat == "non_commercial" for cat in branch_cats):
+            return "non_commercial"
+        if any(cat == "weak_copyleft" for cat in branch_cats) and any(
+            cat in {"strong_copyleft", "non_commercial", "proprietary"} for cat in branch_cats
+        ):
+            return "dual_or_choice"
+        if all(cat == branch_cats[0] for cat in branch_cats):
+            return branch_cats[0]
+        return "dual_or_choice"
+
+    return _classify_conjunctive_branch(normalized)
 
 
 def evaluate_license_finding(
@@ -96,6 +119,12 @@ def evaluate_license_finding(
     conditions: list[str] = []
     missing_evidence: list[str] = []
     recommendations: list[str] = []
+
+    # Low-score rule matches MUST NOT escalate to confirmed_conflict before human review
+    if raw_score is not None and raw_score < 85.0:
+        missing_evidence.append(f"规则匹配原始分数较低（{raw_score:.1f}），可能为片段或近似文本")
+        recommendations.append("人工复核原始匹配片段与源码上下文，确认实际适用许可证")
+        return "candidate_match", "medium", conditions, missing_evidence, recommendations
 
     if has_conflict:
         missing_evidence.append("存在多处不一致的许可证声明或检测结果")
@@ -130,7 +159,7 @@ def evaluate_license_finding(
         return "needs_information", "medium", conditions, missing_evidence, recommendations
 
     if raw_score is not None and raw_score < 90.0:
-        missing_evidence.append(f"规则匹配原始分数较低（{raw_score:.1f}），可能为片段或近似文本")
+        missing_evidence.append(f"规则匹配原始分数低于 90（{raw_score:.1f}），建议核对原文上下文")
         recommendations.append("人工复核原始匹配片段与源码上下文，确认实际适用许可证")
         return "candidate_match", "medium", conditions, missing_evidence, recommendations
 
@@ -169,7 +198,6 @@ def evaluate_license_finding(
         recommendations.append("保留原始版权声明、LICENSE 全文及 NOTICE（如适用），并核实传递依赖许可")
         return "candidate_match", "low", conditions, missing_evidence, recommendations
 
-    # category == "other" (e.g. LicenseRef-* or uncommon SPDX ID)
     missing_evidence.append("检测到非常规或自定义许可证标识，需人工核验条款文本")
     recommendations.append("查阅对应许可证全文并确认是否覆盖当前商业与分发场景")
     return "needs_information", "medium", conditions, missing_evidence, recommendations

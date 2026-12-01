@@ -5,6 +5,7 @@ import hashlib
 import mimetypes
 import os
 from pathlib import Path
+import stat
 from typing import Any
 
 from .models import Asset, ErrorRecord, make_asset_id
@@ -151,6 +152,43 @@ def _is_within(path: Path, root: Path) -> bool:
     return path == root or root in path.parents
 
 
+def is_symlink_or_reparse(path: Path) -> bool:
+    """Detect POSIX symlinks as well as Windows symlinks, junctions, and reparse points."""
+    if path.is_symlink():
+        return True
+    is_junction = getattr(os.path, "isjunction", None)
+    if callable(is_junction):
+        try:
+            if is_junction(path):
+                return True
+        except OSError:
+            return True
+    try:
+        st = os.lstat(path)
+        file_attrs = getattr(st, "st_file_attributes", 0)
+        reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+        if file_attrs and (file_attrs & reparse_flag):
+            return True
+    except OSError:
+        return True
+    return False
+
+
+def is_safe_child_path(candidate: Path, root: Path) -> bool:
+    """Ensure candidate is a real in-root file/dir with no symlink/junction escape or UNC path."""
+    raw_str = str(candidate)
+    if raw_str.startswith("\\\\") or raw_str.startswith("//"):
+        return False
+    if is_symlink_or_reparse(candidate):
+        return False
+    try:
+        resolved_root = root.resolve()
+        resolved_candidate = candidate.resolve()
+    except OSError:
+        return False
+    return _is_within(resolved_candidate, resolved_root)
+
+
 def _warning(code: str, message: str, path: Path | str) -> dict[str, Any]:
     return {
         "code": code,
@@ -190,8 +228,8 @@ def scan_inventory(
     result = InventoryResult()
     output_root = output_root.resolve()
 
-    if input_path.is_symlink():
-        result.warnings.append(_warning("symlink_skipped", "Symbolic link was not followed", input_path))
+    if is_symlink_or_reparse(input_path):
+        result.warnings.append(_warning("symlink_skipped", "Symbolic link or reparse point was not followed", input_path))
         return result
 
     if input_path.is_file():
@@ -202,6 +240,8 @@ def scan_inventory(
         except OSError as exc:
             result.errors.append(ErrorRecord("read_failed", str(exc), str(input_path), retryable=True))
         return result
+
+    resolved_input_root = input_path.resolve()
 
     def on_walk_error(exc: OSError) -> None:
         code = "permission_denied" if isinstance(exc, PermissionError) else "read_failed"
@@ -214,8 +254,8 @@ def scan_inventory(
         kept_directories = []
         for name in directory_names:
             candidate = current / name
-            if candidate.is_symlink():
-                result.warnings.append(_warning("symlink_skipped", "Symbolic link was not followed", candidate))
+            if is_symlink_or_reparse(candidate):
+                result.warnings.append(_warning("symlink_skipped", "Symbolic link or reparse point was not followed", candidate))
                 continue
             if name in excluded_dirs:
                 relative_dir = candidate.relative_to(input_path).as_posix()
@@ -223,17 +263,33 @@ def scan_inventory(
                     _warning("directory_excluded", f"Excluded VCS/internal directory: {name}", relative_dir)
                 )
                 continue
-            if _is_within(candidate.resolve(), output_root):
+            try:
+                resolved_cand = candidate.resolve()
+            except OSError:
+                result.warnings.append(_warning("path_unresolvable", "Directory could not be safely resolved", candidate))
+                continue
+            if not _is_within(resolved_cand, resolved_input_root):
+                result.warnings.append(_warning("outside_root_skipped", "Directory resolved outside scan root", candidate))
+                continue
+            if _is_within(resolved_cand, output_root):
                 continue
             kept_directories.append(name)
         directory_names[:] = kept_directories
 
         for name in file_names:
             candidate = current / name
-            if candidate.is_symlink():
-                result.warnings.append(_warning("symlink_skipped", "Symbolic link was not followed", candidate))
+            if is_symlink_or_reparse(candidate):
+                result.warnings.append(_warning("symlink_skipped", "Symbolic link or reparse point was not followed", candidate))
                 continue
-            if _is_within(candidate.resolve(), output_root):
+            try:
+                resolved_cand = candidate.resolve()
+            except OSError:
+                result.warnings.append(_warning("path_unresolvable", "File could not be safely resolved", candidate))
+                continue
+            if not _is_within(resolved_cand, resolved_input_root):
+                result.warnings.append(_warning("outside_root_skipped", "File resolved outside scan root", candidate))
+                continue
+            if _is_within(resolved_cand, output_root):
                 continue
             relative = candidate.relative_to(input_path).as_posix()
             try:

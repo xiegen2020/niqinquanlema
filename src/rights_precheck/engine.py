@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from datetime import datetime, timezone
+import os
 from pathlib import Path
 import re
 import traceback
@@ -16,8 +17,8 @@ from .detectors.base import (
     RunContext,
     WorkspaceDetectorResult,
 )
-from .detectors.cli_tool import ToolMissingError
-from .inventory import InventoryItem, scan_inventory
+from .detectors.cli_tool import ToolMissingError, set_untrusted_roots
+from .inventory import InventoryItem, scan_inventory, sha256_file
 from .models import Asset, ErrorRecord, Finding, UsageContext, make_finding_id
 from .report import write_reports
 from .snapshot import SnapshotError, fetch_url_snapshot, is_http_url
@@ -33,7 +34,7 @@ def _utc_now() -> str:
 
 
 def _atomic_text(path: Path, text: str) -> None:
-    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary = path.with_name(f"{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
     temporary.write_text(text, encoding="utf-8")
     temporary.replace(path)
 
@@ -48,10 +49,10 @@ def _safe_name(value: str) -> str:
 
 def _mark(items: Iterable[InventoryItem], coverage: str) -> None:
     for item in items:
-        if coverage == "checked":
-            item.asset.coverage = "checked"
-        elif item.asset.coverage != "checked":
+        if coverage == "failed":
             item.asset.coverage = "failed"
+        elif coverage == "checked" and item.asset.coverage != "failed":
+            item.asset.coverage = "checked"
 
 
 def _finding_for(
@@ -92,13 +93,19 @@ def _finding_for(
     )
 
 
-def _manifest_entry(detector: Detector, availability: AvailabilityResult) -> dict[str, Any]:
+def _manifest_entry(
+    detector: Detector,
+    availability: AvailabilityResult,
+    *,
+    execution_status: str = "not_applicable",
+) -> dict[str, Any]:
     return {
         "detector_id": detector.detector_id,
         "version": detector.version,
         "scope": detector.scope,
         "requires_network": detector.requires_network,
         "context_sensitive": detector.context_sensitive,
+        "execution_status": execution_status,
         "availability": availability.to_dict(),
         "components": [component.to_dict() for component in detector.components()],
     }
@@ -160,17 +167,42 @@ def _derived_asset_from_dict(payload: dict[str, Any]) -> Asset:
     )
 
 
+def _cached_derived_assets_intact(result: WorkspaceDetectorResult) -> bool:
+    """Verify every locally extracted derived file referenced by a cached result still exists and matches its SHA-256."""
+    for payload in result.derived_assets:
+        meta = payload.get("metadata") if isinstance(payload, dict) else None
+        if not isinstance(meta, dict):
+            continue
+        local_str = meta.get("local_extracted_path")
+        if not isinstance(local_str, str) or not local_str:
+            continue
+        local_path = Path(local_str)
+        if not local_path.is_file():
+            return False
+        expected_cid = str(payload.get("content_id", ""))
+        if expected_cid.startswith("sha256:"):
+            try:
+                actual_cid = "sha256:" + sha256_file(local_path)
+            except OSError:
+                return False
+            if actual_cid != expected_cid:
+                return False
+    return True
+
+
 class ScanEngine:
     def __init__(
         self,
         detectors: Iterable[Detector] = (),
         *,
         allow_network: bool = False,
+        allow_private_urls: bool = False,
         optional_detector_ids: Iterable[str] = (),
         export_spdx: bool = False,
     ) -> None:
         self.detectors = tuple(detectors)
         self.allow_network = allow_network
+        self.allow_private_urls = allow_private_urls
         self.optional_detector_ids = frozenset(optional_detector_ids)
         self.export_spdx = bool(export_spdx)
 
@@ -212,6 +244,7 @@ class ScanEngine:
         errors: list[ErrorRecord] = []
         warnings: list[dict[str, Any]] = []
         detectors_manifest: list[dict[str, Any]] = []
+        actually_run_detectors: list[str] = []
         input_snapshot: dict[str, Any] | None = None
         log_details: list[str] = []
         cache = Cache(output_root / "cache")
@@ -230,6 +263,8 @@ class ScanEngine:
 
             items: list[InventoryItem] = []
             input_root: Path = run_dir
+            target_path: Path | None = None
+            input_is_file = False
             if is_url:
                 if not network_allowed:
                     errors.append(ErrorRecord(
@@ -241,9 +276,15 @@ class ScanEngine:
                     ))
                 else:
                     try:
-                        snap = fetch_url_snapshot(str(raw_input_label), run_dir / "snapshots")
+                        snap = fetch_url_snapshot(
+                            str(raw_input_label),
+                            run_dir / "snapshots",
+                            allow_private=self.allow_private_urls or None,
+                        )
                         input_snapshot = snap.to_dict()
                         input_root = snap.file_path.parent
+                        target_path = snap.file_path
+                        input_is_file = True
                         inventory = scan_inventory(snap.file_path, output_root, source_url=snap.final_url)
                         errors.extend(inventory.errors)
                         warnings.extend(inventory.warnings)
@@ -259,14 +300,19 @@ class ScanEngine:
                         log_details.append(traceback.format_exc())
             else:
                 assert resolved_local_path is not None
+                input_is_file = resolved_local_path.is_file()
+                target_path = resolved_local_path
                 input_root = resolved_local_path if resolved_local_path.is_dir() else resolved_local_path.parent
                 inventory = scan_inventory(resolved_local_path, output_root)
                 errors.extend(inventory.errors)
                 warnings.extend(inventory.warnings)
                 items = inventory.items
 
+            set_untrusted_roots([input_root] + ([target_path] if target_path is not None else []))
+
             assets = [item.asset for item in items]
             known_asset_ids = {item.asset.asset_id for item in items}
+            asset_paths_by_id: dict[str, Path] = {item.asset.asset_id: item.absolute_path for item in items}
 
             groups: dict[str, list[InventoryItem]] = {}
             for item in items:
@@ -274,7 +320,8 @@ class ScanEngine:
 
             for detector in self.detectors:
                 availability = detector.check_available()
-                detectors_manifest.append(_manifest_entry(detector, availability))
+                manifest_record = _manifest_entry(detector, availability, execution_status="not_applicable")
+                detectors_manifest.append(manifest_record)
 
                 applicable_items = [
                     item for item in items if item.asset.kind in detector.supported_kinds
@@ -283,6 +330,7 @@ class ScanEngine:
                     continue
 
                 if not availability.available:
+                    manifest_record["execution_status"] = "unavailable"
                     if detector.detector_id in self.optional_detector_ids:
                         warnings.append({
                             "code": "optional_tool_unavailable",
@@ -302,6 +350,7 @@ class ScanEngine:
                     continue
 
                 if detector.requires_network and not network_allowed:
+                    manifest_record["execution_status"] = "skipped_network_disabled"
                     _mark(applicable_items, "failed")
                     errors.append(ErrorRecord(
                         "network_disabled",
@@ -322,17 +371,34 @@ class ScanEngine:
                     work_dir=detector_work_dir,
                     network_allowed=network_allowed,
                     derived_dir=detector_derived_dir,
+                    target_path=target_path,
+                    input_is_file=input_is_file,
                 )
 
                 if detector.scope in {"workspace", "batch"}:
                     bundle_id = bundle_content_id(
                         (item.asset.path, item.asset.content_id) for item in applicable_items
                     )
+                    extra_id = {
+                        "input_is_file": input_is_file,
+                        "source_urls": sorted(
+                            (item.asset.path, item.asset.source_url or "")
+                            for item in applicable_items
+                            if item.asset.source_url
+                        ),
+                    }
                     raw_path = raw_dir / _safe_name(detector.detector_id) / "workspace.json"
                     raw_path.parent.mkdir(parents=True, exist_ok=True)
                     relative_raw_path = raw_path.relative_to(run_dir).as_posix()
                     try:
-                        cached = cache.load(bundle_id, detector, usage_context=context)
+                        cached = cache.load(
+                            bundle_id,
+                            detector,
+                            usage_context=context,
+                            extra_identity=extra_id,
+                        )
+                        if isinstance(cached, WorkspaceDetectorResult) and not _cached_derived_assets_intact(cached):
+                            cached = None
                         cache_hit = cached is not None
                         raw_result = (
                             cached
@@ -354,6 +420,7 @@ class ScanEngine:
                                 if isinstance(local_path_str, str) and local_path_str:
                                     local_derived_path = Path(local_path_str)
                                     if local_derived_path.is_file():
+                                        asset_paths_by_id[derived_asset.asset_id] = local_derived_path
                                         derived_item = InventoryItem(
                                             asset=derived_asset,
                                             absolute_path=local_derived_path,
@@ -378,21 +445,63 @@ class ScanEngine:
                                     cache_hit,
                                 ))
 
+                        for warn in evaluated.warnings:
+                            if isinstance(warn, dict):
+                                warnings.append(warn)
+
+                        failed_ids = set(evaluated.failed_asset_ids)
+                        for err in evaluated.errors:
+                            if isinstance(err, dict):
+                                errors.append(ErrorRecord(
+                                    code=str(err.get("code", "detector_item_failed")),
+                                    message=str(err.get("message", "detector reported an asset failure")),
+                                    path=err.get("path"),
+                                    detector=detector.detector_id,
+                                    retryable=bool(err.get("retryable", True)),
+                                ))
+                        if failed_ids and not evaluated.errors:
+                            id_to_path = {it.asset.asset_id: it.asset.path for it in applicable_items}
+                            for fid in sorted(failed_ids):
+                                errors.append(ErrorRecord(
+                                    code="detector_item_failed",
+                                    message=f"{detector.detector_id} could not inspect asset",
+                                    path=id_to_path.get(fid, fid),
+                                    detector=detector.detector_id,
+                                    retryable=True,
+                                ))
+
                         _atomic_json(raw_path, {
                             "bundle_content_id": bundle_id,
                             "detector": detector.cache_identity(),
                             "cache_hit": cache_hit,
                             "result": raw_result.to_dict(),
                         })
-                        if not cache_hit:
-                            cache.save(bundle_id, detector, raw_result, usage_context=context)
+                        if not cache_hit and not failed_ids and not evaluated.errors:
+                            cache.save(
+                                bundle_id,
+                                detector,
+                                raw_result,
+                                usage_context=context,
+                                extra_identity=extra_id,
+                            )
                         findings.extend(expanded)
-                        _mark(applicable_items, "checked")
+                        failed_items = [it for it in applicable_items if it.asset.asset_id in failed_ids]
+                        ok_items = [it for it in applicable_items if it.asset.asset_id not in failed_ids]
+                        _mark(ok_items, "checked")
+                        _mark(failed_items, "failed")
+                        manifest_record["execution_status"] = (
+                            "completed_with_errors" if (failed_ids or evaluated.errors) else (
+                                "cache_hit" if cache_hit else "completed"
+                            )
+                        )
+                        actually_run_detectors.append(detector.detector_id)
                     except ToolMissingError as exc:
+                        manifest_record["execution_status"] = "failed"
                         _mark(applicable_items, "failed")
                         errors.append(ErrorRecord("tool_missing", str(exc), None, detector.detector_id, retryable=True))
                         log_details.append(traceback.format_exc())
                     except Exception as exc:
+                        manifest_record["execution_status"] = "failed"
                         _mark(applicable_items, "failed")
                         errors.append(ErrorRecord(
                             "detector_failed",
@@ -409,6 +518,7 @@ class ScanEngine:
                     for group in groups.values()
                     if group[0].asset.kind in detector.supported_kinds
                 ]
+                group_had_error = False
                 for group in applicable_groups:
                     content_id = group[0].asset.content_id
                     source_path = group[0].absolute_path
@@ -452,6 +562,7 @@ class ScanEngine:
                         findings.extend(expanded)
                         _mark(group, "checked")
                     except ToolMissingError as exc:
+                        group_had_error = True
                         _mark(group, "failed")
                         errors.append(ErrorRecord(
                             "tool_missing",
@@ -462,6 +573,7 @@ class ScanEngine:
                         ))
                         log_details.append(traceback.format_exc())
                     except Exception as exc:
+                        group_had_error = True
                         _mark(group, "failed")
                         errors.append(ErrorRecord(
                             "detector_failed",
@@ -471,6 +583,8 @@ class ScanEngine:
                             retryable=True,
                         ))
                         log_details.append(traceback.format_exc())
+                manifest_record["execution_status"] = "completed_with_errors" if group_had_error else "completed"
+                actually_run_detectors.append(detector.detector_id)
 
             status = "completed_with_errors" if errors else "completed"
             log_lines = [canonical_json(warning) for warning in warnings]
@@ -494,6 +608,7 @@ class ScanEngine:
                     input_label=str(raw_input_label),
                     assets=assets,
                     findings=findings,
+                    asset_paths_by_id=asset_paths_by_id,
                 )
                 spdx_path = str(spdx_file)
             finished_at = _utc_now()
@@ -511,11 +626,7 @@ class ScanEngine:
                 "asset_count": len(assets),
                 "finding_count": len(findings),
                 "failure_count": len(errors),
-                "detectors_run": [
-                    entry["detector_id"]
-                    for entry in detectors_manifest
-                    if entry.get("availability", {}).get("available")
-                ],
+                "detectors_run": actually_run_detectors,
                 "report_path": str(run_dir / "report.md"),
             }
             if spdx_path:
@@ -540,3 +651,5 @@ class ScanEngine:
             except Exception as status_exc:
                 raise ScanRunError(str(status_exc)) from status_exc
             raise ScanRunError(str(exc)) from exc
+        finally:
+            set_untrusted_roots(())
