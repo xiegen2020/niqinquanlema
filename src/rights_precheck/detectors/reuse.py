@@ -14,11 +14,25 @@ from .policy import normalize_license_fields
 if TYPE_CHECKING:
     from ..inventory import InventoryItem
 
-REUSE_VERSION_RE = re.compile(r"reuse\s+([0-9][^\s]*)", re.IGNORECASE)
+REUSE_VERSION_RE = re.compile(r"reuse(?:,\s*version)?\s+([0-9][^\s]*)", re.IGNORECASE)
 
 
-def _norm_path(raw_path: str) -> str:
+def _norm_path(raw_path: str, input_root: Path | None = None) -> str:
+    candidate = Path(raw_path)
+    if input_root is not None and candidate.is_absolute():
+        try:
+            return candidate.resolve().relative_to(input_root.resolve()).as_posix()
+        except ValueError:
+            pass
     return raw_path.replace("\\", "/").lstrip("./")
+
+
+def _extract_id_list(raw: Any) -> list[str]:
+    if isinstance(raw, dict):
+        return sorted(str(key) for key in raw)
+    if isinstance(raw, list):
+        return sorted(str(item) for item in raw if item is not None)
+    return []
 
 
 def _extract_values(entries: Any) -> list[str]:
@@ -77,13 +91,29 @@ class ReuseDetector(Detector):
         detected_version = "unknown"
         try:
             ver = run_cli([resolved, "--version"], timeout_seconds=20.0)
+            if ver.timed_out or ver.returncode != 0:
+                detail = (ver.stderr or ver.stdout).strip().splitlines()[-1:] or ["unknown error"]
+                self._cached_availability = AvailabilityResult(
+                    available=False,
+                    resolved_binary=resolved,
+                    reason=(
+                        f"reuse binary failed health check (--version exit {ver.returncode}): "
+                        f"{detail[0][:200]}"
+                    ),
+                )
+                return self._cached_availability
             combined = f"{ver.stdout}\n{ver.stderr}"
             match = REUSE_VERSION_RE.search(combined)
             if match:
                 detected_version = match.group(1)
                 self.version = detected_version
-        except Exception:
-            pass
+        except Exception as exc:
+            self._cached_availability = AvailabilityResult(
+                available=False,
+                resolved_binary=resolved,
+                reason=f"reuse binary failed health check: {exc}",
+            )
+            return self._cached_availability
 
         self._cached_availability = AvailabilityResult(
             available=True,
@@ -137,12 +167,14 @@ class ReuseDetector(Detector):
             snippet = (result.stderr or result.stdout).strip()[:300]
             raise ToolExecutionError(f"reuse lint did not return valid JSON: {snippet}") from exc
 
-        return self.parse_reuse_payload(payload, items)
+        return self.parse_reuse_payload(payload, items, input_root=run_ctx.input_root)
 
     def parse_reuse_payload(
         self,
         payload: dict[str, Any],
         items: list["InventoryItem"],
+        *,
+        input_root: Path | None = None,
     ) -> WorkspaceDetectorResult:
         path_to_asset = {item.asset.path: item.asset.asset_id for item in items}
         findings_by_asset: dict[str, list[dict[str, Any]]] = {}
@@ -152,9 +184,10 @@ class ReuseDetector(Detector):
         if not isinstance(non_compliant, dict):
             non_compliant = {}
 
-        # Workspace-level REUSE issues
-        missing_licenses = non_compliant.get("missing_licenses") or {}
-        if isinstance(missing_licenses, dict) and missing_licenses:
+        # Workspace-level REUSE issues (supports both REUSE v3-v5 dicts and REUSE v6+ lists)
+        missing_licenses = non_compliant.get("missing_licenses")
+        missing_lic_ids = _extract_id_list(missing_licenses)
+        if missing_lic_ids:
             workspace_findings.append({
                 "method": "reuse_missing_license_texts",
                 "status": "needs_information",
@@ -162,13 +195,14 @@ class ReuseDetector(Detector):
                 "_skip_policy": True,
                 "evidence": {"missing_licenses": missing_licenses},
                 "missing_evidence": [
-                    f"REUSE 检查发现 LICENSES/ 目录下缺少许可证全文：{', '.join(sorted(missing_licenses))}"
+                    f"REUSE 检查发现 LICENSES/ 目录下缺少许可证全文：{', '.join(missing_lic_ids)}"
                 ],
                 "recommendations": ["使用 `reuse download --all` 或手动在 LICENSES/ 目录下补齐对应 SPDX 许可证文本"],
             })
 
-        bad_licenses = non_compliant.get("bad_licenses") or {}
-        if isinstance(bad_licenses, dict) and bad_licenses:
+        bad_licenses = non_compliant.get("bad_licenses")
+        bad_lic_ids = _extract_id_list(bad_licenses)
+        if bad_lic_ids:
             workspace_findings.append({
                 "method": "reuse_bad_licenses",
                 "status": "needs_information",
@@ -176,13 +210,13 @@ class ReuseDetector(Detector):
                 "_skip_policy": True,
                 "evidence": {"bad_licenses": bad_licenses},
                 "missing_evidence": [
-                    f"REUSE 发现非法或非标准许可证标识：{', '.join(sorted(bad_licenses))}"
+                    f"REUSE 发现非法或非标准许可证标识：{', '.join(bad_lic_ids)}"
                 ],
                 "recommendations": ["将非法许可证标识更正为有效 SPDX ID，或使用 LicenseRef-* 并在 LICENSES/ 补齐文本"],
             })
 
-        deprecated_licenses = non_compliant.get("deprecated_licenses") or []
-        if isinstance(deprecated_licenses, list) and deprecated_licenses:
+        deprecated_licenses = _extract_id_list(non_compliant.get("deprecated_licenses"))
+        if deprecated_licenses:
             workspace_findings.append({
                 "method": "reuse_deprecated_licenses",
                 "status": "needs_information",
@@ -190,15 +224,27 @@ class ReuseDetector(Detector):
                 "_skip_policy": True,
                 "evidence": {"deprecated_licenses": deprecated_licenses},
                 "missing_evidence": [
-                    f"REUSE 发现已弃用的 SPDX 许可证标识：{', '.join(str(x) for x in deprecated_licenses)}"
+                    f"REUSE 发现已弃用的 SPDX 许可证标识：{', '.join(deprecated_licenses)}"
                 ],
                 "recommendations": ["更新为最新 SPDX 表达式（例如 GPL-3.0-only / GPL-3.0-or-later）"],
             })
 
-        # File-level missing copyright / licensing sets
-        missing_copy_paths = {_norm_path(p) for p in (non_compliant.get("missing_copyright_info") or []) if isinstance(p, str)}
-        missing_lic_paths = {_norm_path(p) for p in (non_compliant.get("missing_licensing_info") or []) if isinstance(p, str)}
-        read_error_paths = {_norm_path(p) for p in (non_compliant.get("read_errors") or []) if isinstance(p, str)}
+        # File-level missing copyright / licensing sets (REUSE v6 may output absolute paths)
+        missing_copy_paths = {
+            _norm_path(p, input_root)
+            for p in (non_compliant.get("missing_copyright_info") or [])
+            if isinstance(p, str)
+        }
+        missing_lic_paths = {
+            _norm_path(p, input_root)
+            for p in (non_compliant.get("missing_licensing_info") or [])
+            if isinstance(p, str)
+        }
+        read_error_paths = {
+            _norm_path(p, input_root)
+            for p in (non_compliant.get("read_errors") or [])
+            if isinstance(p, str)
+        }
 
         for rel_path in sorted(missing_copy_paths | missing_lic_paths):
             asset_id = path_to_asset.get(rel_path)
@@ -248,7 +294,7 @@ class ReuseDetector(Detector):
             raw_path = file_entry.get("path")
             if not isinstance(raw_path, str):
                 continue
-            rel_path = _norm_path(raw_path)
+            rel_path = _norm_path(raw_path, input_root)
             asset_id = path_to_asset.get(rel_path)
             if asset_id is None:
                 continue

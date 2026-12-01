@@ -9,7 +9,7 @@ from typing import Any
 
 from .models import Asset, ErrorRecord, make_asset_id
 
-DEFAULT_EXCLUDED_DIRS = frozenset({".git", ".hg", ".svn"})
+DEFAULT_EXCLUDED_DIRS = frozenset({".git", ".hg", ".svn", "__pycache__"})
 
 CODE_EXTENSIONS = {
     ".bat", ".c", ".cc", ".cfg", ".cmake", ".cpp", ".cs", ".css", ".dart",
@@ -52,11 +52,16 @@ FALLBACK_MIME_BY_EXTENSION = {
     ".flac": "audio/flac",
     ".license": "text/plain",
     ".m4a": "audio/mp4",
+    ".md": "text/markdown",
     ".mkv": "video/x-matroska",
     ".opus": "audio/opus",
+    ".rst": "text/x-rst",
+    ".toml": "application/toml",
     ".webp": "image/webp",
     ".woff": "font/woff",
     ".woff2": "font/woff2",
+    ".yaml": "application/yaml",
+    ".yml": "application/yaml",
 }
 KIND_MIME_PREFIXES = {
     "image": "image/",

@@ -35,7 +35,7 @@ KNOWN_EXTERNAL_TOOLS: tuple[dict[str, Any], ...] = (
         "env_var": "RIGHTS_PRECHECK_SCANCODE",
         "stage": "stage1-code",
         "license": "Apache-2.0 (data: CC-BY-4.0)",
-        "install_hint": "uv tool install scancode-toolkit",
+        "install_hint": 'uv tool install --python 3.11 --with "pluggy==1.5.0" scancode-toolkit',
     },
     {
         "id": "reuse",
@@ -43,7 +43,7 @@ KNOWN_EXTERNAL_TOOLS: tuple[dict[str, Any], ...] = (
         "env_var": "RIGHTS_PRECHECK_REUSE",
         "stage": "stage1-code",
         "license": "GPL-3.0-or-later",
-        "install_hint": "uv tool install reuse",
+        "install_hint": 'uv tool install "reuse[charset-normalizer]"',
     },
     {
         "id": "ort",

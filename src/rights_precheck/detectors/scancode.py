@@ -14,7 +14,7 @@ from .policy import classify_license_expression, normalize_license_fields
 if TYPE_CHECKING:
     from ..inventory import InventoryItem
 
-SCANCODE_VERSION_RE = re.compile(r"ScanCode version\s+([^\s]+)", re.IGNORECASE)
+SCANCODE_VERSION_RE = re.compile(r"ScanCode version:?\s+([^\s]+)", re.IGNORECASE)
 
 
 def _normalize_rel_path(raw_path: str, root_name: str, known_paths: set[str]) -> str | None:
@@ -138,13 +138,29 @@ class ScanCodeDetector(Detector):
         detected_version = "unknown"
         try:
             ver = run_cli([resolved, "--version"], timeout_seconds=30.0)
+            if ver.timed_out or ver.returncode != 0:
+                detail = (ver.stderr or ver.stdout).strip().splitlines()[-1:] or ["unknown error"]
+                self._cached_availability = AvailabilityResult(
+                    available=False,
+                    resolved_binary=resolved,
+                    reason=(
+                        f"scancode binary failed health check (--version exit {ver.returncode}): "
+                        f"{detail[0][:200]}"
+                    ),
+                )
+                return self._cached_availability
             combined = f"{ver.stdout}\n{ver.stderr}"
             match = SCANCODE_VERSION_RE.search(combined)
             if match:
                 detected_version = match.group(1)
                 self.version = detected_version
-        except Exception:
-            pass
+        except Exception as exc:
+            self._cached_availability = AvailabilityResult(
+                available=False,
+                resolved_binary=resolved,
+                reason=f"scancode binary failed health check: {exc}",
+            )
+            return self._cached_availability
 
         self._cached_availability = AvailabilityResult(
             available=True,
