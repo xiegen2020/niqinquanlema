@@ -34,6 +34,29 @@ def _cell(value: Any) -> str:
     return str(value).replace("|", "\\|").replace("\n", " ")
 
 
+def _format_location(path_text: str, location: dict[str, Any] | None) -> str:
+    if not isinstance(location, dict):
+        return path_text
+    line_start = location.get("line_start")
+    line_end = location.get("line_end")
+    if isinstance(line_start, int):
+        if isinstance(line_end, int) and line_end != line_start:
+            return f"{path_text}:L{line_start}-L{line_end}"
+        return f"{path_text}:L{line_start}"
+    return path_text
+
+
+def _format_license(license_info: dict[str, Any]) -> str:
+    parts: list[str] = []
+    if license_info.get("declared"):
+        parts.append(f"declared={license_info['declared']}")
+    if license_info.get("detected"):
+        parts.append(f"detected={license_info['detected']}")
+    if license_info.get("concluded"):
+        parts.append(f"concluded={license_info['concluded']}")
+    return " / ".join(parts) or "-"
+
+
 def _markdown(
     assets: list[Asset],
     findings: list[Finding],
@@ -103,16 +126,20 @@ def _markdown(
         "",
         "## 发现",
         "",
-        "| 位置 | 检测器 | 状态 | 风险 | 建议 |",
-        "|---|---|---|---|---|",
+        "| 位置 | 检测器 | 许可证据 | 状态 | 风险 | 建议 |",
+        "|---|---|---|---|---|---|",
     ])
     if not findings:
-        lines.append("| 本次没有标准化发现；这不表示许可安全。 | - | - | - | - |")
+        lines.append("| 本次没有标准化发现；这不表示许可安全。 | - | - | - | - | - |")
     for finding in findings:
         recommendation = "；".join(finding.recommendations) or "人工复核"
+        raw_loc = asset_paths.get(finding.asset_id, finding.asset_id)
+        loc_display = _format_location(raw_loc, finding.location)
+        lic_display = _format_license(finding.license)
         lines.append(
-            f"| {_cell(asset_paths.get(finding.asset_id, finding.asset_id))} | "
+            f"| {_cell(loc_display)} | "
             f"{_cell(finding.detector)}@{_cell(finding.detector_version)} | "
+            f"{_cell(lic_display)} | "
             f"{finding.status} | {finding.risk} | {_cell(recommendation)} |"
         )
 

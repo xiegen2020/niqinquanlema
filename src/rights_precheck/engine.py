@@ -136,9 +136,11 @@ class ScanEngine:
         detectors: Iterable[Detector] = (),
         *,
         allow_network: bool = False,
+        optional_detector_ids: Iterable[str] = (),
     ) -> None:
         self.detectors = tuple(detectors)
         self.allow_network = allow_network
+        self.optional_detector_ids = frozenset(optional_detector_ids)
 
     def run(
         self,
@@ -206,6 +208,14 @@ class ScanEngine:
                     continue
 
                 if not availability.available:
+                    if detector.detector_id in self.optional_detector_ids:
+                        warnings.append({
+                            "code": "optional_tool_unavailable",
+                            "detector": detector.detector_id,
+                            "path": str(input_path),
+                            "message": availability.reason or f"Optional detector unavailable: {detector.detector_id}",
+                        })
+                        continue
                     _mark(applicable_items, "failed")
                     errors.append(ErrorRecord(
                         "tool_missing",
@@ -397,6 +407,11 @@ class ScanEngine:
                 "asset_count": len(assets),
                 "finding_count": len(findings),
                 "failure_count": len(errors),
+                "detectors_run": [
+                    entry["detector_id"]
+                    for entry in detectors_manifest
+                    if entry.get("availability", {}).get("available")
+                ],
                 "report_path": str(run_dir / "report.md"),
             }
         except Exception as exc:

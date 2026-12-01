@@ -90,9 +90,12 @@ KNOWN_EXTERNAL_TOOLS: tuple[dict[str, Any], ...] = (
 
 def _extra_search_dirs() -> list[Path]:
     dirs: list[Path] = []
-    home_local_bin = Path.home() / ".local" / "bin"
-    if home_local_bin.is_dir():
-        dirs.append(home_local_bin)
+    try:
+        home_local_bin = Path.home() / ".local" / "bin"
+        if home_local_bin.is_dir():
+            dirs.append(home_local_bin)
+    except RuntimeError:
+        pass
     py_dir = Path(sys.executable).resolve().parent
     for candidate in (py_dir, py_dir / "Scripts", py_dir / "bin"):
         if candidate.is_dir() and candidate not in dirs:
@@ -101,17 +104,18 @@ def _extra_search_dirs() -> list[Path]:
 
 
 def find_executable(candidates: Sequence[str], *, env_var: str | None = None) -> str | None:
-    search_list: list[str] = []
     if env_var:
         override = os.environ.get(env_var, "").strip()
         if override:
-            search_list.append(override)
-    search_list.extend(candidates)
+            override_path = Path(override).expanduser()
+            if override_path.is_file():
+                return str(override_path.resolve())
+            return shutil.which(override)
 
     extra_dirs = _extra_search_dirs()
     suffixes = ("", ".exe", ".cmd", ".bat") if os.name == "nt" else ("",)
 
-    for name in search_list:
+    for name in candidates:
         candidate_path = Path(name).expanduser()
         if candidate_path.is_file():
             return str(candidate_path.resolve())

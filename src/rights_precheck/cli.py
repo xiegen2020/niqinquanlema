@@ -8,6 +8,7 @@ import sys
 
 from . import __version__
 from .detectors.cli_tool import probe_external_tools
+from .detectors.registry import resolve_detectors
 from .engine import ScanEngine, ScanRunError
 from .models import SCHEMA_VERSION, UsageContext
 
@@ -19,10 +20,15 @@ def _parser() -> argparse.ArgumentParser:
     scan.add_argument("path")
     scan.add_argument("--output", default="rights-precheck-output")
     scan.add_argument("--context")
+    scan.add_argument(
+        "--detectors",
+        default="auto",
+        help="Detector selection: auto (default), none, or comma-separated list (builtin,scancode,reuse)",
+    )
     scan.add_argument("--allow-network", action="store_true")
     subcommands.add_parser(
         "doctor",
-        help="Inspect local Python runtime and external open-source CLI availability",
+        help="Inspect local Python runtime, built-in detectors, and external open-source CLI availability",
     )
     return parser
 
@@ -43,6 +49,8 @@ def main(argv: list[str] | None = None) -> int:
             "package_version": __version__,
             "python_version": platform.python_version(),
             "platform": platform.platform(),
+            "default_mode": "auto",
+            "builtin_detectors": ["builtin_code_declarations"],
             "external_tools": probe_external_tools(),
         }
         print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
@@ -61,7 +69,12 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         context = _context(args.context)
-        summary = ScanEngine(allow_network=args.allow_network).run(
+        detectors, optional_ids = resolve_detectors(args.detectors)
+        summary = ScanEngine(
+            detectors=detectors,
+            allow_network=args.allow_network,
+            optional_detector_ids=optional_ids,
+        ).run(
             input_path=input_path,
             output_root=output_root,
             context=context,
