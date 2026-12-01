@@ -186,7 +186,11 @@ class ScanCodeDetector(Detector):
         ]
 
     def _build_ignore_args(self, run_ctx: RunContext) -> list[str]:
-        ignores = [".git", ".hg", ".svn"]
+        ignores = [
+            ".git", ".hg", ".svn", "__pycache__",
+            "*.mp4", "*.mkv", "*.mov", "*.avi", "*.webm", "*.m4v",
+            "*.mp3", "*.wav", "*.flac", "*.m4a", "*.ogg", "*.opus",
+        ]
         try:
             rel_work = run_ctx.work_dir.resolve().relative_to(run_ctx.input_root.resolve())
             if rel_work.parts:
