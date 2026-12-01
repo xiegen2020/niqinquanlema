@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import time
 from typing import Any, Sequence
 
@@ -27,24 +29,102 @@ class CommandResult:
 
 
 KNOWN_EXTERNAL_TOOLS: tuple[dict[str, Any], ...] = (
-    {"id": "scancode", "binaries": ("scancode",), "stage": "stage1-code", "license": "Apache-2.0 (data: CC-BY-4.0)"},
-    {"id": "reuse", "binaries": ("reuse",), "stage": "stage1-code", "license": "GPL-3.0-or-later"},
-    {"id": "ort", "binaries": ("ort",), "stage": "stage1-code", "license": "Apache-2.0"},
-    {"id": "exiftool", "binaries": ("exiftool",), "stage": "stage4-image", "license": "Artistic/GPL"},
-    {"id": "c2patool", "binaries": ("c2patool",), "stage": "stage4-image", "license": "MIT OR Apache-2.0"},
-    {"id": "ffmpeg", "binaries": ("ffmpeg",), "stage": "stage5-video", "license": "LGPL/GPL (check -buildconf)"},
-    {"id": "ffprobe", "binaries": ("ffprobe",), "stage": "stage5-video", "license": "LGPL/GPL (check -buildconf)"},
+    {
+        "id": "scancode",
+        "binaries": ("scancode",),
+        "env_var": "RIGHTS_PRECHECK_SCANCODE",
+        "stage": "stage1-code",
+        "license": "Apache-2.0 (data: CC-BY-4.0)",
+        "install_hint": "uv tool install scancode-toolkit",
+    },
+    {
+        "id": "reuse",
+        "binaries": ("reuse",),
+        "env_var": "RIGHTS_PRECHECK_REUSE",
+        "stage": "stage1-code",
+        "license": "GPL-3.0-or-later",
+        "install_hint": "uv tool install reuse",
+    },
+    {
+        "id": "ort",
+        "binaries": ("ort",),
+        "env_var": "RIGHTS_PRECHECK_ORT",
+        "stage": "stage1-code",
+        "license": "Apache-2.0",
+        "install_hint": "See https://github.com/oss-review-toolkit/ort",
+    },
+    {
+        "id": "exiftool",
+        "binaries": ("exiftool",),
+        "env_var": "RIGHTS_PRECHECK_EXIFTOOL",
+        "stage": "stage4-image",
+        "license": "Artistic/GPL",
+        "install_hint": "Install exiftool and ensure it is on PATH",
+    },
+    {
+        "id": "c2patool",
+        "binaries": ("c2patool",),
+        "env_var": "RIGHTS_PRECHECK_C2PATOOL",
+        "stage": "stage4-image",
+        "license": "MIT OR Apache-2.0",
+        "install_hint": "cargo install c2patool",
+    },
+    {
+        "id": "ffmpeg",
+        "binaries": ("ffmpeg",),
+        "env_var": "RIGHTS_PRECHECK_FFMPEG",
+        "stage": "stage5-video",
+        "license": "LGPL/GPL (check -buildconf)",
+        "install_hint": "Install FFmpeg (without --enable-nonfree for distribution)",
+    },
+    {
+        "id": "ffprobe",
+        "binaries": ("ffprobe",),
+        "env_var": "RIGHTS_PRECHECK_FFPROBE",
+        "stage": "stage5-video",
+        "license": "LGPL/GPL (check -buildconf)",
+        "install_hint": "Install FFmpeg/ffprobe",
+    },
 )
 
 
-def find_executable(candidates: Sequence[str]) -> str | None:
-    for name in candidates:
-        candidate_path = Path(name)
+def _extra_search_dirs() -> list[Path]:
+    dirs: list[Path] = []
+    home_local_bin = Path.home() / ".local" / "bin"
+    if home_local_bin.is_dir():
+        dirs.append(home_local_bin)
+    py_dir = Path(sys.executable).resolve().parent
+    for candidate in (py_dir, py_dir / "Scripts", py_dir / "bin"):
+        if candidate.is_dir() and candidate not in dirs:
+            dirs.append(candidate)
+    return dirs
+
+
+def find_executable(candidates: Sequence[str], *, env_var: str | None = None) -> str | None:
+    search_list: list[str] = []
+    if env_var:
+        override = os.environ.get(env_var, "").strip()
+        if override:
+            search_list.append(override)
+    search_list.extend(candidates)
+
+    extra_dirs = _extra_search_dirs()
+    suffixes = ("", ".exe", ".cmd", ".bat") if os.name == "nt" else ("",)
+
+    for name in search_list:
+        candidate_path = Path(name).expanduser()
         if candidate_path.is_file():
             return str(candidate_path.resolve())
         found = shutil.which(name)
         if found:
             return found
+        for directory in extra_dirs:
+            for suffix in suffixes:
+                if suffix and name.lower().endswith(suffix):
+                    continue
+                probe = directory / f"{name}{suffix}"
+                if probe.is_file():
+                    return str(probe.resolve())
     return None
 
 
@@ -54,11 +134,12 @@ def run_cli(
     cwd: Path | None = None,
     timeout_seconds: float = 300.0,
     env: dict[str, str] | None = None,
+    env_var: str | None = None,
 ) -> CommandResult:
     if not command:
         raise ValueError("command must not be empty")
     argv = [str(part) for part in command]
-    resolved = find_executable([argv[0]])
+    resolved = find_executable([argv[0]], env_var=env_var)
     if resolved is None:
         raise ToolMissingError(f"executable not found: {argv[0]}")
     argv[0] = resolved
@@ -102,11 +183,12 @@ def run_cli(
 def probe_external_tools() -> dict[str, dict[str, Any]]:
     report: dict[str, dict[str, Any]] = {}
     for spec in KNOWN_EXTERNAL_TOOLS:
-        resolved = find_executable(spec["binaries"])
+        resolved = find_executable(spec["binaries"], env_var=spec.get("env_var"))
         report[spec["id"]] = {
             "available": resolved is not None,
             "path": resolved,
             "stage": spec["stage"],
             "license": spec["license"],
+            "install_hint": spec["install_hint"],
         }
     return report
