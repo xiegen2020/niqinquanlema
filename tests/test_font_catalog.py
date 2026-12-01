@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import importlib.resources
 import json
 from pathlib import Path
 import re
+import sys
+import tomllib
 
 CATALOG_PATH = (
     Path(__file__).resolve().parents[1]
@@ -240,6 +243,11 @@ def test_builtin_catalog_schema_and_safety_boundaries() -> None:
         for src in entry["sync_sources"]:
             assert isinstance(src, dict)
             assert src["url"].startswith("https://"), f"{fid} sync_sources url must be https"
+            assert not re.search(
+                r"/releases/latest/download/.*(?:v\d|-\d+\.\d+)",
+                src["url"],
+                re.IGNORECASE,
+            ), f"{fid} mixes /releases/latest/download/ with versioned asset: {src['url']}"
             assert src["archive"] in ALLOWED_ARCHIVES, f"{fid} invalid archive: {src['archive']}"
             assert isinstance(src["include_globs"], list)
             assert all(isinstance(g, str) and g for g in src["include_globs"])
@@ -321,3 +329,28 @@ def test_builtin_catalog_schema_and_safety_boundaries() -> None:
         pats = compiled_patterns[fid]
         for probe in probes:
             assert any(p.search(probe) for p in pats), f"{fid} failed to match sample {probe!r}"
+
+
+def test_package_data_and_importlib_resources() -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    pyproject = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))
+    package_data = pyproject["tool"]["setuptools"]["package-data"]
+    assert "data/*.json" in package_data["rights_precheck"]
+
+    src_dir = str(repo_root / "src")
+    added = False
+    if src_dir not in sys.path:
+        sys.path.insert(0, src_dir)
+        added = True
+    try:
+        resource = importlib.resources.files("rights_precheck").joinpath(
+            "data/free_commercial_fonts.json"
+        )
+        assert resource.is_file()
+        loaded_from_pkg = json.loads(resource.read_text(encoding="utf-8"))
+    finally:
+        if added and src_dir in sys.path:
+            sys.path.remove(src_dir)
+
+    loaded_from_path = json.loads(CATALOG_PATH.read_text(encoding="utf-8"))
+    assert loaded_from_pkg == loaded_from_path

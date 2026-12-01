@@ -559,7 +559,7 @@
     {
       "font_id": "jf-openhuninn",
       "display_name": "jf open 粉圆 (jf-openhuninn)",
-      "family_names": ["jf-openhuninn-2.0", "jf-openhuninn", "粉圆"],
+      "family_names": ["jf-openhuninn-2.1", "jf-openhuninn-2.0", "jf-openhuninn", "粉圆"],
       "postscript_prefixes": ["jf-openhuninn"],
       "exact_only": false,
       "scripts": ["zh-Hant", "zh-Hans", "latin"],
@@ -575,9 +575,9 @@
       "source_url": "https://github.com/justfont/open-huninn-font",
       "sync_sources": [
         {
-          "url": "https://github.com/justfont/open-huninn-font/releases/latest/download/jf-openhuninn-2.0.zip",
-          "archive": "zip",
-          "include_globs": ["*.ttf"]
+          "url": "https://github.com/justfont/open-huninn-font/releases/download/v2.1/jf-openhuninn-2.1.ttf",
+          "archive": "none",
+          "include_globs": ["jf-openhuninn-2.1.ttf"]
         }
       ],
       "notes": "SIL OFL 1.1；可免费商用圆体字体，衍生改作不得沿用保留名"
@@ -767,7 +767,7 @@
       "source_url": "https://github.com/TrionesType/zhuque",
       "sync_sources": [
         {
-          "url": "https://github.com/TrionesType/zhuque/releases/latest/download/ZhuqueFangsong-v0.212.zip",
+          "url": "https://github.com/TrionesType/zhuque/releases/download/v0.212/ZhuqueFangsong-v0.212.zip",
           "archive": "zip",
           "include_globs": ["*.ttf"]
         }
