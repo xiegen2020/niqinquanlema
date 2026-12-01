@@ -43,17 +43,33 @@ def _format_location(path_text: str, location: dict[str, Any] | None) -> str:
         if isinstance(line_end, int) and line_end != line_start:
             return f"{path_text}:L{line_start}-L{line_end}"
         return f"{path_text}:L{line_start}"
+    text_start = location.get("text_start")
+    text_end = location.get("text_end")
+    if isinstance(text_start, int) and isinstance(text_end, int):
+        return f"{path_text}:chars {text_start}-{text_end}"
+    start_ms = location.get("start_ms")
+    end_ms = location.get("end_ms")
+    if isinstance(start_ms, int) and isinstance(end_ms, int):
+        return f"{path_text}:{start_ms}ms-{end_ms}ms"
     return path_text
 
 
-def _format_license(license_info: dict[str, Any]) -> str:
+def _format_evidence_summary(finding: Finding) -> str:
     parts: list[str] = []
+    license_info = finding.license
     if license_info.get("declared"):
         parts.append(f"declared={license_info['declared']}")
     if license_info.get("detected"):
         parts.append(f"detected={license_info['detected']}")
     if license_info.get("concluded"):
         parts.append(f"concluded={license_info['concluded']}")
+    if not parts and finding.method == "article_text_similarity":
+        raw_score = finding.evidence.get("raw_score")
+        target = finding.candidate.get("source_url") or finding.candidate.get("title")
+        if raw_score is not None:
+            parts.append(f"raw_score={raw_score}")
+        if target:
+            parts.append(f"match={target}")
     return " / ".join(parts) or "-"
 
 
@@ -135,7 +151,7 @@ def _markdown(
         recommendation = "；".join(finding.recommendations) or "人工复核"
         raw_loc = asset_paths.get(finding.asset_id, finding.asset_id)
         loc_display = _format_location(raw_loc, finding.location)
-        lic_display = _format_license(finding.license)
+        lic_display = _format_evidence_summary(finding)
         lines.append(
             f"| {_cell(loc_display)} | "
             f"{_cell(finding.detector)}@{_cell(finding.detector_version)} | "
