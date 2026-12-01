@@ -354,3 +354,655 @@ def test_package_data_and_importlib_resources() -> None:
 
     loaded_from_path = json.loads(CATALOG_PATH.read_text(encoding="utf-8"))
     assert loaded_from_pkg == loaded_from_path
+
+
+# ---------------------------------------------------------------------------
+# Task 2: FontCatalog, LocalFontIndex, index_local_font_dir, sync_free_fonts
+# ---------------------------------------------------------------------------
+
+_SRC_DIR = str(Path(__file__).resolve().parents[1] / "src")
+if _SRC_DIR not in sys.path:
+    sys.path.insert(0, _SRC_DIR)
+
+import hashlib
+import io
+import struct
+import zipfile
+
+import pytest
+
+
+def _sfnt_checksum(data: bytes) -> int:
+    padded = data + b"\x00" * ((4 - len(data) % 4) % 4)
+    total = 0
+    for i in range(0, len(padded), 4):
+        total = (total + struct.unpack(">I", padded[i : i + 4])[0]) & 0xFFFFFFFF
+    return total
+
+
+def _build_minimal_sfnt_ttf(
+    *,
+    family: str,
+    subfamily: str = "Regular",
+    full_name: str | None = None,
+    postscript_name: str | None = None,
+    manufacturer: str | None = None,
+    copyright_text: str | None = None,
+    codepoints: list[int] | None = None,
+) -> bytes:
+    """Build a valid minimal SFNT TTF binary with `name` (and optional `cmap` + `maxp`) tables."""
+    records_spec: list[tuple[int, str]] = [
+        (1, family),
+        (2, subfamily),
+        (4, full_name or f"{family} {subfamily}".strip()),
+        (6, postscript_name or re.sub(r"\s+", "", family) + f"-{subfamily}"),
+    ]
+    if copyright_text:
+        records_spec.append((0, copyright_text))
+    if manufacturer:
+        records_spec.append((8, manufacturer))
+    records_spec.sort(key=lambda item: item[0])
+
+    encoded_records: list[tuple[int, bytes]] = [
+        (name_id, value.encode("utf-16-be")) for name_id, value in records_spec
+    ]
+    count = len(encoded_records)
+    string_offset = 6 + count * 12
+    name_header = struct.pack(">HHH", 0, count, string_offset)
+    name_rec_bytes = bytearray()
+    str_storage = bytearray()
+    for name_id, raw in encoded_records:
+        name_rec_bytes.extend(
+            struct.pack(">HHHHHH", 3, 1, 0x0409, name_id, len(raw), len(str_storage))
+        )
+        str_storage.extend(raw)
+    name_table = name_header + bytes(name_rec_bytes) + bytes(str_storage)
+
+    tables: dict[bytes, bytes] = {b"name": name_table}
+
+    if codepoints:
+        cps = sorted({int(cp) for cp in codepoints if 0 <= int(cp) < 0xFFFF})
+        seg_count = len(cps) + 1
+        seg_count_x2 = seg_count * 2
+        search_range = 2 * (1 << (seg_count.bit_length() - 1))
+        entry_selector = seg_count.bit_length() - 1
+        range_shift = seg_count_x2 - search_range
+
+        end_codes = cps + [0xFFFF]
+        start_codes = cps + [0xFFFF]
+        id_deltas = [((idx + 1) - cp) & 0xFFFF for idx, cp in enumerate(cps)] + [1]
+        id_range_offsets = [0] * seg_count
+
+        subtable = bytearray()
+        subtable.extend(
+            struct.pack(
+                ">HHHHHHH",
+                4,  # format
+                14 + seg_count * 8 + 2,  # length
+                0,  # language
+                seg_count_x2,
+                search_range,
+                entry_selector,
+                range_shift,
+            )
+        )
+        for val in end_codes:
+            subtable.extend(struct.pack(">H", val))
+        subtable.extend(struct.pack(">H", 0))  # reservedPad
+        for val in start_codes:
+            subtable.extend(struct.pack(">H", val))
+        for val in id_deltas:
+            subtable.extend(struct.pack(">H", val))
+        for val in id_range_offsets:
+            subtable.extend(struct.pack(">H", val))
+
+        cmap_header = struct.pack(">HH", 0, 1)  # version 0, 1 subtable
+        cmap_enc = struct.pack(">HHI", 3, 1, 12)  # Platform 3, Unicode BMP, offset 12
+        tables[b"cmap"] = cmap_header + cmap_enc + bytes(subtable)
+        tables[b"maxp"] = struct.pack(">IH", 0x00005000, len(cps) + 1)
+
+    ordered_tags = sorted(tables.keys())
+    num_tables = len(ordered_tags)
+    entry_selector = num_tables.bit_length() - 1
+    search_range = (1 << entry_selector) * 16
+    range_shift = num_tables * 16 - search_range
+
+    offset_table = struct.pack(
+        ">4sHHHH", b"\x00\x01\x00\x00", num_tables, search_range, entry_selector, range_shift
+    )
+    current_offset = 12 + num_tables * 16
+    directory = bytearray()
+    body = bytearray()
+    for tag in ordered_tags:
+        raw_tbl = tables[tag]
+        padded_len = (len(raw_tbl) + 3) & ~3
+        directory.extend(
+            struct.pack(">4sIII", tag, _sfnt_checksum(raw_tbl), current_offset, len(raw_tbl))
+        )
+        body.extend(raw_tbl)
+        body.extend(b"\x00" * (padded_len - len(raw_tbl)))
+        current_offset += padded_len
+
+    return offset_table + bytes(directory) + bytes(body)
+
+
+def test_exact_only_and_open_source_precedence_over_commercial_foundries() -> None:
+    from rights_precheck.font_catalog import FontCatalog
+
+    catalog = FontCatalog.load_builtin()
+    assert catalog.schema_version == "1.0"
+    assert catalog.catalog_version == "2026-12-02"
+    assert len(catalog.fonts) >= 100
+    assert catalog.get_font("source-han-sans-sc") is not None
+    assert catalog.get_font("non-existent-font-id") is None
+
+    # exact_only free-commercial proprietary font beats commercial foundry regex ("字魂")
+    m_zihun_free = catalog.match_metadata({"full_name": "字魂扁桃体", "family": "字魂扁桃体"})
+    assert m_zihun_free is not None
+    assert m_zihun_free["font_id"] == "zihun-biantaoti"
+    assert m_zihun_free["id"] == "zihun-biantaoti"
+    assert m_zihun_free["catalog_type"] == "free_commercial_proprietary"
+    assert m_zihun_free["commercial_foundry_hit"] is False
+    assert m_zihun_free["entry"]["font_id"] == "zihun-biantaoti"
+
+    # Style suffix stripped on exact_only full_name still matches
+    m_zihun_reg = catalog.match_metadata({"full_name": "字魂扁桃体 Regular", "family": "字魂扁桃体"})
+    assert m_zihun_reg is not None
+    assert m_zihun_reg["font_id"] == "zihun-biantaoti"
+    assert m_zihun_reg["commercial_foundry_hit"] is False
+
+    # Other ZiHun commercial fonts MUST hit commercial risk
+    m_zihun_comm = catalog.match_metadata({"full_name": "字魂剑豪体", "family": "字魂剑豪体"})
+    assert m_zihun_comm is not None
+    assert m_zihun_comm["catalog_type"] == "commercial_foundry_risk"
+    assert m_zihun_comm["commercial_foundry_hit"] is True
+
+    # Open-source Zhuque Fangsong MUST match open_source BEFORE Microsoft `fangsong`
+    m_zhuque = catalog.match_metadata(
+        {"full_name": "Zhuque Fangsong Regular", "family": "Zhuque Fangsong"}
+    )
+    assert m_zhuque is not None
+    assert m_zhuque["font_id"] == "zhuque-fangsong"
+    assert m_zhuque["catalog_type"] == "open_source"
+    assert m_zhuque["commercial_foundry_hit"] is False
+
+    # Microsoft FangSong MUST still hit commercial_foundry_hit=True
+    m_ms_fangsong = catalog.match_metadata({"full_name": "FangSong", "family": "FangSong"})
+    assert m_ms_fangsong is not None
+    assert m_ms_fangsong["commercial_foundry_hit"] is True
+    assert m_ms_fangsong["id"] == "microsoft_proprietary_system"
+
+    # Brand proprietary fonts MUST hit commercial risk
+    for summary, expected_foundry in (
+        ({"full_name": "TencentSans W7", "family": "TencentSans"}, "tencent_proprietary"),
+        ({"full_name": "JD ZhengHei Regular", "family": "JD ZhengHei"}, "jd_proprietary"),
+        ({"full_name": "vivo Type Regular", "family": "vivo Type"}, "vivo_proprietary"),
+        ({"full_name": "Microsoft YaHei", "family": "Microsoft YaHei"}, "microsoft_proprietary_system"),
+        ({"full_name": "SimSun", "family": "SimSun"}, "microsoft_proprietary_system"),
+    ):
+        hit = catalog.match_metadata(summary)
+        assert hit is not None, f"expected commercial risk hit for {summary}"
+        assert hit["commercial_foundry_hit"] is True
+        assert hit["catalog_type"] == "commercial_foundry_risk"
+        assert hit["id"] == expected_foundry
+        assert hit["reference_license"] == "Proprietary / Commercial-Required"
+
+    # exact_only conditional_free_commercial Founder Free Four vs commercial Founder font
+    m_founder_free = catalog.match_metadata({"full_name": "方正黑体简体", "family": "方正黑体简体"})
+    assert m_founder_free is not None
+    assert m_founder_free["font_id"] == "founder-free-four"
+    assert m_founder_free["catalog_type"] == "conditional_free_commercial"
+    assert m_founder_free["commercial_foundry_hit"] is False
+
+    m_founder_comm = catalog.match_metadata({"full_name": "方正兰亭黑", "family": "方正兰亭黑"})
+    assert m_founder_comm is not None
+    assert m_founder_comm["commercial_foundry_hit"] is True
+    assert m_founder_comm["catalog_type"] == "commercial_foundry_risk"
+
+    # Specificity checks: more specific family beats shorter prefix; unrelated word does not match
+    m_roboto_mono = catalog.match_metadata(
+        {"full_name": "Roboto Mono Regular", "family": "Roboto Mono", "postscript_name": "RobotoMono-Regular"}
+    )
+    assert m_roboto_mono is not None and m_roboto_mono["font_id"] == "roboto-mono"
+
+    m_lxgw_mono = catalog.match_metadata(
+        {"full_name": "LXGW WenKai Mono Regular", "family": "LXGW WenKai Mono"}
+    )
+    assert m_lxgw_mono is not None and m_lxgw_mono["font_id"] == "lxgw-wenkai-mono"
+
+    assert catalog.match_metadata(
+        {"full_name": "Interstate Regular", "family": "Interstate", "postscript_name": "Interstate-Regular"}
+    ) is None
+
+
+def test_index_local_font_dir_accepts_free_and_rejects_commercial_and_conditional(
+    tmp_path: Path,
+) -> None:
+    from rights_precheck.font_catalog import (
+        LocalFontIndex,
+        index_local_font_dir,
+        read_font_name_summary,
+    )
+
+    source_dir = tmp_path / "fonts_src"
+    source_dir.mkdir()
+    cache_dir = tmp_path / "font_db_cache"
+
+    free_bytes = _build_minimal_sfnt_ttf(
+        family="Source Han Sans SC",
+        subfamily="Regular",
+        full_name="Source Han Sans SC Regular",
+        postscript_name="SourceHanSansSC-Regular",
+        codepoints=[0x0041, 0x0042, 0x6C38, 0x56FD],
+    )
+    ms_bytes = _build_minimal_sfnt_ttf(
+        family="Microsoft YaHei",
+        subfamily="Regular",
+        full_name="Microsoft YaHei",
+        postscript_name="MicrosoftYaHei",
+        manufacturer="Microsoft Corporation",
+    )
+    founder_bytes = _build_minimal_sfnt_ttf(
+        family="方正黑体简体",
+        subfamily="Regular",
+        full_name="方正黑体简体",
+        postscript_name="FZHTJW--GB1-0",
+    )
+
+    free_path = source_dir / "SourceHanSansSC-Regular.ttf"
+    ms_path = source_dir / "msyh.ttf"
+    founder_path = source_dir / "FZHTJW.ttf"
+    free_path.write_bytes(free_bytes)
+    ms_path.write_bytes(ms_bytes)
+    founder_path.write_bytes(founder_bytes)
+
+    parsed = read_font_name_summary(free_path)
+    assert parsed["failed"] is False
+    assert parsed["failure_reason"] is None
+    assert parsed["summary"]["family"] == "Source Han Sans SC"
+    assert isinstance(parsed["raw_records"], dict)
+
+    summary = index_local_font_dir(source_dir, cache_dir=cache_dir, persist=True)
+    assert summary["scanned_files"] == 3
+    assert summary["indexed_count"] == 1
+    assert summary["rejected_commercial_count"] == 1
+    assert summary["rejected_conditional_count"] == 1
+    assert summary["unmatched_count"] == 0
+    assert summary["parse_failed_count"] == 0
+    assert summary["total_index_entries"] == 1
+    assert (cache_dir / "local_font_index.json").is_file()
+
+    free_sha = hashlib.sha256(free_bytes).hexdigest()
+    ms_sha = hashlib.sha256(ms_bytes).hexdigest()
+    founder_sha = hashlib.sha256(founder_bytes).hexdigest()
+
+    idx = LocalFontIndex.load(cache_dir=cache_dir)
+    hit_raw = idx.lookup_sha256(free_sha)
+    hit_prefixed = idx.lookup_sha256(f"sha256:{free_sha}")
+    assert hit_raw is not None and hit_raw["catalog_font_id"] == "source-han-sans-sc"
+    assert hit_prefixed is not None and hit_prefixed["sha256"] == free_sha
+    assert idx.lookup_sha256(ms_sha) is None
+    assert idx.lookup_sha256(founder_sha) is None
+
+    fp1 = idx.fingerprint()
+    fp2 = LocalFontIndex.load(cache_dir=cache_dir).fingerprint()
+    assert fp1 is not None and len(fp1) == 16 and re.fullmatch(r"[0-9a-f]{16}", fp1)
+    assert fp1 == fp2
+
+    renderable_zh = idx.renderable_fonts(script="zh")
+    assert len(renderable_zh) == 1
+    assert renderable_zh[0]["catalog_font_id"] == "source-han-sans-sc"
+    cps = idx.codepoints_for(renderable_zh[0]["path"])
+    assert {0x0041, 0x6C38, 0x56FD}.issubset(cps)
+
+
+def test_sync_free_fonts_safe_zip_and_rejects_zip_slip_and_untrusted_url(
+    tmp_path: Path,
+) -> None:
+    from rights_precheck.font_catalog import FontCatalog, LocalFontIndex, sync_free_fonts
+
+    smiley_ttf = _build_minimal_sfnt_ttf(
+        family="Smiley Sans",
+        subfamily="Oblique",
+        full_name="Smiley Sans Oblique",
+        postscript_name="SmileySans-Oblique",
+        codepoints=[0x0041, 0x6C38],
+    )
+    good_zip_buf = io.BytesIO()
+    with zipfile.ZipFile(good_zip_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("smiley-sans/SmileySans-Oblique.ttf", smiley_ttf)
+    good_zip_bytes = good_zip_buf.getvalue()
+
+    cache_ok = tmp_path / "cache_ok"
+    called_urls: list[str] = []
+
+    def ok_opener(url: str, timeout: float) -> io.BytesIO:
+        called_urls.append(url)
+        return io.BytesIO(good_zip_bytes)
+
+    res_ok = sync_free_fonts(
+        families=["smiley-sans"],
+        cache_dir=cache_ok,
+        opener=ok_opener,
+    )
+    assert len(called_urls) == 1
+    assert called_urls[0].startswith("https://")
+    assert res_ok["errors"] == []
+    assert res_ok["synced_fonts"] == ["smiley-sans"]
+    assert res_ok["indexed_files"] == 1
+    assert (cache_ok / "local_font_index.json").is_file()
+    idx_ok = LocalFontIndex.load(cache_dir=cache_ok)
+    assert idx_ok.lookup_sha256(hashlib.sha256(smiley_ttf).hexdigest()) is not None
+
+    # Malicious Zip-Slip archive MUST NOT write outside cache_dir and MUST record error
+    evil_zip_buf = io.BytesIO()
+    with zipfile.ZipFile(evil_zip_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("../evil.ttf", smiley_ttf)
+    evil_zip_bytes = evil_zip_buf.getvalue()
+
+    cache_evil = tmp_path / "cache_evil"
+    res_evil = sync_free_fonts(
+        families=["smiley-sans"],
+        cache_dir=cache_evil,
+        opener=lambda url, timeout: io.BytesIO(evil_zip_bytes),
+    )
+    assert res_evil["indexed_files"] == 0
+    assert res_evil["synced_fonts"] == []
+    assert len(res_evil["errors"]) >= 1
+    assert not (tmp_path / "evil.ttf").exists()
+    assert not (cache_evil / "evil.ttf").exists()
+
+    # Zip symlink member MUST also be rejected
+    symlink_zip_buf = io.BytesIO()
+    with zipfile.ZipFile(symlink_zip_buf, "w") as zf:
+        zi = zipfile.ZipInfo("SmileySans-Link.ttf")
+        zi.external_attr = (0o120777 << 16)
+        zf.writestr(zi, "/etc/passwd")
+    symlink_zip_bytes = symlink_zip_buf.getvalue()
+
+    cache_sym = tmp_path / "cache_sym"
+    res_sym = sync_free_fonts(
+        families=["smiley-sans"],
+        cache_dir=cache_sym,
+        opener=lambda url, timeout: io.BytesIO(symlink_zip_bytes),
+    )
+    assert res_sym["indexed_files"] == 0
+    assert len(res_sym["errors"]) >= 1
+
+    # Tampered commercial font inside official zip MUST be rejected before indexing
+    ms_ttf = _build_minimal_sfnt_ttf(
+        family="Microsoft YaHei",
+        full_name="Microsoft YaHei",
+        postscript_name="MicrosoftYaHei",
+    )
+    tampered_zip_buf = io.BytesIO()
+    with zipfile.ZipFile(tampered_zip_buf, "w") as zf:
+        zf.writestr("SmileySans-Oblique.ttf", ms_ttf)
+    tampered_zip_bytes = tampered_zip_buf.getvalue()
+
+    cache_tampered = tmp_path / "cache_tampered"
+    res_tampered = sync_free_fonts(
+        families=["smiley-sans"],
+        cache_dir=cache_tampered,
+        opener=lambda url, timeout: io.BytesIO(tampered_zip_bytes),
+    )
+    assert res_tampered["indexed_files"] == 0
+    assert len(res_tampered["errors"]) >= 1
+    assert LocalFontIndex.load(cache_dir=cache_tampered).entries == []
+
+    # Custom catalog containing non-HTTPS http:// URL -> rejected, opener NEVER called
+    bad_http_data = {
+        "schema_version": "1.0",
+        "catalog_version": "test",
+        "fonts": [
+            {
+                "font_id": "unsafe-http-font",
+                "display_name": "Unsafe HTTP Font",
+                "family_names": ["Unsafe HTTP Font"],
+                "postscript_prefixes": ["UnsafeHTTPFont"],
+                "exact_only": False,
+                "scripts": ["latin"],
+                "style": "sans",
+                "license_category": "open_source",
+                "license_spdx": "OFL-1.1",
+                "commercial_use": True,
+                "redistribution_allowed": True,
+                "embedding_allowed": True,
+                "modification_allowed": True,
+                "attribution_required": False,
+                "reserved_font_name": None,
+                "source_url": "https://example.com",
+                "sync_sources": [
+                    {
+                        "url": "http://example.com/a.zip",
+                        "archive": "zip",
+                        "include_globs": ["*.ttf"],
+                    }
+                ],
+                "notes": "test",
+            }
+        ],
+        "commercial_risk_foundries": [],
+    }
+    bad_catalog = FontCatalog(bad_http_data)
+    opener_called = False
+
+    def should_not_be_called(url: str, timeout: float) -> io.BytesIO:
+        nonlocal opener_called
+        opener_called = True
+        return io.BytesIO(good_zip_bytes)
+
+    res_http = sync_free_fonts(
+        families=["unsafe-http-font"],
+        cache_dir=tmp_path / "cache_http",
+        catalog=bad_catalog,
+        opener=should_not_be_called,
+    )
+    assert opener_called is False
+    assert res_http["indexed_files"] == 0
+    assert len(res_http["errors"]) >= 1
+
+    # Custom catalog with unwhitelisted HTTPS URL (not in built-in catalog) -> rejected, opener NEVER called
+    bad_https_data = json.loads(json.dumps(bad_http_data))
+    bad_https_data["fonts"][0]["sync_sources"][0]["url"] = "https://untrusted.example.com/a.zip"
+    res_https = sync_free_fonts(
+        families=["unsafe-http-font"],
+        cache_dir=tmp_path / "cache_https_untrusted",
+        catalog=FontCatalog(bad_https_data),
+        opener=should_not_be_called,
+    )
+    assert opener_called is False
+    assert res_https["indexed_files"] == 0
+    assert len(res_https["errors"]) >= 1
+
+    # Direct `archive == "none"` official font sync succeeds
+    lato_ttf = _build_minimal_sfnt_ttf(
+        family="Lato",
+        subfamily="Regular",
+        full_name="Lato Regular",
+        postscript_name="Lato-Regular",
+        codepoints=[0x0041, 0x0042],
+    )
+    cache_direct = tmp_path / "cache_direct"
+    res_direct = sync_free_fonts(
+        families=["lato"],
+        cache_dir=cache_direct,
+        opener=lambda url, timeout: io.BytesIO(lato_ttf),
+    )
+    assert res_direct["errors"] == []
+    assert res_direct["synced_fonts"] == ["lato"]
+    assert res_direct["indexed_files"] == 1
+    assert (cache_direct / "fonts" / "lato" / "Lato-Regular.ttf").is_file()
+
+
+def test_get_font_db_status_reports_counts_and_manual_hints(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from rights_precheck.font_catalog import (
+        FontCatalog,
+        LocalFontIndex,
+        default_font_db_dir,
+        get_font_db_status,
+    )
+
+    empty_dir = tmp_path / "empty_font_db"
+    status = get_font_db_status(cache_dir=empty_dir)
+    assert status["cache_dir"] == str(empty_dir)
+    assert status["catalog_version"] == "2026-12-02"
+    assert status["catalog_total"] >= 100
+    assert status["by_category"]["open_source"] >= 60
+    assert status["by_category"]["free_commercial_proprietary"] >= 20
+    assert status["by_category"]["conditional_free_commercial"] >= 1
+    assert status["synced_font_ids_count"] == 0
+    assert status["synced_files_count"] == 0
+    assert status["renderable_zh_count"] == 0
+    assert status["renderable_latin_count"] == 0
+    assert status["local_index_fingerprint"] is None
+    hints = status["manual_download_hints"]
+    assert isinstance(hints, list) and len(hints) >= 3
+    hint_ids = {h["font_id"] for h in hints}
+    assert {"harmonyos-sans", "oppo-sans", "alibaba-puhuiti"}.issubset(hint_ids)
+    for hint in hints:
+        assert hint["font_id"] and hint["display_name"]
+        assert hint["source_url"].startswith("https://")
+
+    # Verify default_font_db_dir respects RIGHTS_PRECHECK_FONT_DB_DIR env var
+    custom_env_dir = tmp_path / "custom_env_db"
+    monkeypatch.setenv("RIGHTS_PRECHECK_FONT_DB_DIR", str(custom_env_dir))
+    assert default_font_db_dir() == custom_env_dir
+
+    # Verify list_fonts filtering and non-persistent extra_corpus_dirs merge
+    catalog = FontCatalog.load_builtin()
+    zh_open = catalog.list_fonts(script="zh", category="open_source")
+    assert len(zh_open) >= 30
+    assert all(
+        f["license_category"] == "open_source"
+        and any(s.startswith("zh") for s in f["scripts"])
+        for f in zh_open
+    )
+    latin_all = catalog.list_fonts(script="latin")
+    assert any(f["font_id"] == "inter" for f in latin_all)
+
+    extra_dir = tmp_path / "extra_corpus"
+    extra_dir.mkdir()
+    inter_ttf = _build_minimal_sfnt_ttf(
+        family="Inter",
+        subfamily="Regular",
+        full_name="Inter Regular",
+        postscript_name="Inter-Regular",
+        codepoints=[0x0041],
+    )
+    (extra_dir / "Inter-Regular.ttf").write_bytes(inter_ttf)
+    idx_extra = LocalFontIndex.load(cache_dir=empty_dir, extra_corpus_dirs=[extra_dir])
+    assert not (empty_dir / "local_font_index.json").exists()
+    assert idx_extra.lookup_sha256(hashlib.sha256(inter_ttf).hexdigest()) is not None
+    assert len(idx_extra.renderable_fonts(script="latin")) == 1
+
+
+def test_sync_security_bounds_stdlib_fallback_and_stale_index_handling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import urllib.error
+    import urllib.request
+
+    from rights_precheck import font_catalog as fc
+
+    # 1. Pure stdlib SFNT fallback works identically when fontTools is absent
+    ttf_path = tmp_path / "SmileySans-Oblique.ttf"
+    smiley_bytes = _build_minimal_sfnt_ttf(
+        family="Smiley Sans",
+        subfamily="Oblique",
+        full_name="Smiley Sans Oblique",
+        postscript_name="SmileySans-Oblique",
+    )
+    ttf_path.write_bytes(smiley_bytes)
+
+    real_import = fc.importlib.import_module
+
+    def no_fonttools(name: str, *args, **kwargs):
+        if name.startswith("fontTools"):
+            raise ModuleNotFoundError("fontTools simulated missing")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(fc.importlib, "import_module", no_fonttools)
+    stdlib_meta = fc.read_font_name_summary(ttf_path)
+    assert stdlib_meta["failed"] is False
+    assert stdlib_meta["failure_reason"] is None
+    assert stdlib_meta["tool"] == "stdlib-sfnt-parser"
+    assert stdlib_meta["summary"]["family"] == "Smiley Sans"
+    monkeypatch.setattr(fc.importlib, "import_module", real_import)
+
+    # 2. HTTPS-only redirect handler blocks http:// and file:// downgrades
+    handler = fc._HTTPSOnlyRedirectHandler()
+    req = urllib.request.Request("https://github.com/example/archive.zip")
+    ok_req = handler.redirect_request(
+        req, None, 302, "Found", {}, "https://objects.githubusercontent.com/file.zip"
+    )
+    assert ok_req.full_url.startswith("https://")
+    for unsafe_target in ("http://example.com/downgrade.zip", "file:///etc/passwd"):
+        with pytest.raises(urllib.error.URLError):
+            handler.redirect_request(req, None, 302, "Found", {}, unsafe_target)
+
+    # 3. Backslash traversal, Windows drive paths, and download/extract size limits rejected
+    for bad_member in ("sub\\..\\..\\evil.ttf", "C:\\Windows\\evil.ttf", "/abs/evil.ttf"):
+        zbuf = io.BytesIO()
+        with zipfile.ZipFile(zbuf, "w") as zf:
+            zf.writestr(bad_member, smiley_bytes)
+        payload = zbuf.getvalue()
+        res = fc.sync_free_fonts(
+            families=["smiley-sans"],
+            cache_dir=tmp_path / "cache_bad_member",
+            opener=lambda url, timeout, data=payload: io.BytesIO(data),
+        )
+        assert res["indexed_files"] == 0
+        assert res["errors"] and res["errors"][0]["error"] == "unsafe_zip_archive"
+
+    # Download cap enforcement
+    monkeypatch.setattr(fc, "MAX_ARCHIVE_BYTES", 64)
+    res_big = fc.sync_free_fonts(
+        families=["smiley-sans"],
+        cache_dir=tmp_path / "cache_big",
+        opener=lambda url, timeout: io.BytesIO(b"A" * 256),
+    )
+    assert res_big["indexed_files"] == 0
+    assert res_big["errors"] and res_big["errors"][0]["error"] == "download_failed"
+    monkeypatch.undo()
+
+    # 4. Manual-only font recorded in skipped_no_sync_source without invoking opener
+    opener_hit = False
+
+    def fail_if_called(url: str, timeout: float):
+        nonlocal opener_hit
+        opener_hit = True
+        return io.BytesIO(b"")
+
+    res_manual = fc.sync_free_fonts(
+        families=["harmonyos-sans"],
+        cache_dir=tmp_path / "cache_manual",
+        opener=fail_if_called,
+    )
+    assert opener_hit is False
+    assert res_manual["skipped_no_sync_source"] == ["harmonyos-sans"]
+    assert res_manual["errors"] == []
+
+    # 5. Stale missing font file dropped from renderable_fonts() while SHA-256 lookup stays intact
+    src_dir = tmp_path / "stale_src"
+    src_dir.mkdir()
+    font_file = src_dir / "SmileySans-Oblique.ttf"
+    font_file.write_bytes(smiley_bytes)
+    stale_cache = tmp_path / "stale_cache"
+    fc.index_local_font_dir(src_dir, cache_dir=stale_cache, persist=True)
+    font_file.unlink()
+    idx_stale = fc.LocalFontIndex.load(cache_dir=stale_cache)
+    assert idx_stale.lookup_sha256(hashlib.sha256(smiley_bytes).hexdigest()) is not None
+    assert idx_stale.renderable_fonts() == []
+
+    # 6. Corrupt local_font_index.json degrades cleanly to empty index
+    corrupt_cache = tmp_path / "corrupt_cache"
+    corrupt_cache.mkdir()
+    (corrupt_cache / "local_font_index.json").write_text("{not valid json", encoding="utf-8")
+    idx_corrupt = fc.LocalFontIndex.load(cache_dir=corrupt_cache)
+    assert idx_corrupt.entries == []
+    assert idx_corrupt.fingerprint() is None
+
+
