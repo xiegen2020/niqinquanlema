@@ -88,6 +88,7 @@ class Asset:
     mime: str
     size: int
     source_path: str
+    source_url: str | None = None
     container_path: str | None = None
     parent_asset_id: str | None = None
     location: dict[str, Any] | None = None

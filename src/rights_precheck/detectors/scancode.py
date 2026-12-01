@@ -111,7 +111,7 @@ class ScanCodeDetector(Detector):
         super().__init__(
             detector_id="scancode",
             version="external",
-            supported_kinds={"code", "text"},
+            supported_kinds={"code", "text", "webpage"},
             scope="workspace",
             requires_network=False,
             context_sensitive=False,

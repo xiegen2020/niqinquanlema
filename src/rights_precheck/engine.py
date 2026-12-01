@@ -20,6 +20,7 @@ from .detectors.cli_tool import ToolMissingError
 from .inventory import InventoryItem, scan_inventory
 from .models import Asset, ErrorRecord, Finding, UsageContext, make_finding_id
 from .report import write_reports
+from .snapshot import SnapshotError, fetch_url_snapshot, is_http_url
 
 
 class ScanRunError(RuntimeError):
@@ -104,7 +105,7 @@ def _manifest_entry(detector: Detector, availability: AvailabilityResult) -> dic
 
 def _run_document(
     run_id: str,
-    input_path: Path,
+    input_target: Path | str,
     started_at: str,
     finished_at: str | None,
     status: str,
@@ -113,11 +114,13 @@ def _run_document(
     errors: list[ErrorRecord],
     warnings: list[dict[str, Any]],
     detectors_manifest: list[dict[str, Any]],
+    input_snapshot: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     return {
         "schema_version": "1.0",
         "run_id": run_id,
-        "input_path": str(input_path),
+        "input_path": str(input_target),
+        "input_snapshot": input_snapshot,
         "started_at": started_at,
         "finished_at": finished_at,
         "status": status,
@@ -128,6 +131,32 @@ def _run_document(
         "errors": [error.to_dict() for error in errors],
         "warnings": warnings,
     }
+
+
+def _derived_asset_from_dict(payload: dict[str, Any]) -> Asset:
+    return Asset(
+        asset_id=payload["asset_id"],
+        content_id=payload["content_id"],
+        kind=payload["kind"],
+        path=payload["path"],
+        mime=payload.get("mime", "application/octet-stream"),
+        size=int(payload.get("size", 0)),
+        source_path=payload.get("source_path", payload["path"]),
+        source_url=payload.get("source_url"),
+        container_path=payload.get("container_path"),
+        parent_asset_id=payload.get("parent_asset_id"),
+        location=payload.get("location"),
+        metadata=dict(payload.get("metadata", {})),
+        provenance=list(payload.get("provenance", [])),
+        extraction=dict(
+            payload.get(
+                "extraction",
+                {"tool": "derived", "version": "1.0", "parameters": {}, "warnings": []},
+            )
+        ),
+        warnings=list(payload.get("warnings", [])),
+        coverage=payload.get("coverage", "out_of_scope"),
+    )
 
 
 class ScanEngine:
@@ -144,16 +173,24 @@ class ScanEngine:
 
     def run(
         self,
-        input_path: Path,
+        input_path: Path | str,
         output_root: Path,
         context: UsageContext,
     ) -> dict[str, Any]:
-        input_path = input_path.absolute()
+        is_url = is_http_url(input_path)
+        raw_input_label: Path | str
+        resolved_local_path: Path | None = None
         output_root = output_root.absolute()
-        if not input_path.exists():
-            raise ValueError(f"input_not_found: {input_path}")
-        if input_path.is_dir() and input_path == output_root:
-            raise ValueError("output directory must not equal the scan root")
+
+        if is_url:
+            raw_input_label = str(input_path).strip()
+        else:
+            resolved_local_path = Path(input_path).absolute()
+            raw_input_label = resolved_local_path
+            if not resolved_local_path.exists():
+                raise ValueError(f"input_not_found: {resolved_local_path}")
+            if resolved_local_path.is_dir() and resolved_local_path == output_root:
+                raise ValueError("output directory must not equal the scan root")
 
         output_root.mkdir(parents=True, exist_ok=True)
         run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ") + "-" + uuid.uuid4().hex[:8]
@@ -170,32 +207,65 @@ class ScanEngine:
         errors: list[ErrorRecord] = []
         warnings: list[dict[str, Any]] = []
         detectors_manifest: list[dict[str, Any]] = []
+        input_snapshot: dict[str, Any] | None = None
         log_details: list[str] = []
         cache = Cache(output_root / "cache")
-        input_root = input_path if input_path.is_dir() else input_path.parent
 
         _atomic_json(
             run_dir / "run.json",
             _run_document(
-                run_id, input_path, started_at, None, "running",
-                assets, findings, errors, warnings, detectors_manifest,
+                run_id, raw_input_label, started_at, None, "running",
+                assets, findings, errors, warnings, detectors_manifest, input_snapshot,
             ),
         )
 
         try:
             _atomic_json(run_dir / "context.json", context.to_dict())
-            inventory = scan_inventory(input_path, output_root)
-            errors.extend(inventory.errors)
-            warnings.extend(inventory.warnings)
-            items = inventory.items
+            network_allowed = self.allow_network and context.allow_external_services
+
+            items: list[InventoryItem] = []
+            input_root: Path = run_dir
+            if is_url:
+                if not network_allowed:
+                    errors.append(ErrorRecord(
+                        "network_disabled",
+                        "Fetching a remote URL requires both --allow-network and context.allow_external_services=true",
+                        str(raw_input_label),
+                        "url_snapshot",
+                        retryable=True,
+                    ))
+                else:
+                    try:
+                        snap = fetch_url_snapshot(str(raw_input_label), run_dir / "snapshots")
+                        input_snapshot = snap.to_dict()
+                        input_root = snap.file_path.parent
+                        inventory = scan_inventory(snap.file_path, output_root, source_url=snap.final_url)
+                        errors.extend(inventory.errors)
+                        warnings.extend(inventory.warnings)
+                        items = inventory.items
+                    except SnapshotError as exc:
+                        errors.append(ErrorRecord(
+                            "fetch_failed",
+                            str(exc),
+                            str(raw_input_label),
+                            "url_snapshot",
+                            retryable=True,
+                        ))
+                        log_details.append(traceback.format_exc())
+            else:
+                assert resolved_local_path is not None
+                input_root = resolved_local_path if resolved_local_path.is_dir() else resolved_local_path.parent
+                inventory = scan_inventory(resolved_local_path, output_root)
+                errors.extend(inventory.errors)
+                warnings.extend(inventory.warnings)
+                items = inventory.items
+
             assets = [item.asset for item in items]
             known_asset_ids = {item.asset.asset_id for item in items}
 
             groups: dict[str, list[InventoryItem]] = {}
             for item in items:
                 groups.setdefault(item.asset.content_id, []).append(item)
-
-            network_allowed = self.allow_network and context.allow_external_services
 
             for detector in self.detectors:
                 availability = detector.check_available()
@@ -212,7 +282,7 @@ class ScanEngine:
                         warnings.append({
                             "code": "optional_tool_unavailable",
                             "detector": detector.detector_id,
-                            "path": str(input_path),
+                            "path": str(raw_input_label),
                             "message": availability.reason or f"Optional detector unavailable: {detector.detector_id}",
                         })
                         continue
@@ -231,7 +301,7 @@ class ScanEngine:
                     errors.append(ErrorRecord(
                         "network_disabled",
                         "Detector requires both network consent flags",
-                        applicable_items[0].asset.path if detector.scope == "file" else str(input_path),
+                        applicable_items[0].asset.path if detector.scope == "file" else str(raw_input_label),
                         detector.detector_id,
                         retryable=True,
                     ))
@@ -266,6 +336,12 @@ class ScanEngine:
                         evaluated = detector.evaluate_with_context(raw_result, context)
                         if not isinstance(evaluated, WorkspaceDetectorResult):
                             raise TypeError("evaluate_with_context() must return WorkspaceDetectorResult")
+
+                        for derived_payload in evaluated.derived_assets:
+                            derived_asset = _derived_asset_from_dict(derived_payload)
+                            if derived_asset.asset_id not in known_asset_ids:
+                                assets.append(derived_asset)
+                                known_asset_ids.add(derived_asset.asset_id)
 
                         expanded: list[Finding] = []
                         for target_key, templates in evaluated.findings_by_asset.items():
@@ -303,7 +379,7 @@ class ScanEngine:
                         errors.append(ErrorRecord(
                             "detector_failed",
                             str(exc),
-                            str(input_path),
+                            str(raw_input_label),
                             detector.detector_id,
                             retryable=True,
                         ))
@@ -396,8 +472,8 @@ class ScanEngine:
             _atomic_json(
                 run_dir / "run.json",
                 _run_document(
-                    run_id, input_path, started_at, finished_at, status,
-                    assets, findings, errors, warnings, detectors_manifest,
+                    run_id, raw_input_label, started_at, finished_at, status,
+                    assets, findings, errors, warnings, detectors_manifest, input_snapshot,
                 ),
             )
             return {
@@ -416,7 +492,7 @@ class ScanEngine:
             }
         except Exception as exc:
             code = "output_write_failed" if isinstance(exc, OSError) else "internal_error"
-            errors.append(ErrorRecord(code, str(exc), str(input_path)))
+            errors.append(ErrorRecord(code, str(exc), str(raw_input_label)))
             log_details.append(traceback.format_exc())
             log_lines = [canonical_json(warning) for warning in warnings]
             log_lines.extend(canonical_json(error.to_dict()) for error in errors)
@@ -426,8 +502,8 @@ class ScanEngine:
                 _atomic_json(
                     run_dir / "run.json",
                     _run_document(
-                        run_id, input_path, started_at, _utc_now(), "failed",
-                        assets, findings, errors, warnings, detectors_manifest,
+                        run_id, raw_input_label, started_at, _utc_now(), "failed",
+                        assets, findings, errors, warnings, detectors_manifest, input_snapshot,
                     ),
                 )
             except Exception as status_exc:

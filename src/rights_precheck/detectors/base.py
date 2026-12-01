@@ -66,6 +66,7 @@ class DetectorResult:
 class WorkspaceDetectorResult:
     raw: dict[str, Any]
     findings_by_asset: dict[str, list[dict[str, Any]]]
+    derived_assets: list[dict[str, Any]] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         if not isinstance(self.raw, dict):
@@ -77,12 +78,17 @@ class WorkspaceDetectorResult:
                 isinstance(entry, dict) for entry in items
             ):
                 raise ValueError("findings_by_asset must map asset_id strings to finding dicts")
+        if not isinstance(self.derived_assets, list) or not all(
+            isinstance(entry, dict) for entry in self.derived_assets
+        ):
+            raise ValueError("derived_assets must be a list of dictionaries")
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "kind": "workspace",
             "raw": self.raw,
             "findings_by_asset": self.findings_by_asset,
+            "derived_assets": self.derived_assets,
         }
 
     @classmethod
@@ -91,7 +97,11 @@ class WorkspaceDetectorResult:
             raise ValueError("invalid cached workspace detector result")
         if payload.get("kind") != "workspace" or not {"raw", "findings_by_asset"}.issubset(payload):
             raise ValueError("invalid cached workspace detector result")
-        return cls(raw=payload["raw"], findings_by_asset=payload["findings_by_asset"])
+        return cls(
+            raw=payload["raw"],
+            findings_by_asset=payload["findings_by_asset"],
+            derived_assets=payload.get("derived_assets", []),
+        )
 
 
 class Detector(ABC):

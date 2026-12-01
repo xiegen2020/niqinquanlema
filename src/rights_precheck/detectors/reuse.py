@@ -64,7 +64,7 @@ class ReuseDetector(Detector):
         super().__init__(
             detector_id="reuse",
             version="external",
-            supported_kinds={"code", "text"},
+            supported_kinds={"code", "text", "webpage"},
             scope="workspace",
             requires_network=False,
             context_sensitive=False,

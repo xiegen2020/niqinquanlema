@@ -54,6 +54,14 @@ KNOWN_EXTERNAL_TOOLS: tuple[dict[str, Any], ...] = (
         "install_hint": "See https://github.com/oss-review-toolkit/ort",
     },
     {
+        "id": "docling",
+        "binaries": ("docling",),
+        "env_var": "RIGHTS_PRECHECK_DOCLING",
+        "stage": "stage2-articles",
+        "license": "MIT (model weights reviewed separately)",
+        "install_hint": "uv tool install docling",
+    },
+    {
         "id": "exiftool",
         "binaries": ("exiftool",),
         "env_var": "RIGHTS_PRECHECK_EXIFTOOL",
@@ -194,5 +202,35 @@ def probe_external_tools() -> dict[str, dict[str, Any]]:
             "stage": spec["stage"],
             "license": spec["license"],
             "install_hint": spec["install_hint"],
+        }
+    return report
+
+
+OPTIONAL_PYTHON_PACKAGES: tuple[dict[str, str], ...] = (
+    {"id": "trafilatura", "import_name": "trafilatura", "stage": "stage2-articles", "license": "Apache-2.0 (>=1.8.0)"},
+    {"id": "extruct", "import_name": "extruct", "stage": "stage2-articles", "license": "BSD-3-Clause"},
+    {"id": "datasketch", "import_name": "datasketch", "stage": "stage2-articles", "license": "MIT"},
+    {"id": "rapidfuzz", "import_name": "rapidfuzz", "stage": "stage2-articles", "license": "MIT"},
+)
+
+
+def probe_optional_python_packages() -> dict[str, dict[str, Any]]:
+    from importlib import metadata as importlib_metadata
+    from importlib import util as importlib_util
+
+    report: dict[str, dict[str, Any]] = {}
+    for spec in OPTIONAL_PYTHON_PACKAGES:
+        found = importlib_util.find_spec(spec["import_name"]) is not None
+        version: str | None = None
+        if found:
+            try:
+                version = importlib_metadata.version(spec["id"])
+            except importlib_metadata.PackageNotFoundError:
+                version = "installed"
+        report[spec["id"]] = {
+            "available": found,
+            "version": version,
+            "stage": spec["stage"],
+            "license": spec["license"],
         }
     return report

@@ -13,12 +13,13 @@ DEFAULT_EXCLUDED_DIRS = frozenset({".git", ".hg", ".svn", "__pycache__"})
 
 CODE_EXTENSIONS = {
     ".bat", ".c", ".cc", ".cfg", ".cmake", ".cpp", ".cs", ".css", ".dart",
-    ".go", ".gradle", ".graphql", ".h", ".hpp", ".html", ".ini", ".java",
+    ".go", ".gradle", ".graphql", ".h", ".hpp", ".ini", ".java",
     ".js", ".json", ".jsx", ".kt", ".less", ".license", ".lock", ".lua",
     ".m", ".mm", ".php", ".pl", ".pm", ".proto", ".ps1", ".py", ".r",
     ".rb", ".rs", ".sass", ".scala", ".scss", ".sh", ".sql", ".svelte",
     ".swift", ".toml", ".ts", ".tsx", ".vue", ".xml", ".yaml", ".yml",
 }
+WEBPAGE_EXTENSIONS = {".htm", ".html", ".xhtml"}
 TEXT_EXTENSIONS = {".md", ".rst", ".txt"}
 DOCUMENT_EXTENSIONS = {
     ".doc", ".docx", ".epub", ".odt", ".pdf", ".ppt", ".pptx", ".rtf",
@@ -50,6 +51,8 @@ SPECIAL_CODE_FILENAMES = {
 FALLBACK_MIME_BY_EXTENSION = {
     ".avif": "image/avif",
     ".flac": "audio/flac",
+    ".htm": "text/html",
+    ".html": "text/html",
     ".license": "text/plain",
     ".m4a": "audio/mp4",
     ".md": "text/markdown",
@@ -60,6 +63,7 @@ FALLBACK_MIME_BY_EXTENSION = {
     ".webp": "image/webp",
     ".woff": "font/woff",
     ".woff2": "font/woff2",
+    ".xhtml": "application/xhtml+xml",
     ".yaml": "application/yaml",
     ".yml": "application/yaml",
 }
@@ -113,6 +117,8 @@ def kind_for(path: Path, mime: str) -> str:
         return "subtitle"
     if extension in FONT_EXTENSIONS:
         return "font"
+    if extension in WEBPAGE_EXTENSIONS:
+        return "webpage"
     if extension in DOCUMENT_EXTENSIONS:
         return "document"
     if extension in TEXT_EXTENSIONS:
@@ -153,7 +159,7 @@ def _warning(code: str, message: str, path: Path | str) -> dict[str, Any]:
     }
 
 
-def _read_item(path: Path, relative: str) -> InventoryItem:
+def _read_item(path: Path, relative: str, *, source_url: str | None = None) -> InventoryItem:
     size = path.stat().st_size
     content_id = "sha256:" + sha256_file(path)
     mime = guess_mime(path)
@@ -168,6 +174,7 @@ def _read_item(path: Path, relative: str) -> InventoryItem:
         mime=mime,
         size=size,
         source_path=relative,
+        source_url=source_url,
         metadata=metadata,
     )
     return InventoryItem(asset=asset, absolute_path=path)
@@ -178,6 +185,7 @@ def scan_inventory(
     output_root: Path,
     *,
     excluded_dirs: frozenset[str] = DEFAULT_EXCLUDED_DIRS,
+    source_url: str | None = None,
 ) -> InventoryResult:
     result = InventoryResult()
     output_root = output_root.resolve()
@@ -188,7 +196,7 @@ def scan_inventory(
 
     if input_path.is_file():
         try:
-            result.items.append(_read_item(input_path, input_path.name))
+            result.items.append(_read_item(input_path, input_path.name, source_url=source_url))
         except PermissionError as exc:
             result.errors.append(ErrorRecord("permission_denied", str(exc), str(input_path)))
         except OSError as exc:
