@@ -17,7 +17,16 @@ from ..ledger import RightsLedger, ledger_covers_usage, summarize_ledger_record
 from ..models import ComponentRecord, UsageContext
 from .base import AvailabilityResult, Detector, RunContext, WorkspaceDetectorResult
 from .cli_tool import find_executable, run_cli
-from .policy import classify_license_expression
+from .icon_inspect import (
+    _extract_svg_embedded_licenses_with_status,
+    _read_bounded_svg_text,
+)
+from .policy import (
+    classify_license_expression,
+    evaluate_conjunctive_usage_restrictions,
+    evaluate_expression_usage_restrictions,
+    expression_requires_no_derivatives,
+)
 
 if TYPE_CHECKING:
     from ..inventory import InventoryItem
@@ -116,13 +125,13 @@ def _builtin_image_metadata(path: Path) -> dict[str, Any]:
                         else:
                             meta["fields"][f"png:{key.lower()}"] = val[:400]
             pos = data_end + 4
-    elif ext == ".svg":
-        meta["fields"].update(_extract_xmp_fields(raw))
 
-    # Generic XMP scan (JPEG / WebP / TIFF / PNG fallback)
-    xmp_match = XMP_RE.search(raw)
-    if xmp_match:
-        meta["fields"].update(_extract_xmp_fields(xmp_match.group(0)))
+    # Generic XMP scan for raster images (JPEG / WebP / TIFF / PNG fallback);
+    # SVGs are handled strictly via the shared namespace-aware SVG extractor so unrelated namespaces never pollute license evidence!
+    if ext != ".svg":
+        xmp_match = XMP_RE.search(raw)
+        if xmp_match:
+            meta["fields"].update(_extract_xmp_fields(xmp_match.group(0)))
 
     # JPEG SOF0/SOF2 dimensions
     if raw.startswith(b"\xff\xd8"):
@@ -284,7 +293,12 @@ def _extract_declared_from_fields(fields: dict[str, Any]) -> tuple[str | None, s
 class ImageInspectionDetector(Detector):
     """Image metadata (ExifTool/builtin), C2PA provenance, perceptual near-duplicates, minimal face notice, and ledger checks."""
 
-    def __init__(self, *, rights_ledger: RightsLedger | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        rights_ledger: RightsLedger | None = None,
+        network_enabled: bool = False,
+    ) -> None:
         self.rights_ledger = rights_ledger or RightsLedger()
         self._exiftool_cache: str | None = None
         self._c2patool_cache: str | None = None
@@ -298,8 +312,9 @@ class ImageInspectionDetector(Detector):
             context_sensitive=False,
             config={
                 "ledger_fingerprint": self.rights_ledger.fingerprint(),
+                "c2pa_network_enabled": bool(network_enabled),
             },
-            rules_version="image-rules-2026-12",
+            rules_version="image-rules-2026-12-v6",
         )
 
     def _resolve_tools(self) -> tuple[str | None, str | None]:
@@ -368,6 +383,8 @@ class ImageInspectionDetector(Detector):
         raw_images: list[dict[str, Any]] = []
         hash_entries: list[dict[str, Any]] = []
         sha_groups: dict[str, list[InventoryItem]] = {}
+        failed_asset_ids: list[str] = []
+        errors: list[dict[str, Any]] = []
 
         exiftool, c2patool = self._resolve_tools()
         for item in items:
@@ -380,9 +397,19 @@ class ImageInspectionDetector(Detector):
                 work_dir=run_ctx.work_dir,
                 network_allowed=run_ctx.network_allowed,
             )
+            if isinstance(c2pa, dict) and c2pa.get("status") == "error":
+                # Record transient c2patool failure/timeout as retryable error so engine does NOT cache a failed probe!
+                if asset.asset_id not in failed_asset_ids:
+                    failed_asset_ids.append(asset.asset_id)
+                errors.append({
+                    "code": "c2pa_probe_failed",
+                    "path": asset.path,
+                    "message": f"c2patool 探测失败（{c2pa.get('error') or 'unknown_error'}），本次结果不写入缓存以便恢复后重试",
+                    "retryable": True,
+                })
             phash_info = _compute_perceptual_hashes(item.absolute_path)
             face_info = _detect_face_presence_yunet(item.absolute_path)
-            ledger_entry = self.rights_ledger.lookup(asset.content_id, asset.path)
+            ledger_entry, ledger_basis = self.rights_ledger.lookup_with_basis(asset.content_id, asset.path)
 
             if phash_info:
                 hash_entries.append({"item": item, "hash": phash_info})
@@ -405,6 +432,16 @@ class ImageInspectionDetector(Detector):
             })
 
             meta_lic, meta_author, meta_src = _extract_declared_from_fields(meta.get("fields", {}))
+            svg_embedded_licenses: list[str] = []
+            svg_metadata_incomplete = False
+            if item.absolute_path.suffix.lower() == ".svg":
+                svg_text, svg_trunc, svg_dec_err = _read_bounded_svg_text(item.absolute_path)
+                svg_embedded_licenses, svg_xml_err = (
+                    _extract_svg_embedded_licenses_with_status(svg_text) if svg_text else ([], False)
+                )
+                svg_metadata_incomplete = bool(svg_trunc or svg_dec_err or svg_xml_err)
+                # For SVGs, derive license evidence EXCLUSIVELY from the namespace-aware SVG extractor
+                meta_lic = " AND ".join(svg_embedded_licenses) if svg_embedded_licenses else None
             findings_by_asset.setdefault(asset.asset_id, []).append({
                 "method": "image_metadata_and_rights",
                 "candidate": {
@@ -430,7 +467,15 @@ class ImageInspectionDetector(Detector):
                     "c2pa_present": bool(c2pa and c2pa.get("present")),
                     "c2pa_status": c2pa.get("status") if c2pa else "not_installed",
                     "perceptual_hash": phash_info["phash"] if phash_info else None,
+                    "meta_declared_license": meta_lic,
+                    "embedded_declared_licenses": svg_embedded_licenses,
+                    "svg_metadata_incomplete": svg_metadata_incomplete,
                     "ledger_record": summarize_ledger_record(ledger_entry),
+                    "ledger_match_basis": (
+                        "sha256_verified"
+                        if ledger_basis == "sha256"
+                        else ("path_candidate_only" if ledger_basis == "path" else "none")
+                    ),
                 },
                 "coverage": {
                     "database": "local-image-metadata-and-ledger",
@@ -500,6 +545,8 @@ class ImageInspectionDetector(Detector):
         return WorkspaceDetectorResult(
             raw={"images": raw_images},
             findings_by_asset=findings_by_asset,
+            failed_asset_ids=failed_asset_ids,
+            errors=errors,
         )
 
     def evaluate_with_context(
@@ -519,16 +566,70 @@ class ImageInspectionDetector(Detector):
 
                 evidence = template.get("evidence", {})
                 ledger = evidence.get("ledger_record")
-                declared = (template.get("license") or {}).get("declared")
-                declared_cat = classify_license_expression(declared)
+                match_basis = str(evidence.get("ledger_match_basis") or "none")
+                meta_declared = evidence.get("meta_declared_license")
+                embedded_list = [
+                    str(x)
+                    for x in (evidence.get("embedded_declared_licenses") or [])
+                    if isinstance(x, str) and x.strip()
+                ]
+                # Combine embedded SVG declarations (preferred) or raster metadata declaration for conjunctive evaluation
+                meta_exprs = embedded_list if embedded_list else ([meta_declared] if isinstance(meta_declared, str) and meta_declared.strip() else [])
+                meta_state, meta_reasons, _meta_triggers = evaluate_conjunctive_usage_restrictions(meta_exprs, usage)
 
-                if declared_cat == "non_commercial" and usage.commercial_use == "yes":
+                ledger_lic = ledger.get("license") if isinstance(ledger, dict) else None
+                ledger_state, ledger_reasons = (
+                    evaluate_expression_usage_restrictions(ledger_lic, usage)
+                    if (isinstance(ledger, dict) and match_basis == "sha256_verified")
+                    else ("compatible", [])
+                )
+                all_dims_known = (
+                    usage.distribution != "unknown" and usage.modifications != "unknown"
+                )
+
+                # Joint NC / ND / OR-alternative conflict from embedded metadata OR exact-SHA256 ledger -> confirmed_conflict
+                if meta_state == "conflict" or ledger_state == "conflict":
+                    extra_invalid: list[str] = []
+                    if isinstance(ledger, dict):
+                        _ok_tmp, tmp_gaps = ledger_covers_usage(ledger, usage)
+                        extra_invalid = [g for g in tmp_gaps if "类型无效" in g or "cleared == false" in g]
+                    conds = sorted(set(meta_reasons) | set(ledger_reasons))
                     template["status"] = "confirmed_conflict"
                     template["risk"] = "high"
-                    template["license"]["conditions"] = ["non_commercial_restriction"]
-                    template["license"]["scope_checked"] = True
-                    template["missing_evidence"] = ["图片声明或元数据限制非商业使用，与当前商业场景冲突"]
-                    template["recommendations"] = ["替换为商业可授权图片（如经原始落地页核验的 CC0/商业图库素材），或另行取得商业授权"]
+                    template["license"]["concluded"] = None
+                    template["license"]["conditions"] = conds
+                    template["license"]["scope_checked"] = bool(
+                        (usage.commercial_use != "unknown" or "non_commercial_restriction" in conds)
+                        and all_dims_known
+                        and not extra_invalid
+                        and match_basis != "path_candidate_only"
+                    )
+                    template["missing_evidence"] = [
+                        "图片内嵌许可或精确台账声明的所有可选许可分支均与当前商业/修改分发场景冲突",
+                        *extra_invalid,
+                    ]
+                    template["recommendations"] = [
+                        "替换为允许当前商业与修改分发场景的开放/商业许可素材，或另行取得权利人书面授权"
+                    ]
+                    out_list.append(template)
+                    continue
+
+                if meta_state == "needs_info" or ledger_state == "needs_info":
+                    extra_invalid = []
+                    if isinstance(ledger, dict):
+                        _ok_tmp, tmp_gaps = ledger_covers_usage(ledger, usage)
+                        extra_invalid = [g for g in tmp_gaps if "类型无效" in g or "cleared == false" in g]
+                    conds = sorted(set(meta_reasons) | set(ledger_reasons))
+                    template["status"] = "needs_information"
+                    template["risk"] = "medium"
+                    template["license"]["concluded"] = None
+                    template["license"]["conditions"] = conds
+                    template["license"]["scope_checked"] = False
+                    template["missing_evidence"] = [
+                        "图片声明包含受限许可条款（如禁止演绎 ND 或组合 OR 限制），需明确 modifications/distribution 场景后方可确认清权",
+                        *extra_invalid,
+                    ]
+                    template["recommendations"] = ["补充修改与分发场景信息；若涉及冲突用途须替换或另行取得书面授权"]
                     out_list.append(template)
                     continue
 
@@ -541,13 +642,37 @@ class ImageInspectionDetector(Detector):
                     ok_scope, scope_gaps = ledger_covers_usage(ledger, usage)
                     if not ok_scope:
                         missing.extend(scope_gaps)
-                    if not missing and usage.commercial_use != "unknown":
+                    if evidence.get("svg_metadata_incomplete"):
+                        missing.append("SVG 文件超限截断、编码异常或 XML 解析失败，未能完整读取内嵌许可与 RDF 元数据")
+                    if not missing and usage.commercial_use != "unknown" and match_basis == "sha256_verified":
                         template["status"] = "verified_license"
                         template["risk"] = "low"
                         template["license"]["concluded"] = ledger.get("license")
                         template["license"]["scope_checked"] = True
                         template["missing_evidence"] = []
-                        template["recommendations"] = ["图片许可与来源已在台账核验；请按要求保留署名并注意人像/商标等独立权利边界"]
+                        template["recommendations"] = ["图片许可与来源已在精确 SHA-256 台账核验；请按要求保留署名并注意人像/商标等独立权利边界"]
+                    elif match_basis == "path_candidate_only":
+                        cand_state, cand_reasons = evaluate_expression_usage_restrictions(ledger_lic, usage)
+                        cand_conflict = cand_state == "conflict"
+                        template["status"] = "candidate_match"
+                        template["risk"] = (
+                            "high"
+                            if cand_conflict
+                            else ("medium" if (missing or usage.commercial_use == "yes" or cand_state == "needs_info") else "needs_evidence")
+                        )
+                        template["license"]["concluded"] = None
+                        template["license"]["scope_checked"] = False
+                        if cand_conflict:
+                            template["license"]["conditions"] = [f"{r}_candidate" for r in cand_reasons]
+                        template["missing_evidence"] = [
+                            (
+                                "路径同名候选台账标明与当前场景冲突的限制条款（未绑定精确 SHA-256），请核验当前图片真实来源与许可"
+                                if cand_conflict
+                                else "授权台账仅按相对路径匹配（未绑定精确 SHA-256），无法防止同名替换图片误用旧授权"
+                            ),
+                            *missing,
+                        ]
+                        template["recommendations"] = ["请核验图片文件内容并将其精确 SHA-256 写入 --rights-ledger 后完成清权"]
                     else:
                         if not missing and usage.commercial_use == "unknown":
                             missing.append("未提供商业使用场景（commercial_use=unknown），无法完成授权范围最终核对")
@@ -558,7 +683,10 @@ class ImageInspectionDetector(Detector):
                 else:
                     template["status"] = "needs_information"
                     template["risk"] = "medium" if usage.commercial_use == "yes" else "needs_evidence"
-                    template["missing_evidence"] = ["图片仅有文件本身，缺少可追溯来源页与授权台账凭证"]
+                    no_ledger_missing = ["图片仅有文件本身，缺少可追溯来源页与授权台账凭证"]
+                    if evidence.get("svg_metadata_incomplete"):
+                        no_ledger_missing.append("SVG 文件超限截断或编码解析异常，未能完整读取内嵌许可与 RDF 元数据")
+                    template["missing_evidence"] = no_ledger_missing
                     template["recommendations"] = [
                         "补充原始下载落地页、作者、许可版本与授权凭证至 --rights-ledger；或替换为经核验的开放许可图片"
                     ]

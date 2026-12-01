@@ -142,6 +142,7 @@ class Finding:
     )
     evidence: dict[str, Any] = field(default_factory=dict)
     coverage: dict[str, Any] = field(default_factory=dict)
+    rights_implicated: list[dict[str, Any]] = field(default_factory=list)
     missing_evidence: list[str] = field(default_factory=list)
     recommendations: list[str] = field(default_factory=list)
     review_status: str = "unreviewed"

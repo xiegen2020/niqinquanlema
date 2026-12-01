@@ -41,6 +41,150 @@ SAFE_OPEN_FONT_RECOMMENDATIONS = (
     "安全替换建议：使用经逐字体审核的开放字体重新排版，例如 Noto Sans CJK SC（SIL OFL 1.1）或 Google Fonts 中已核验哈希与 LICENSE 的具体版本字体，并重新检测实际字体文件。"
 )
 
+# Built-in reference catalog of known open-source / free-commercial fonts (NEVER replaces SHA-256 whitelist!)
+KNOWN_OPEN_FONT_CATALOG: tuple[dict[str, Any], ...] = (
+    {
+        "id": "noto_cjk_or_google",
+        "label": "Google Noto 系列",
+        "license": "OFL-1.1",
+        "category": "open_source_reference",
+        "pattern": re.compile(r"\bnoto\s+(sans|serif|mono|color\s+emoji|kufi|naskh|nastaliq)\b", re.IGNORECASE),
+        "note": "Google Noto 官方发布多为 SIL OFL 1.1；仍须核验官方发布哈希并注意 OFL 保留字体名规则",
+    },
+    {
+        "id": "source_han",
+        "label": "思源黑体 / 思源宋体（Source Han）",
+        "license": "OFL-1.1",
+        "category": "open_source_reference",
+        "pattern": re.compile(r"(source\s*han\s*(sans|serif|mono)|思源黑体|思源宋体|思源等宽|source\s+(code|sans|serif)\s+pro)", re.IGNORECASE),
+        "note": "Adobe & Google 思源系列官方版本为 SIL OFL 1.1；仍须核对官方 SHA-256 防止第三方魔改包混入",
+    },
+    {
+        "id": "lxgw_wenkai",
+        "label": "霞鹜文楷（LXGW WenKai）",
+        "license": "OFL-1.1",
+        "category": "open_source_reference",
+        "pattern": re.compile(r"(lxgw\s*wenkai|霞鹜文楷)", re.IGNORECASE),
+        "note": "官方发布为 SIL OFL 1.1，仍须按官方 release SHA-256 入白名单",
+    },
+    {
+        "id": "alibaba_puhuiti",
+        "label": "阿里巴巴普惠体（Alibaba PuHuiTi）",
+        "license": "Proprietary-Free-Commercial",
+        "category": "free_commercial_proprietary",
+        "pattern": re.compile(r"(alibaba\s*puhuiti|阿里(巴巴)?普惠体)", re.IGNORECASE),
+        "note": "属于免费商用专有字体（非 OSI 开源），允许按官方协议免费商用但通常禁止转售或擅自修改字库文件，须留存官方许可快照",
+    },
+    {
+        "id": "harmonyos_sans",
+        "label": "HarmonyOS Sans",
+        "license": "Proprietary-Free-Commercial",
+        "category": "free_commercial_proprietary",
+        "pattern": re.compile(r"(harmonyos\s*sans)", re.IGNORECASE),
+        "note": "华为免费商用专有字体（非 OSI 开源），商业使用与分发须核对官方最新《HarmonyOS Sans 字体许可协议》",
+    },
+    {
+        "id": "misans",
+        "label": "MiSans（小米字体）",
+        "license": "Proprietary-Free-Commercial",
+        "category": "free_commercial_proprietary",
+        "pattern": re.compile(r"\bmisans\b", re.IGNORECASE),
+        "note": "小米免费商用专有字体（非 OSI 开源），通常禁止对字库文件本身进行修改或单独二次分发",
+    },
+    {
+        "id": "open_latin_popular",
+        "label": "主流开源西文字体（Inter / Roboto / JetBrains Mono / Fira / Ubuntu / Lato / Open Sans）",
+        "license": "OFL-1.1 / Apache-2.0",
+        "category": "open_source_reference",
+        "pattern": re.compile(r"\b(inter|roboto|jetbrains\s*mono|fira\s*(code|sans|mono)|lato|open\s*sans|ibm\s*plex|dejavu\s*(sans|serif|mono))\b", re.IGNORECASE),
+        "note": "常见开源字体家族，但具体文件仍须核验官方来源 SHA-256 与 LICENSE 后登记白名单",
+    },
+)
+
+# Built-in commercial foundry & proprietary OS font risk dictionary (high litigation risk if unlicensed)
+COMMERCIAL_FOUNDRY_SIGNATURES: tuple[dict[str, Any], ...] = (
+    {
+        "id": "microsoft_proprietary_system",
+        "foundry": "Microsoft / 北大方正（微软专有系统字库）",
+        "pattern": re.compile(r"(microsoft\s*yahei|微软雅黑|msyh|simhei|simsun|nsimsun|kaiti|fangsong|dengxian|等线|segoe\s*ui|calibri|cambria|consolas|arial\s+unicode)", re.IGNORECASE),
+        "risk_note": "Windows 预装系统字体须严格区分“已渲染内容输出”与“字库文件嵌入/再分发”：微软 Font FAQ 明确禁止未经另行授权提取、修改、Webfont 转换或打包分发字库文件本身；且微软雅黑等字形由微软委托北大方正设计，在部分商业宣传/独立发布场景存在字库厂商维权风险，请按具体版本许可条款核验或改用已审核开放字体",
+    },
+    {
+        "id": "apple_proprietary_system",
+        "foundry": "Apple（苹果专有系统字库）",
+        "pattern": re.compile(r"(pingfang|苹方|sf\s*pro|san\s*francisco|new\s*york\s*font|hiragino\s*sans|冬青黑体|heiti\s*sc|songti\s*sc|apple\s*inc\.)", re.IGNORECASE),
+        "risk_note": "Apple 系统字体（如苹方/SF Pro/冬青黑体）许可严格限定于 Apple 系统/设备界面开发，禁止提取并跨平台商用、网页嵌入或用于商业广告物料",
+    },
+    {
+        "id": "founder_type",
+        "foundry": "方正字库（Founder Type）",
+        "pattern": re.compile(r"(founder\s*(type|electronics)|beijing\s*founder|方正|(?:\b|_)fz[a-z]{2,}\b)", re.IGNORECASE),
+        "risk_note": "方正商业字库默认需要付费商业授权（即使黑体/书宋/仿宋/楷体 4 款免费字体也要求按官方要求申请书面授权，其余方正字体均需单独购买商业授权）",
+    },
+    {
+        "id": "hanyi_type",
+        "foundry": "汉仪字库（Hanyi）",
+        "pattern": re.compile(r"(hanyi|汉仪|(?:\b|_)hy[a-z0-9]{2,}\b)", re.IGNORECASE),
+        "risk_note": "汉仪商业字库（除极少数明确标注免费的字体外）商业使用、嵌入或视频字幕均需单独购买商业授权",
+    },
+    {
+        "id": "dynacomware_type",
+        "foundry": "华康字库（DynaComware）",
+        "pattern": re.compile(r"(dynacomware|dynalab|华康|(?:\b|_)df[a-z]{2,}\b)", re.IGNORECASE),
+        "risk_note": "华康（威锋数位）商业字库严格要求按用途购买商业授权",
+    },
+    {
+        "id": "monotype_type",
+        "foundry": "蒙纳字库（Monotype / Linotype / ITC）",
+        "pattern": re.compile(r"(monotype|linotype|international\s+typeface|helvetica\s*neue|frutiger|avenir|din\s*next|times\s*new\s*roman)", re.IGNORECASE),
+        "risk_note": "Monotype/Linotype 商业字库须核验商业许可与嵌入/网页流量席位授权",
+    },
+    {
+        "id": "zaozigongfang_or_arphic",
+        "foundry": "造字工房 / 文鼎 / 锐字 / 字魂等商业字库",
+        "pattern": re.compile(r"(造字工房|rtws|arphic|文鼎|字魂|zihun|锐字|reeji|汉鼎|经典繁|方正兰亭)", re.IGNORECASE),
+        "risk_note": "国内商业字库维权高发厂商，无书面商业授权禁止用于商业发布、广告、视频字幕或软件嵌入",
+    },
+    {
+        "id": "adobe_proprietary",
+        "foundry": "Adobe 专有字库",
+        "pattern": re.compile(r"(adobe\s*(song|heiti|kaiti|fangsong|myriad|minion|garamond)|myriad\s*pro|minion\s*pro)", re.IGNORECASE),
+        "risk_note": "Adobe 专有商业字体（区别于 OFL 开源的思源 Source Han 系列），商业嵌入与再分发需核验 Adobe Fonts / 独立商业许可",
+    },
+)
+
+
+def match_builtin_font_catalog(summary: dict[str, str]) -> dict[str, Any] | None:
+    """Match font name table against built-in open reference & commercial foundry risk dictionaries."""
+    probe_text = " | ".join(
+        str(summary.get(k, ""))
+        for k in ("family", "full_name", "postscript_name", "manufacturer", "designer", "copyright", "vendor_url")
+        if summary.get(k)
+    )
+    if not probe_text.strip():
+        return None
+    for entry in KNOWN_OPEN_FONT_CATALOG:
+        if entry["pattern"].search(probe_text):
+            return {
+                "catalog_type": entry["category"],
+                "id": entry["id"],
+                "label": entry["label"],
+                "reference_license": entry["license"],
+                "commercial_foundry_hit": False,
+                "note": entry["note"],
+            }
+    for entry in COMMERCIAL_FOUNDRY_SIGNATURES:
+        if entry["pattern"].search(probe_text):
+            return {
+                "catalog_type": "commercial_foundry_risk",
+                "id": entry["id"],
+                "label": entry["foundry"],
+                "reference_license": "Proprietary / Commercial-Required",
+                "commercial_foundry_hit": True,
+                "note": entry["risk_note"],
+            }
+    return None
+
 
 def _decode_sfnt_name_bytes(raw: bytes, platform_id: int, encoding_id: int) -> str:
     if platform_id in {0, 3}:
@@ -54,6 +198,9 @@ def _decode_sfnt_name_bytes(raw: bytes, platform_id: int, encoding_id: int) -> s
 
 
 MAX_FONT_BYTES = 32 * 1024 * 1024
+MAX_FONT_NAME_TABLE_BYTES = 2 * 1024 * 1024
+MAX_FONT_NAME_RECORDS = 512
+MAX_FONT_SINGLE_RECORD_BYTES = 8192
 
 
 def parse_sfnt_name_table_stdlib(path: Path) -> dict[str, Any]:
@@ -87,17 +234,41 @@ def parse_sfnt_name_table_stdlib(path: Path) -> dict[str, Any]:
             name_length = length
             break
 
-    if name_offset is None or name_length is None or name_offset + 6 > len(data):
+    if name_offset is None or name_length is None or name_length < 6 or name_offset + 6 > len(data):
         return {"failed": True, "failure_reason": "SFNT font missing readable `name` table"}
+    if name_length > MAX_FONT_NAME_TABLE_BYTES:
+        return {
+            "failed": True,
+            "failure_reason": f"SFNT font name table exceeded {MAX_FONT_NAME_TABLE_BYTES} byte safety bound",
+        }
+    name_end = name_offset + name_length
+    if name_end > len(data):
+        return {"failed": True, "failure_reason": "SFNT font `name` table extends past EOF"}
 
-    _fmt, count, string_offset = struct.unpack(">HHH", data[name_offset : name_offset + 6])
+    name_fmt, count, string_offset = struct.unpack(">HHH", data[name_offset : name_offset + 6])
+    records_end = name_offset + 6 + count * 12
+    if records_end > name_end:
+        return {"failed": True, "failure_reason": "SFNT font `name` record array exceeds declared table length"}
+
+    struct_end = records_end
+    if name_fmt == 1:
+        if records_end + 2 > name_end:
+            return {"failed": True, "failure_reason": "SFNT font format-1 `name` table missing langTagCount"}
+        lang_tag_count = struct.unpack(">H", data[records_end : records_end + 2])[0]
+        struct_end = records_end + 2 + lang_tag_count * 4
+        if struct_end > name_end:
+            return {"failed": True, "failure_reason": "SFNT font format-1 langTag records exceed declared table length"}
+
     storage_base = name_offset + string_offset
+    if storage_base < struct_end or storage_base > name_end:
+        return {"failed": True, "failure_reason": "SFNT font `name` string storage offset overlaps header/records or exceeds table bounds"}
     records_by_id: dict[str, list[dict[str, Any]]] = {}
     summary: dict[str, str] = {}
 
-    for i in range(count):
+    capped_count = min(count, MAX_FONT_NAME_RECORDS)
+    for i in range(capped_count):
         r_pos = name_offset + 6 + i * 12
-        if r_pos + 12 > len(data):
+        if r_pos + 12 > records_end:
             break
         platform_id, encoding_id, language_id, name_id, length, offset = struct.unpack(
             ">HHHHHH", data[r_pos : r_pos + 12]
@@ -105,8 +276,9 @@ def parse_sfnt_name_table_stdlib(path: Path) -> dict[str, Any]:
         if name_id not in TARGET_NAME_IDS:
             continue
         str_start = storage_base + offset
-        str_end = str_start + length
-        if str_end > len(data):
+        bounded_len = min(length, MAX_FONT_SINGLE_RECORD_BYTES)
+        str_end = str_start + bounded_len
+        if str_start < storage_base or str_start >= name_end or str_start + length > name_end:
             continue
         decoded = _decode_sfnt_name_bytes(data[str_start:str_end], platform_id, encoding_id)
         if not decoded:
@@ -132,23 +304,54 @@ def parse_sfnt_name_table_stdlib(path: Path) -> dict[str, Any]:
 
 
 def parse_font_metadata(path: Path) -> dict[str, Any]:
-    """Prefer fontTools (MIT) for TTF/OTF/WOFF/WOFF2; fall back to stdlib SFNT parser for TTF/OTF."""
+    """Prefer fontTools (MIT) for TTF/OTF/WOFF/WOFF2; enforce size/table bounds BEFORE parsing."""
+    try:
+        file_size = path.stat().st_size
+    except OSError as exc:
+        return {"tool": "none", "version": __version__, "failed": True, "failure_reason": f"font stat failed: {exc}"}
+    if file_size > MAX_FONT_BYTES:
+        return {
+            "tool": "none",
+            "version": __version__,
+            "failed": True,
+            "failure_reason": f"font file exceeded {MAX_FONT_BYTES} byte safety bound ({file_size} bytes)",
+        }
+
     try:
         ttlib = importlib.import_module("fontTools.ttLib")
         ft_ver = importlib_metadata.version("fonttools")
         with ttlib.TTFont(str(path), lazy=True) as font:
             if "name" not in font:
                 return {"tool": "fonttools", "version": ft_ver, "failed": True, "failure_reason": "font missing name table"}
+            # Enforce bounded decompressed `name` table length BEFORE fontTools decodes records
+            raw_name_bytes = font.reader["name"]
+            if len(raw_name_bytes) > MAX_FONT_NAME_TABLE_BYTES:
+                return {
+                    "tool": "fonttools",
+                    "version": ft_ver,
+                    "failed": True,
+                    "failure_reason": f"font name table exceeded {MAX_FONT_NAME_TABLE_BYTES} byte safety bound",
+                }
             name_table = font["name"]
             records_by_id: dict[str, list[dict[str, Any]]] = {}
             summary: dict[str, str] = {}
-            for rec in name_table.names:
+            for rec_idx, rec in enumerate(name_table.names):
+                if rec_idx >= MAX_FONT_NAME_RECORDS:
+                    break
                 if rec.nameID not in TARGET_NAME_IDS:
                     continue
-                try:
-                    decoded = rec.toUnicode().strip()
-                except Exception:
-                    continue
+                raw_val = getattr(rec, "string", b"")
+                if isinstance(raw_val, (bytes, bytearray)) and len(raw_val) > MAX_FONT_SINGLE_RECORD_BYTES:
+                    decoded = _decode_sfnt_name_bytes(
+                        bytes(raw_val[:MAX_FONT_SINGLE_RECORD_BYTES]),
+                        int(rec.platformID),
+                        int(rec.platEncID),
+                    )
+                else:
+                    try:
+                        decoded = rec.toUnicode().strip()
+                    except Exception:
+                        continue
                 if not decoded:
                     continue
                 field_name = TARGET_NAME_IDS[rec.nameID]
@@ -236,7 +439,7 @@ class FontInspectionDetector(Detector):
             config={
                 "whitelist_fingerprint": self.font_whitelist.fingerprint(),
             },
-            rules_version="font-rules-2026-12",
+            rules_version="font-rules-2026-12-v5",
         )
 
     def check_available(self) -> AvailabilityResult:
@@ -331,6 +534,8 @@ class FontInspectionDetector(Detector):
             )
             has_demo_or_personal = bool(DEMO_OR_PERSONAL_RE.search(combined_text))
             has_subset_hint = bool(SUBSET_HINT_RE.search(combined_text))
+            catalog_match = match_builtin_font_catalog(summary)
+            commercial_foundry_hit = bool(catalog_match and catalog_match.get("commercial_foundry_hit"))
 
             findings_by_asset.setdefault(asset.asset_id, []).append({
                 "method": "font_file_rights_check",
@@ -343,7 +548,9 @@ class FontInspectionDetector(Detector):
                 },
                 "license": {
                     "declared": lic_desc or (wl_entry.get("license") if wl_entry else None),
-                    "detected": wl_entry.get("license") if wl_entry else None,
+                    "detected": wl_entry.get("license") if wl_entry else (
+                        catalog_match.get("reference_license") if catalog_match else None
+                    ),
                     "concluded": None,
                     "license_url": lic_url or (wl_entry.get("license_url") if wl_entry else None),
                     "conditions": [],
@@ -357,12 +564,18 @@ class FontInspectionDetector(Detector):
                     "whitelist_entry": wl_entry,
                     "has_demo_or_personal_hint": has_demo_or_personal,
                     "has_subset_hint": has_subset_hint,
+                    "builtin_font_catalog_match": catalog_match,
+                    "commercial_foundry_hit": commercial_foundry_hit,
                 },
                 "coverage": {
-                    "database": "per-font-sha256-whitelist" if wl_entry else "font-name-table-only",
+                    "database": (
+                        "per-font-sha256-whitelist"
+                        if wl_entry
+                        else ("builtin-font-foundry-catalog+name-table" if catalog_match else "font-name-table-only")
+                    ),
                     "limitations": [
                         "字体文件哈希命中仅证明与已审核官方构件一致，仍需核对嵌入/分发/修改与保留字体名（RFN）条款",
-                        "仅匹配 nameID 13 中的 OFL/Apache 字符串不构成可商用放行依据",
+                        "仅匹配 nameID 13 中的 OFL/Apache 字符串或内置开放字体参考词典不构成可商用放行依据",
                     ],
                 },
             })
@@ -494,6 +707,9 @@ class FontInspectionDetector(Detector):
                     continue
 
                 # Not in verified per-font SHA-256 whitelist: NEVER auto-verify even if nameID 13 mentions OFL/Apache
+                catalog_match = ev.get("builtin_font_catalog_match") if isinstance(ev.get("builtin_font_catalog_match"), dict) else None
+                commercial_foundry_hit = bool(ev.get("commercial_foundry_hit"))
+
                 missing_items: list[str] = ["字体文件 SHA-256 未命中已审核开放字体白名单"]
                 if not declared:
                     missing_items.append("字体 name 表缺少 nameID 13 许可说明字段")
@@ -502,7 +718,32 @@ class FontInspectionDetector(Detector):
                 if has_subset:
                     missing_items.append("字体存在子集化或转换痕迹，需重新核验原版许可与 Reserved Font Name")
 
-                template["status"] = "candidate_match" if (declared and not has_demo and cat == "permissive") else "needs_information"
+                if commercial_foundry_hit and catalog_match:
+                    missing_items.insert(
+                        0,
+                        f"命中内置商业/专有字库风险词典（{catalog_match.get('label')}）：{catalog_match.get('note')}",
+                    )
+                    template["status"] = "candidate_match"
+                    template["risk"] = "high" if usage.commercial_use == "yes" else "medium"
+                    template["license"]["conditions"] = ["commercial_font_license_required"]
+                    template["missing_evidence"] = missing_items
+                    template["recommendations"] = [
+                        f"请提供向 {catalog_match.get('label')} 取得的书面商业授权合同（覆写对应使用平台/嵌入方式），或立即替换为开放字体",
+                        SAFE_OPEN_FONT_RECOMMENDATIONS,
+                    ]
+                    out_list.append(template)
+                    continue
+
+                if catalog_match:
+                    missing_items.append(
+                        f"命中内置参考字库词典（{catalog_match.get('label')}，参考许可 {catalog_match.get('reference_license')}）：{catalog_match.get('note')}"
+                    )
+
+                template["status"] = (
+                    "candidate_match"
+                    if ((declared and not has_demo and cat == "permissive") or catalog_match is not None)
+                    else "needs_information"
+                )
                 template["risk"] = "medium" if (usage.commercial_use == "yes" or has_demo) else "needs_evidence"
                 template["missing_evidence"] = missing_items
                 template["recommendations"] = [

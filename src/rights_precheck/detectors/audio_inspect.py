@@ -1,20 +1,31 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from copy import deepcopy
+from difflib import SequenceMatcher
+import hashlib
+import importlib
+from importlib import metadata as importlib_metadata
 import json
 import os
 from pathlib import Path
 import re
 from typing import TYPE_CHECKING, Any
-from urllib import error as urllib_error
 from urllib import parse as urllib_parse
-from urllib import request as urllib_request
+import uuid
 import wave
 
 from .. import __version__
-from ..ledger import RightsLedger, ledger_covers_usage, summarize_ledger_record
-from ..models import ComponentRecord, UsageContext
-from ..snapshot import DEFAULT_USER_AGENT
+from ..inventory import sha256_file
+from ..ledger import (
+    LyricsCorpus,
+    RightsLedger,
+    _norm_song_key,
+    ledger_covers_usage,
+    summarize_ledger_record,
+)
+from ..models import ComponentRecord, UsageContext, make_asset_id
+from ..snapshot import SnapshotError, fetch_json_pinned
 from .base import AvailabilityResult, Detector, RunContext, WorkspaceDetectorResult
 from .cli_tool import find_executable, run_cli
 from .ffmpeg_utils import ffmpeg_component_record, ffprobe_media, inspect_ffmpeg_build
@@ -22,6 +33,11 @@ from .policy import classify_license_expression
 
 if TYPE_CHECKING:
     from ..inventory import InventoryItem
+
+_WHISPER_MODEL_CACHE: dict[str, Any] = {}
+_LRC_LINE_TIME_RE = re.compile(r"\[(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?\]")
+_CLEAN_LYRIC_RE = re.compile(r"[\s\W_]+", re.UNICODE)
+_WHISPER_PREFERENCE_ORDER = ("base", "small", "tiny", "medium", "large-v3")
 
 
 def build_overlapping_segments(
@@ -166,7 +182,42 @@ def _compute_chromaprint(
     return None
 
 
-def _query_acoustid(fingerprint: str, duration_s: int, api_key: str) -> dict[str, Any]:
+def _sanitize_provider_error(exc_msg: str, *secrets: str) -> str:
+    """Return a structured secret-free error token for external audio API failures."""
+    cleaned = exc_msg
+    for sec in secrets:
+        if sec:
+            cleaned = cleaned.replace(sec, "[REDACTED]")
+            cleaned = cleaned.replace(urllib_parse.quote(sec, safe=""), "[REDACTED]")
+    m_http = re.search(r"http_error:(\d{3})", cleaned, re.IGNORECASE)
+    if m_http:
+        return f"http_error:{m_http.group(1)}"
+    m_legacy_http = re.search(r"\bHTTP\s+(\d{3})\b", cleaned, re.IGNORECASE)
+    if m_legacy_http:
+        return f"http_error:{m_legacy_http.group(1)}"
+    lowered = cleaned.lower()
+    if "invalid_json" in lowered or "invalid json" in lowered:
+        return "invalid_json"
+    if "timeout" in lowered:
+        return "timeout"
+    if "max_bytes" in lowered:
+        return "response_too_large"
+    if "redirect" in lowered:
+        return "redirect_error"
+    if "blocked non-public" in lowered:
+        return "blocked_non_public_destination"
+    if "dns resolution" in lowered:
+        return "dns_error"
+    return "network_error"
+
+
+def _query_acoustid(
+    fingerprint: str,
+    duration_s: int,
+    api_key: str,
+    *,
+    on_network_connect: Callable[[], None] | None = None,
+) -> dict[str, Any]:
     params = urllib_parse.urlencode({
         "client": api_key,
         "duration": str(max(1, duration_s)),
@@ -174,63 +225,465 @@ def _query_acoustid(fingerprint: str, duration_s: int, api_key: str) -> dict[str
         "meta": "recordings+releasegroups+compress",
     })
     url = f"https://api.acoustid.org/v2/lookup?{params}"
-    req = urllib_request.Request(url, headers={"User-Agent": DEFAULT_USER_AGENT}, method="GET")
     try:
-        with urllib_request.urlopen(req, timeout=15.0) as resp:
-            data = json.loads(resp.read(1024 * 1024).decode("utf-8", errors="replace"))
+        data = fetch_json_pinned(
+            url,
+            timeout_seconds=15.0,
+            max_bytes=1024 * 1024,
+            allow_private=False,
+            on_network_connect=on_network_connect,
+        )
         return {"ok": True, "response": data}
-    except (urllib_error.HTTPError, urllib_error.URLError, TimeoutError, json.JSONDecodeError) as exc:
-        return {"ok": False, "error": str(exc)}
+    except SnapshotError as exc:
+        return {"ok": False, "error": _sanitize_provider_error(str(exc), api_key)}
 
 
-def _try_faster_whisper(path: Path, *, network_allowed: bool = False) -> dict[str, Any] | None:
-    """Only runs when explicitly enabled via env; forces local_files_only=True whenever offline."""
-    if os.environ.get("RIGHTS_PRECHECK_ENABLE_WHISPER", "").strip().lower() not in {"1", "true", "yes"}:
+def _hf_hub_cache_roots() -> list[Path]:
+    roots: list[Path] = []
+    for env_key in ("HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE"):
+        raw = os.environ.get(env_key, "").strip()
+        if raw:
+            roots.append(Path(raw))
+    hf_home = os.environ.get("HF_HOME", "").strip()
+    if hf_home:
+        roots.append(Path(hf_home) / "hub")
+    roots.append(Path.home() / ".cache" / "huggingface" / "hub")
+    return roots
+
+
+def _is_complete_whisper_bundle(bundle_dir: Path) -> bool:
+    """Require complete local CTranslate2 + tokenizer bundle so faster-whisper NEVER downloads tokenizer.json."""
+    if not bundle_dir.is_dir():
+        return False
+    required = ("model.bin", "config.json", "tokenizer.json")
+    if not all((bundle_dir / fname).is_file() for fname in required):
+        return False
+    return (bundle_dir / "vocabulary.txt").is_file() or (bundle_dir / "vocabulary.json").is_file()
+
+
+def _is_valid_whisper_snapshot(repo_dir: Path) -> Path | None:
+    snap_root = repo_dir / "snapshots"
+    if not snap_root.is_dir():
         return None
+    for snap in sorted(snap_root.iterdir()):
+        if _is_complete_whisper_bundle(snap):
+            return snap
+    return None
+
+
+def find_local_whisper_model() -> tuple[str | None, str | None]:
+    """Locate a complete locally cached faster-whisper model strictly offline (never triggers network downloads)."""
+    if os.environ.get("RIGHTS_PRECHECK_DISABLE_WHISPER", "").strip().lower() in {"1", "true", "yes"}:
+        return None, "disabled_by_env"
+
+    configured = os.environ.get("RIGHTS_PRECHECK_WHISPER_MODEL", "").strip()
+    if configured:
+        cand_path = Path(configured).expanduser()
+        if _is_complete_whisper_bundle(cand_path):
+            return str(cand_path.resolve()), cand_path.name
+        for root in _hf_hub_cache_roots():
+            repo_dir = root / f"models--Systran--faster-whisper-{configured}"
+            snap = _is_valid_whisper_snapshot(repo_dir)
+            if snap is not None:
+                return str(snap.resolve()), configured
+        return None, f"configured_model_not_cached_or_incomplete:{configured}"
+
+    for size_name in _WHISPER_PREFERENCE_ORDER:
+        for root in _hf_hub_cache_roots():
+            repo_dir = root / f"models--Systran--faster-whisper-{size_name}"
+            snap = _is_valid_whisper_snapshot(repo_dir)
+            if snap is not None:
+                return str(snap.resolve()), size_name
+    return None, "local_model_not_cached"
+
+
+def whisper_capability_fingerprint() -> dict[str, Any]:
+    """Return a deterministic cache fingerprint of installed faster-whisper package + exact local bundle files."""
     try:
-        import importlib
-        fw = importlib.import_module("faster_whisper")
-    except Exception:
-        return None
-    model_id = os.environ.get("RIGHTS_PRECHECK_WHISPER_MODEL", "base").strip() or "base"
-    env_local_only = os.environ.get("RIGHTS_PRECHECK_WHISPER_LOCAL_ONLY", "true").strip().lower() != "false"
-    local_only = True if not network_allowed else env_local_only
-    try:
-        model = fw.WhisperModel(model_id, device="cpu", compute_type="int8", local_files_only=local_only)
-        segments, info = model.transcribe(str(path), beam_size=3, vad_filter=True)
-        transcript_segments = [
-            {
-                "start_ms": int(round(seg.start * 1000)),
-                "end_ms": int(round(seg.end * 1000)),
-                "text": seg.text.strip(),
-                "avg_logprob": getattr(seg, "avg_logprob", None),
-            }
-            for seg in segments
-            if seg.text and seg.text.strip()
-        ]
+        pkg_ver = importlib_metadata.version("faster-whisper")
+    except importlib_metadata.PackageNotFoundError:
+        pkg_ver = None
+    model_path, label = find_local_whisper_model()
+    bundle_digest: str | None = None
+    if model_path:
+        p = Path(model_path)
+        parts: list[str] = [str(p)]
+        for fname in ("model.bin", "config.json", "tokenizer.json", "vocabulary.txt", "vocabulary.json"):
+            f = p / fname
+            if f.is_file():
+                try:
+                    st = f.stat()
+                    parts.append(f"{fname}:{st.st_size}:{st.st_mtime_ns}")
+                except OSError:
+                    parts.append(f"{fname}:err")
+        bundle_digest = hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:16]
+    return {
+        "package_version": pkg_ver,
+        "ready": bool(pkg_ver and model_path),
+        "model_label": label,
+        "bundle_digest": bundle_digest,
+    }
+
+
+def transcribe_audio_offline(path: Path, *, max_segments: int = 400) -> dict[str, Any]:
+    """Convert audio into a timestamped text list via local cached faster-whisper (100% free & offline)."""
+    model_path, label = find_local_whisper_model()
+    if not model_path:
         return {
             "engine": "faster-whisper",
-            "model_id": model_id,
+            "status": label or "local_model_not_cached",
+            "model_id": None,
+            "language": None,
+            "segments": [],
+            "truncated": False,
+            "covered_end_ms": None,
+        }
+
+    if not _is_complete_whisper_bundle(Path(model_path)):
+        return {
+            "engine": "faster-whisper",
+            "status": "incomplete_local_model_bundle",
+            "model_id": label,
+            "language": None,
+            "segments": [],
+            "truncated": False,
+            "covered_end_ms": None,
+        }
+
+    try:
+        fw = importlib.import_module("faster_whisper")
+    except Exception:
+        return {
+            "engine": "faster-whisper",
+            "status": "package_missing",
+            "model_id": label,
+            "language": None,
+            "segments": [],
+            "truncated": False,
+            "covered_end_ms": None,
+        }
+
+    # Fail-closed offline environment guards so neither huggingface_hub nor tokenizers can contact the network
+    saved_env: dict[str, str | None] = {}
+    offline_vars = {"HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"}
+    for k, v in offline_vars.items():
+        saved_env[k] = os.environ.get(k)
+        os.environ[k] = v
+
+    try:
+        model = _WHISPER_MODEL_CACHE.get(model_path)
+        if model is None:
+            model = fw.WhisperModel(
+                model_path,
+                device="cpu",
+                compute_type="int8",
+                local_files_only=True,
+            )
+            _WHISPER_MODEL_CACHE[model_path] = model
+
+        segments_iter, info = model.transcribe(str(path), beam_size=3, vad_filter=True)
+        transcript_segments: list[dict[str, Any]] = []
+        truncated = False
+        for seg in segments_iter:
+            text = (getattr(seg, "text", "") or "").strip()
+            if not text:
+                continue
+            if len(transcript_segments) >= max_segments:
+                truncated = True
+                break
+            transcript_segments.append({
+                "index": len(transcript_segments),
+                "start_ms": int(round(float(seg.start) * 1000)),
+                "end_ms": int(round(float(seg.end) * 1000)),
+                "text": text,
+                "avg_logprob": (
+                    round(float(seg.avg_logprob), 4)
+                    if getattr(seg, "avg_logprob", None) is not None
+                    else None
+                ),
+                "source": "faster_whisper_offline",
+            })
+
+        covered_end_ms = transcript_segments[-1]["end_ms"] if transcript_segments else None
+        return {
+            "engine": "faster-whisper",
+            "status": "ok_truncated" if truncated else "ok",
+            "model_id": label,
             "language": getattr(info, "language", None),
-            "segments": transcript_segments[:80],
-            "warning": "歌声 ASR 结果仅作辅助线索，受混响/配乐与模型幻觉影响，不得作为作品身份凭证",
+            "segments": transcript_segments,
+            "truncated": truncated,
+            "covered_end_ms": covered_end_ms,
+            "warning": "离线 ASR 转写列表仅作歌词/台词辅助检索线索，受混响/背景配乐与模型幻觉影响，不得直接作为作品身份或侵权定性凭证",
         }
     except Exception as exc:
-        return {"engine": "faster-whisper", "model_id": model_id, "error": str(exc)}
+        return {
+            "engine": "faster-whisper",
+            "status": "error",
+            "model_id": label,
+            "language": None,
+            "segments": [],
+            "truncated": False,
+            "covered_end_ms": None,
+            "error": str(exc),
+        }
+    finally:
+        for k, prev in saved_env.items():
+            if prev is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = prev
+
+
+def _parse_embedded_lyrics_tags(tags: dict[str, str], duration_ms: int) -> list[dict[str, Any]]:
+    """Extract embedded ID3/Vorbis/MP4 lyrics tags (USLT / lyrics / lyrics-xxx) as a structured list."""
+    raw_blocks: list[str] = []
+    for k, v in tags.items():
+        lk = k.lower()
+        if lk in {"lyrics", "unsyncedlyrics", "uslt", "lyric"} or lk.startswith("lyrics-"):
+            if v and v.strip():
+                raw_blocks.append(v.strip())
+    if not raw_blocks:
+        return []
+
+    out: list[dict[str, Any]] = []
+    for block in raw_blocks:
+        for line in re.split(r"[\r\n]+", block):
+            s = line.strip()
+            if not s:
+                continue
+            start_ms: int | None = None
+            m = _LRC_LINE_TIME_RE.search(s)
+            if m:
+                mins, secs, frac = int(m.group(1)), int(m.group(2)), m.group(3)
+                sub_ms = int(round(float(f"0.{frac}") * 1000)) if frac else 0
+                start_ms = (mins * 60 + secs) * 1000 + sub_ms
+                s = _LRC_LINE_TIME_RE.sub("", s).strip()
+            if s:
+                out.append({
+                    "index": len(out),
+                    "start_ms": start_ms if start_ms is not None else 0,
+                    "end_ms": duration_ms if duration_ms > 0 else 0,
+                    "text": s,
+                    "source": "embedded_lyrics_tag",
+                })
+    return out[:120]
+
+
+def _build_lyric_query_list(transcript_list: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Clean & deduplicate transcript segments into a list of searchable lyric phrases."""
+    queries: list[dict[str, Any]] = []
+    seen_norm: set[str] = set()
+    for seg in transcript_list:
+        text = str(seg.get("text") or "").strip()
+        if not text:
+            continue
+        # Split long segments on punctuation/newlines so each lyric line is searchable individually
+        sub_parts = [p.strip() for p in re.split(r"[\r\n。！？!?；;]+", text) if p.strip()]
+        for part in sub_parts or [text]:
+            compact = _CLEAN_LYRIC_RE.sub("", part.lower())
+            if len(compact) < 4:
+                continue
+            if compact in seen_norm:
+                continue
+            seen_norm.add(compact)
+            queries.append({
+                "index": len(queries),
+                "start_ms": int(seg.get("start_ms") or 0),
+                "end_ms": int(seg.get("end_ms") or 0),
+                "text": part[:160],
+                "source": seg.get("source") or "transcript",
+            })
+            if len(queries) >= 60:
+                return queries
+    return queries
+
+
+def _score_lyric_pair(query_text: str, ref_line: str) -> float:
+    """Compute a 0..100 raw similarity score between a transcribed lyric query and reference lyric line."""
+    q_clean = _CLEAN_LYRIC_RE.sub("", query_text.lower())
+    r_clean = _CLEAN_LYRIC_RE.sub("", ref_line.lower())
+    if len(q_clean) < 4 or len(r_clean) < 4:
+        return 0.0
+    if q_clean in r_clean or r_clean in q_clean:
+        shorter = min(len(q_clean), len(r_clean))
+        if shorter >= 6:
+            return 96.0
+        return 85.0
+    try:
+        rf = importlib.import_module("rapidfuzz.fuzz")
+        return round(float(rf.partial_ratio(q_clean, r_clean)), 2)
+    except Exception:
+        matcher = SequenceMatcher(None, q_clean, r_clean, autojunk=False)
+        longest = matcher.find_longest_match(0, len(q_clean), 0, len(r_clean))
+        sub_ratio = (longest.size / float(max(1, min(len(q_clean), len(r_clean))))) * 100.0
+        full_ratio = matcher.ratio() * 100.0
+        return round(max(full_ratio, sub_ratio if longest.size >= 5 else 0.0), 2)
+
+
+def _match_lyrics_offline(
+    lyric_queries: list[dict[str, Any]],
+    song_pool: list[dict[str, Any]],
+    *,
+    min_score: float = 75.0,
+) -> list[dict[str, Any]]:
+    """Match a list of transcribed lyric lines against offline local lyrics corpora / ledger songs."""
+    if not lyric_queries or not song_pool:
+        return []
+
+    by_song: dict[tuple[str, str, str, str, int], dict[str, Any]] = {}
+    for pool_idx, song in enumerate(song_pool):
+        song_id = str(song.get("song_id") or song.get("title") or f"idx_{pool_idx}")
+        lines = song.get("lyrics_lines") or []
+        if not lines:
+            continue
+        matched_lines: list[dict[str, Any]] = []
+        best_score = 0.0
+        for q in lyric_queries:
+            best_ref: str | None = None
+            best_line_score = 0.0
+            for ref in lines:
+                sc = _score_lyric_pair(q["text"], str(ref))
+                if sc > best_line_score:
+                    best_line_score = sc
+                    best_ref = str(ref)
+            if best_ref is not None and best_line_score >= min_score:
+                best_score = max(best_score, best_line_score)
+                matched_lines.append({
+                    "query_index": q["index"],
+                    "start_ms": q["start_ms"],
+                    "end_ms": q["end_ms"],
+                    "query_text": q["text"],
+                    "matched_lyric": best_ref[:160],
+                    "raw_score": best_line_score,
+                })
+        if matched_lines:
+            matched_lines.sort(key=lambda m: (-m["raw_score"], m["start_ms"]))
+            src_ns = str(song.get("source") or "local_lyrics_corpus")
+            dedup_key = (
+                src_ns,
+                song_id,
+                _norm_song_key(song.get("title")),
+                _norm_song_key(song.get("artist")),
+                pool_idx,
+            )
+            by_song[dedup_key] = {
+                "song_id": f"{src_ns}:{song_id}",
+                "title": song.get("title"),
+                "artist": song.get("artist"),
+                "album": song.get("album"),
+                "source": src_ns,
+                "corpus_commercial_status": song.get("commercial_status") or "unknown",
+                "corpus_license": song.get("license"),
+                "copyright_holder": song.get("copyright_holder"),
+                "source_url": song.get("source_url"),
+                "matched_lyric_count": len(matched_lines),
+                "top_raw_score": round(best_score, 2),
+                "matched_lines": matched_lines[:10],
+            }
+
+    ranked = sorted(
+        by_song.values(),
+        key=lambda item: (-item["matched_lyric_count"], -item["top_raw_score"], str(item.get("title") or "")),
+    )
+    return ranked[:10]
+
+
+def _query_lrclib_free_lyrics(
+    lyric_queries: list[dict[str, Any]],
+    *,
+    on_network_connect: Callable[[], None] | None = None,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Optional free no-key LRCLIB public API lookup (EXCLUDED by default; strictly opt-in + dual consent)."""
+    # Pick up to 3 longest distinct lyric phrases to minimize outbound queries
+    picked = sorted(lyric_queries, key=lambda q: -len(q["text"]))[:3]
+    aggregated: dict[tuple[str, str], dict[str, Any]] = {}
+    errors: list[str] = []
+
+    for q in picked:
+        params = urllib_parse.urlencode({"q": q["text"][:100]})
+        url = f"https://lrclib.net/api/search?{params}"
+        try:
+            payload = fetch_json_pinned(
+                url,
+                timeout_seconds=12.0,
+                max_bytes=1024 * 1024,
+                allow_private=False,
+                on_network_connect=on_network_connect,
+            )
+        except SnapshotError as exc:
+            errors.append(_sanitize_provider_error(str(exc)))
+            continue
+        if not isinstance(payload, list):
+            continue
+        for rec in payload[:5]:
+            if not isinstance(rec, dict):
+                continue
+            track = str(rec.get("trackName") or rec.get("name") or "").strip()
+            artist = str(rec.get("artistName") or "").strip()
+            plain = str(rec.get("plainLyrics") or "")
+            if not track or not plain:
+                continue
+            # Verify actual lyric overlap against returned plainLyrics to suppress false search hits
+            best_ref = ""
+            best_sc = 0.0
+            for ln in plain.splitlines():
+                ln_s = ln.strip()
+                if not ln_s:
+                    continue
+                sc = _score_lyric_pair(q["text"], ln_s)
+                if sc > best_sc:
+                    best_sc = sc
+                    best_ref = ln_s
+            if best_sc < 72.0:
+                continue
+            key = (track.lower(), artist.lower())
+            entry = aggregated.setdefault(key, {
+                "song_id": f"lrclib:{rec.get('id') or track}",
+                "title": track,
+                "artist": artist or None,
+                "album": str(rec.get("albumName") or "").strip() or None,
+                "source": "lrclib_free_public_api",
+                "corpus_commercial_status": "unknown",
+                "corpus_license": None,
+                "copyright_holder": None,
+                "source_url": f"https://lrclib.net/api/get/{rec['id']}" if rec.get("id") else None,
+                "matched_lyric_count": 0,
+                "top_raw_score": 0.0,
+                "matched_lines": [],
+            })
+            entry["matched_lines"].append({
+                "query_index": q["index"],
+                "start_ms": q["start_ms"],
+                "end_ms": q["end_ms"],
+                "query_text": q["text"],
+                "matched_lyric": best_ref[:160],
+                "raw_score": best_sc,
+            })
+            entry["matched_lyric_count"] = len(entry["matched_lines"])
+            entry["top_raw_score"] = max(entry["top_raw_score"], best_sc)
+
+    ranked = sorted(
+        aggregated.values(),
+        key=lambda item: (-item["matched_lyric_count"], -item["top_raw_score"]),
+    )
+    return ranked[:8], errors
 
 
 class AudioInspectionDetector(Detector):
-    """Audio stream inspection, overlapping segmentation, local Chromaprint, and two-layer rights ledger checks."""
+    """List-based audio pipeline: Audio -> Transcript List -> Lyrics-to-Song Search (offline-first) -> Commercial Authorization Check."""
 
     def __init__(
         self,
         *,
         rights_ledger: RightsLedger | None = None,
+        lyrics_corpus: LyricsCorpus | None = None,
         window_ms: int = 25000,
         overlap_ms: int = 5000,
         network_enabled: bool = False,
+        allow_lyrics_search: bool = False,
     ) -> None:
         self.rights_ledger = rights_ledger or RightsLedger()
+        self.lyrics_corpus = lyrics_corpus or LyricsCorpus()
         self.window_ms = max(2000, int(window_ms))
         self.overlap_ms = max(0, min(int(overlap_ms), self.window_ms - 1000))
         self._build_info_cache: dict[str, Any] | None = None
@@ -240,6 +693,8 @@ class AudioInspectionDetector(Detector):
             os.environ.get("RIGHTS_PRECHECK_ACOUSTID_COMMERCIAL_APPROVED", "").strip().lower() == "true"
         )
         self._network_enabled = bool(network_enabled)
+        self._allow_lyrics_search = bool(allow_lyrics_search)
+        whisper_fp = whisper_capability_fingerprint()
 
         super().__init__(
             detector_id="audio_inspect",
@@ -247,16 +702,18 @@ class AudioInspectionDetector(Detector):
             supported_kinds={"audio"},
             scope="workspace",
             requires_network=False,
-            context_sensitive=bool(self._network_enabled and self._acoustid_key),
+            context_sensitive=bool(self._network_enabled and (self._acoustid_key or self._allow_lyrics_search)),
             config={
                 "window_ms": self.window_ms,
                 "overlap_ms": self.overlap_ms,
                 "ledger_fingerprint": self.rights_ledger.fingerprint(),
+                "lyrics_corpus_fingerprint": self.lyrics_corpus.fingerprint(),
                 "acoustid_enabled": bool(self._network_enabled and self._acoustid_key),
                 "acoustid_commercial_approved": self._acoustid_commercial_approved,
-                "whisper_enabled": os.environ.get("RIGHTS_PRECHECK_ENABLE_WHISPER", "").strip().lower() in {"1", "true", "yes"},
+                "network_lyrics_search_enabled": bool(self._network_enabled and self._allow_lyrics_search),
+                "whisper_fingerprint": whisper_fp,
             },
-            rules_version="audio-rules-2026-12",
+            rules_version="audio-rules-2026-12-v12",
         )
 
     def _get_build_info(self) -> dict[str, Any]:
@@ -268,16 +725,19 @@ class AudioInspectionDetector(Detector):
     def check_available(self) -> AvailabilityResult:
         build_info = self._get_build_info()
         ffprobe = build_info.get("ffprobe_path")
+        whisper_path, whisper_label = find_local_whisper_model()
         if ffprobe:
             return AvailabilityResult(
                 available=True,
-                reason="ffprobe/ffmpeg available for audio stream inspection and local Chromaprint",
+                reason="ffprobe/ffmpeg ready for audio inspection, offline lyrics-to-song pipeline, and local Chromaprint",
                 resolved_binary=str(ffprobe),
                 detected_version=str(build_info.get("version")),
                 build_info={
                     "effective_license": build_info.get("effective_license"),
                     "enable_nonfree": build_info.get("enable_nonfree"),
                     "has_chromaprint": "chromaprint" in (build_info.get("notable_external_libs") or []),
+                    "local_whisper_ready": bool(whisper_path),
+                    "local_whisper_model": whisper_label,
                 },
             )
         return AvailabilityResult(
@@ -295,11 +755,23 @@ class AudioInspectionDetector(Detector):
                 role="detector",
                 code_license="project-internal",
                 commercial_status="verified",
-                notes="区分录音制品权与词曲作品权两层授权台账；Demucs 默认不启用；Panako/Olaf 默认不打包",
+                notes="免费离线优先：音频转文字列表→离线搜歌词找歌曲→查录音制品权/词曲作品权/视频同步商业授权；联网歌词/指纹检索默认排除",
             )
         ]
         if build_info.get("ffmpeg_path"):
             records.append(ffmpeg_component_record(build_info))
+        whisper_path, whisper_label = find_local_whisper_model()
+        if whisper_path:
+            records.append(ComponentRecord(
+                name=f"faster-whisper ({whisper_label})",
+                version="local-cached",
+                role="model",
+                code_license="MIT",
+                asset_license="MIT (OpenAI Whisper upstream weights; verify custom checkpoints)",
+                source_url="https://github.com/SYSTRAN/faster-whisper",
+                commercial_status="review_required",
+                notes="仅加载本地已缓存权重（local_files_only=True），不触发联网下载；ASR 转写结果仅作歌词/台词线索",
+            ))
         if os.environ.get("RIGHTS_PRECHECK_PANAKO_CMD", "").strip():
             records.append(ComponentRecord(
                 name="panako-isolated-poc",
@@ -319,13 +791,27 @@ class AudioInspectionDetector(Detector):
     ) -> WorkspaceDetectorResult:
         build_info = self._get_build_info()
         findings_by_asset: dict[str, list[dict[str, Any]]] = {}
+        derived_assets: list[dict[str, Any]] = []
         raw_audio_entries: list[dict[str, Any]] = []
         fp_index: dict[str, list[str]] = {}
         failed_asset_ids: list[str] = []
         audio_errors: list[dict[str, Any]] = []
+        audio_warnings: list[dict[str, Any]] = []
+        derived_base = run_ctx.derived_dir or run_ctx.work_dir
+
+        # Combined offline song-lyrics pool from --lyrics-corpus + --rights-ledger
+        offline_song_pool: list[dict[str, Any]] = [
+            *self.lyrics_corpus.songs,
+            *self.rights_ledger.song_lyrics_entries(),
+        ]
 
         for item in items:
             asset = item.asset
+            audio_role = str(asset.metadata.get("audio_role") or "standalone_audio")
+            derived_from_video = bool(
+                asset.metadata.get("derived_from_video") or asset.parent_asset_id is not None
+            )
+
             meta = _extract_audio_metadata(item.absolute_path, build_info)
             if meta.get("failed"):
                 failed_asset_ids.append(asset.asset_id)
@@ -353,20 +839,135 @@ class AudioInspectionDetector(Detector):
                 overlap_ms=self.overlap_ms,
             )
             tags = meta.get("tags") or {}
-            chromaprint = _compute_chromaprint(
-                item.absolute_path,
-                build_info,
-                network_allowed=run_ctx.network_allowed,
+
+            # STAGE 1: Convert audio to structured timestamped text list (offline-first)
+            transcript_list: list[dict[str, Any]] = []
+            pre_transcript = asset.metadata.get("pre_extracted_transcript")
+            if isinstance(pre_transcript, list) and pre_transcript:
+                transcript_list.extend(pre_transcript)
+            embedded_lyrics = _parse_embedded_lyrics_tags(tags, duration_ms)
+            if embedded_lyrics:
+                transcript_list.extend(embedded_lyrics)
+
+            asr_result: dict[str, Any]
+            if not pre_transcript:
+                asr_result = transcribe_audio_offline(item.absolute_path)
+                if asr_result.get("status") in {"ok", "ok_truncated"} and asr_result.get("segments"):
+                    asr_segs = asr_result["segments"]
+                    transcript_list.extend(asr_segs)
+                    # Publish direct audio ASR transcript as content-addressed derived text with explicit coverage interval
+                    full_audio_hash = asset.content_id.split(":", 1)[1] if ":" in asset.content_id else asset.content_id
+                    tr_dir = derived_base / full_audio_hash
+                    tr_dir.mkdir(parents=True, exist_ok=True)
+                    tmp_tr = tr_dir / f"audio_transcript.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp.txt"
+                    tmp_tr.write_text(
+                        "\n".join(str(seg.get("text", "")).strip() for seg in asr_segs if seg.get("text")),
+                        encoding="utf-8",
+                    )
+                    tr_sha = sha256_file(tmp_tr)
+                    tr_out = tr_dir / f"audio_transcript_{tr_sha[:16]}.txt"
+                    tmp_tr.replace(tr_out)
+                    tr_cid = f"sha256:{tr_sha}"
+                    tr_container = "stream:audio_transcript"
+                    tr_path = f"{asset.path}#{tr_container}"
+                    tr_end_ms = (
+                        int(asr_result["covered_end_ms"])
+                        if isinstance(asr_result.get("covered_end_ms"), int)
+                        else duration_ms
+                    )
+                    derived_assets.append({
+                        "asset_id": make_asset_id(tr_path, tr_container, tr_cid),
+                        "content_id": tr_cid,
+                        "kind": "text",
+                        "path": tr_path,
+                        "source_path": asset.path,
+                        "container_path": tr_container,
+                        "parent_asset_id": asset.asset_id,
+                        "location": {"start_ms": 0, "end_ms": tr_end_ms},
+                        "mime": "text/plain",
+                        "size": tr_out.stat().st_size,
+                        "metadata": {
+                            "local_extracted_path": str(tr_out),
+                            "source_role": "audio_asr_transcript",
+                            "segment_count": len(asr_segs),
+                            "truncated": bool(asr_result.get("truncated")),
+                            "covered_end_ms": asr_result.get("covered_end_ms"),
+                        },
+                        "extraction": {
+                            "tool": "faster-whisper-offline",
+                            "version": str(asr_result.get("model_id") or "local"),
+                            "parameters": {"audio_role": audio_role},
+                            "warnings": (
+                                [f"truncated_at_{tr_end_ms}ms"] if asr_result.get("truncated") else []
+                            ),
+                        },
+                        "coverage": "out_of_scope",
+                    })
+            else:
+                asr_result = {
+                    "engine": "pre_extracted_from_video_pipeline",
+                    "status": "reused_truncated" if asset.metadata.get("narration_asr_truncated") else "reused",
+                    "segments": pre_transcript,
+                    "truncated": bool(asset.metadata.get("narration_asr_truncated")),
+                    "covered_end_ms": asset.metadata.get("narration_asr_covered_end_ms"),
+                }
+
+            if asr_result.get("truncated"):
+                audio_warnings.append({
+                    "code": "asr_transcript_truncated",
+                    "detector": self.detector_id,
+                    "path": asset.path,
+                    "message": f"离线 ASR 转写达到分段上限（仅覆盖至 {asr_result.get('covered_end_ms')}ms），后续音频内容未纳入歌词匹配",
+                })
+
+            lyric_query_list = _build_lyric_query_list(transcript_list)
+
+            # STAGE 2: Search extracted lyric list to identify candidate songs (offline-first; network excluded by default)
+            matched_songs: list[dict[str, Any]] = _match_lyrics_offline(lyric_query_list, offline_song_pool)
+            network_lyrics_status = "excluded_by_default"
+            network_lyrics_errors: list[str] = []
+            if self._allow_lyrics_search:
+                if run_ctx.network_allowed:
+                    if lyric_query_list:
+                        online_hits, network_lyrics_errors = _query_lrclib_free_lyrics(
+                            lyric_query_list,
+                            on_network_connect=lambda: run_ctx.record_network_event("audio_inspect:lrclib"),
+                        )
+                        network_lyrics_status = "queried_lrclib_free_api"
+                        seen_pairs = {
+                            (str(s.get("title") or "").lower(), str(s.get("artist") or "").lower())
+                            for s in matched_songs
+                        }
+                        for hit in online_hits:
+                            pair = (str(hit.get("title") or "").lower(), str(hit.get("artist") or "").lower())
+                            if pair not in seen_pairs:
+                                matched_songs.append(hit)
+                                seen_pairs.add(pair)
+                    else:
+                        network_lyrics_status = "skipped_no_lyric_queries"
+                else:
+                    network_lyrics_status = "blocked_missing_dual_network_consent"
+
+            # Local offline Chromaprint fingerprint (skip for pure narration_speech stems to avoid noisy duplicates)
+            chromaprint = (
+                None
+                if audio_role == "narration_speech"
+                else _compute_chromaprint(
+                    item.absolute_path,
+                    build_info,
+                    network_allowed=run_ctx.network_allowed,
+                )
             )
             if chromaprint and chromaprint.get("fingerprint"):
                 fp_index.setdefault(chromaprint["fingerprint"], []).append(asset.path)
 
+            # Optional AcoustID (excluded by default)
             acoustid_result: dict[str, Any] | None = None
             acoustid_skipped_reason: str | None = None
             if self._acoustid_key and chromaprint and chromaprint.get("fingerprint"):
                 comm_approved = self._acoustid_commercial_approved
                 if not run_ctx.network_allowed:
-                    acoustid_skipped_reason = "AcoustID lookup skipped: dual network consent not enabled"
+                    acoustid_skipped_reason = "AcoustID lookup excluded: dual network consent not enabled"
                 elif run_ctx.usage.commercial_use in {"yes", "unknown"} and not comm_approved:
                     acoustid_skipped_reason = (
                         f"AcoustID public free service is non-commercial only; skipped for commercial_use={run_ctx.usage.commercial_use}"
@@ -376,39 +977,84 @@ class AudioInspectionDetector(Detector):
                         chromaprint["fingerprint"],
                         int(round(duration_ms / 1000.0)),
                         self._acoustid_key,
+                        on_network_connect=lambda: run_ctx.record_network_event("audio_inspect:acoustid"),
                     )
 
-            asr_result = _try_faster_whisper(item.absolute_path, network_allowed=run_ctx.network_allowed)
-            ledger_entry = self.rights_ledger.lookup(asset.content_id, asset.path)
-
-            entry_record = {
-                "asset_id": asset.asset_id,
-                "path": asset.path,
-                "probe_tool": meta.get("tool"),
-                "codec": meta.get("codec"),
-                "duration_ms": duration_ms,
-                "sample_rate": meta.get("sample_rate"),
-                "channels": meta.get("channels"),
-                "tags": tags,
-                "segments": segments,
-                "chromaprint": (
-                    {"engine": chromaprint["engine"], "fingerprint_prefix": chromaprint["fingerprint"][:48]}
-                    if chromaprint
-                    else None
-                ),
-                "acoustid": acoustid_result,
-                "acoustid_skipped_reason": acoustid_skipped_reason,
-                "asr_lyrics": asr_result,
-                "ledger_matched": ledger_entry is not None,
-            }
-            raw_audio_entries.append(entry_record)
-
-            # Build normalized findings
             tag_license = tags.get("license") or tags.get("copyright")
             tag_title = tags.get("title")
             tag_artist = tags.get("artist") or tags.get("album_artist") or tags.get("composer")
 
-            # Candidate finding from AcoustID if matched
+            # Ledger lookup: ONLY exact SHA-256 match qualifies as sha256_verified!
+            # Path-only entries, editable ID3 tags, and lyric matches remain candidates (never auto-verify master recording identity).
+            file_ledger_entry, file_match_basis = self.rights_ledger.lookup_with_basis(asset.content_id, asset.path)
+            song_ledger_entry = None
+            if file_ledger_entry is None:
+                if matched_songs:
+                    song_ledger_entry = self.rights_ledger.lookup_song(
+                        matched_songs[0].get("title"),
+                        matched_songs[0].get("artist"),
+                    )
+                elif tag_title:
+                    song_ledger_entry = self.rights_ledger.lookup_song(tag_title, tag_artist)
+            effective_ledger = file_ledger_entry or song_ledger_entry
+            if file_match_basis == "sha256":
+                track_ledger_match_basis = "sha256_verified"
+            elif file_match_basis == "path":
+                track_ledger_match_basis = "path_candidate_only"
+            elif song_ledger_entry is not None:
+                track_ledger_match_basis = "song_candidate_only"
+            else:
+                track_ledger_match_basis = "none"
+
+            # Collect all candidate songs for Stage 3 commercial authorization check
+            # File-level ledger ONLY covers a lyric candidate when the ledger explicitly identifies that same work!
+            def _file_ledger_identifies_song(rec: dict[str, Any] | None, cand_title: Any, cand_artist: Any) -> bool:
+                if not isinstance(rec, dict):
+                    return False
+                raw_rec_t = rec.get("song_title") if rec.get("song_title") is not None else rec.get("title")
+                rec_t = _norm_song_key(raw_rec_t)
+                c_t = _norm_song_key(cand_title)
+                if not rec_t or not c_t or rec_t != c_t:
+                    return False
+                # Match performer ONLY against ledger `artist` (never conflate rights-holder `author` with performer!)
+                raw_rec_a = rec.get("artist")
+                if raw_rec_a is not None and str(raw_rec_a).strip():
+                    rec_a = _norm_song_key(raw_rec_a)
+                    c_a = _norm_song_key(cand_artist)
+                    if not rec_a or not c_a or rec_a != c_a:
+                        return False
+                return True
+
+            candidate_songs_for_auth: list[dict[str, Any]] = []
+            for ms in matched_songs:
+                if file_ledger_entry is not None and _file_ledger_identifies_song(
+                    file_ledger_entry, ms.get("title"), ms.get("artist")
+                ):
+                    s_ledger = file_ledger_entry
+                    s_basis = "sha256_verified" if file_match_basis == "sha256" else "path_candidate_only"
+                else:
+                    s_ledger = self.rights_ledger.lookup_song(ms.get("title"), ms.get("artist"))
+                    s_basis = "song_candidate_only" if s_ledger is not None else "none"
+                # On SHA-256-verified lyric findings, populate performer strictly from ledger artist and expose rights holder separately
+                if s_basis == "sha256_verified" and isinstance(s_ledger, dict):
+                    resolved_artist = s_ledger.get("artist")
+                    resolved_rights_holder = s_ledger.get("author")
+                else:
+                    resolved_artist = ms.get("artist")
+                    resolved_rights_holder = None
+                candidate_songs_for_auth.append({
+                    **ms,
+                    "artist": resolved_artist,
+                    "ledger_rights_holder": resolved_rights_holder,
+                    "ledger_record": summarize_ledger_record(s_ledger),
+                    "ledger_match_basis": s_basis,
+                    "asset_exact_ledger_record": (
+                        summarize_ledger_record(file_ledger_entry)
+                        if file_match_basis == "sha256" and isinstance(file_ledger_entry, dict)
+                        else None
+                    ),
+                })
+
             acoustid_hit = False
             if acoustid_result and acoustid_result.get("ok"):
                 resp_results = (acoustid_result.get("response") or {}).get("results") or []
@@ -418,6 +1064,8 @@ class AudioInspectionDetector(Detector):
                     top_rec = recs[0] if recs and isinstance(recs[0], dict) else {}
                     artists = [a.get("name") for a in (top_rec.get("artists") or []) if isinstance(a, dict) and a.get("name")]
                     acoustid_hit = True
+                    rec_title = top_rec.get("title") or tag_title
+                    rec_artist = ", ".join(artists) or tag_artist
                     findings_by_asset.setdefault(asset.asset_id, []).append({
                         "method": "audio_acoustid_fingerprint",
                         "status": "candidate_match",
@@ -425,8 +1073,8 @@ class AudioInspectionDetector(Detector):
                         "_skip_policy": True,
                         "location": {"start_ms": 0, "end_ms": duration_ms} if duration_ms > 0 else None,
                         "candidate": {
-                            "title": top_rec.get("title") or tag_title,
-                            "author": ", ".join(artists) or tag_artist,
+                            "title": rec_title,
+                            "author": rec_artist,
                             "version": top_rec.get("id"),
                             "source_url": f"https://musicbrainz.org/recording/{top_rec['id']}" if top_rec.get("id") else None,
                             "landing_page": None,
@@ -436,37 +1084,147 @@ class AudioInspectionDetector(Detector):
                             "calibrated_confidence": None,
                             "acoustid_id": top.get("id"),
                             "recording_mbid": top_rec.get("id"),
+                            "audio_role": audio_role,
+                            "derived_from_video": derived_from_video,
                         },
                         "coverage": {
                             "database": "AcoustID",
-                            "limitations": ["AcoustID 仅面向完整原版录音，命中只代表候选录音元数据，不代表授权信息"],
+                            "limitations": ["AcoustID 仅面向完整原版录音，命中只代表候选录音元数据，不代表商业或同步授权"],
                         },
                         "missing_evidence": ["已发现录音候选，仍需分别核验录音制品权与词曲作品权授权凭证"],
-                        "recommendations": ["核对录音权利人与词曲著作权人授权文件，区分原版与改编/同步使用权限"],
+                        "recommendations": ["核对录音权利人与词曲著作权人授权文件，区分原版与改编/视频同步使用权限"],
                     })
 
-            # Primary two-layer rights ledger + embedded tag evaluation
+            entry_record = {
+                "asset_id": asset.asset_id,
+                "path": asset.path,
+                "audio_role": audio_role,
+                "derived_from_video": derived_from_video,
+                "separation_method": asset.metadata.get("separation_method"),
+                "probe_tool": meta.get("tool"),
+                "codec": meta.get("codec"),
+                "duration_ms": duration_ms,
+                "sample_rate": meta.get("sample_rate"),
+                "channels": meta.get("channels"),
+                "tags": tags,
+                "segments": segments,
+                "stage1_transcript_list": transcript_list,
+                "stage1_lyric_query_list": lyric_query_list,
+                "stage1_asr_meta": {
+                    "engine": asr_result.get("engine"),
+                    "status": asr_result.get("status"),
+                    "model_id": asr_result.get("model_id"),
+                    "language": asr_result.get("language"),
+                    "error": asr_result.get("error"),
+                },
+                "stage2_lyric_song_matches": matched_songs,
+                "stage2_network_lyrics_status": network_lyrics_status,
+                "stage2_network_lyrics_errors": network_lyrics_errors,
+                "chromaprint": (
+                    {"engine": chromaprint["engine"], "fingerprint_prefix": chromaprint["fingerprint"][:48]}
+                    if chromaprint
+                    else None
+                ),
+                "acoustid": acoustid_result,
+                "acoustid_skipped_reason": acoustid_skipped_reason,
+                "ledger_matched": effective_ledger is not None,
+            }
+            raw_audio_entries.append(entry_record)
+
+            # Emit dedicated per-song lyric match findings (Stage 2 -> Stage 3 commercial auth)
+            for song_cand in candidate_songs_for_auth:
+                first_line = (song_cand.get("matched_lines") or [{}])[0]
+                loc_ms = (
+                    {"start_ms": int(first_line.get("start_ms", 0)), "end_ms": int(first_line.get("end_ms", duration_ms))}
+                    if first_line
+                    else ({"start_ms": 0, "end_ms": duration_ms} if duration_ms > 0 else None)
+                )
+                findings_by_asset.setdefault(asset.asset_id, []).append({
+                    "method": "audio_lyrics_song_match",
+                    "location": loc_ms,
+                    "candidate": {
+                        "title": song_cand.get("title"),
+                        "author": song_cand.get("artist"),
+                        "version": song_cand.get("album"),
+                        "source_url": song_cand.get("source_url"),
+                        "landing_page": None,
+                    },
+                    "license": {
+                        "declared": song_cand.get("corpus_license") or (song_cand.get("ledger_record") or {}).get("license"),
+                        "detected": None,
+                        "concluded": None,
+                        "license_url": (song_cand.get("ledger_record") or {}).get("license_url"),
+                        "conditions": [],
+                        "scope_checked": False,
+                    },
+                    "evidence": {
+                        "raw_score": song_cand.get("top_raw_score"),
+                        "calibrated_confidence": None,
+                        "audio_role": audio_role,
+                        "derived_from_video": derived_from_video,
+                        "match_source": song_cand.get("source"),
+                        "matched_lyric_count": song_cand.get("matched_lyric_count"),
+                        "matched_lines": song_cand.get("matched_lines", [])[:5],
+                        "corpus_commercial_status": song_cand.get("corpus_commercial_status"),
+                        "copyright_holder": song_cand.get("copyright_holder"),
+                        "matched_songs": [
+                            {
+                                "title": song_cand.get("title"),
+                                "artist": song_cand.get("artist"),
+                                "top_raw_score": song_cand.get("top_raw_score"),
+                            }
+                        ],
+                        "ledger_record": song_cand.get("ledger_record"),
+                        "ledger_match_basis": song_cand.get("ledger_match_basis", "none"),
+                        "ledger_rights_holder": song_cand.get("ledger_rights_holder"),
+                        "asset_exact_ledger_record": song_cand.get("asset_exact_ledger_record"),
+                        "tag_declared_license": tag_license,
+                    },
+                    "coverage": {
+                        "database": str(song_cand.get("source") or "local_lyrics_corpus"),
+                        "limitations": [
+                            "歌词匹配仅提示高度疑似对应歌曲，仍须人工复核并核查该歌曲的录音制品权与词曲作品权商业授权",
+                            "ASR 歌声转写可能受配乐与混响干扰，raw_score 不等同于法律侵权概率",
+                        ],
+                    },
+                })
+
+            # Primary track-level finding: for sha256_verified tracks, use ONLY ledger-declared song_title/artist
+            # (never mislabel rights-holder `author` as performer or attach unverified lyric hits!)
+            ledger_rights_holder = None
+            if track_ledger_match_basis == "sha256_verified" and isinstance(file_ledger_entry, dict):
+                primary_title = file_ledger_entry.get("song_title") or file_ledger_entry.get("title")
+                primary_artist = file_ledger_entry.get("artist")
+                ledger_rights_holder = file_ledger_entry.get("author")
+            else:
+                primary_title = (matched_songs[0].get("title") if matched_songs else None) or tag_title
+                primary_artist = (matched_songs[0].get("artist") if matched_songs else None) or tag_artist
             findings_by_asset.setdefault(asset.asset_id, []).append({
                 "method": "audio_rights_precheck",
                 "location": {"start_ms": 0, "end_ms": duration_ms} if duration_ms > 0 else None,
                 "candidate": {
-                    "title": tag_title,
-                    "author": tag_artist,
+                    "title": primary_title,
+                    "author": primary_artist,
                     "version": tags.get("album") or tags.get("isrc"),
-                    "source_url": ledger_entry.get("source_url") if ledger_entry else None,
-                    "landing_page": ledger_entry.get("landing_page") if ledger_entry else None,
+                    "source_url": effective_ledger.get("source_url") if effective_ledger else None,
+                    "landing_page": effective_ledger.get("landing_page") if effective_ledger else None,
                 },
                 "license": {
-                    "declared": tag_license or (ledger_entry.get("license") if ledger_entry else None),
+                    "declared": tag_license or (effective_ledger.get("license") if effective_ledger else None),
                     "detected": None,
                     "concluded": None,
-                    "license_url": ledger_entry.get("license_url") if ledger_entry else None,
+                    "license_url": effective_ledger.get("license_url") if effective_ledger else None,
                     "conditions": [],
                     "scope_checked": False,
                 },
                 "evidence": {
-                    "raw_score": None,
+                    "raw_score": matched_songs[0]["top_raw_score"] if matched_songs else None,
                     "calibrated_confidence": None,
+                    "audio_role": audio_role,
+                    "derived_from_video": derived_from_video,
+                    "separation_method": asset.metadata.get("separation_method"),
+                    "narration_transcript_dispatched": asset.metadata.get("narration_transcript_dispatched"),
+                    "narration_asr_status": asset.metadata.get("narration_asr_status"),
                     "duration_ms": duration_ms,
                     "segment_count": len(segments),
                     "window_ms": self.window_ms,
@@ -475,15 +1233,42 @@ class AudioInspectionDetector(Detector):
                     "chromaprint_computed": chromaprint is not None,
                     "acoustid_hit": acoustid_hit,
                     "acoustid_skipped_reason": acoustid_skipped_reason,
-                    "asr_lyrics_segments": (asr_result or {}).get("segments", [])[:10],
-                    "ledger_record": summarize_ledger_record(ledger_entry),
+                    "stage1_asr_status": asr_result.get("status"),
+                    "stage1_asr_model": asr_result.get("model_id"),
+                    "stage1_asr_truncated": bool(asr_result.get("truncated")),
+                    "stage1_asr_covered_end_ms": asr_result.get("covered_end_ms"),
+                    "stage1_transcript_count": len(transcript_list),
+                    "stage1_transcript_list": transcript_list[:15],
+                    "stage1_lyric_query_count": len(lyric_query_list),
+                    "stage2_network_lyrics_status": network_lyrics_status,
+                    "stage2_offline_song_pool_size": len(offline_song_pool),
+                    "matched_songs": [
+                        {
+                            "title": ms.get("title"),
+                            "artist": ms.get("artist"),
+                            "top_raw_score": ms.get("top_raw_score"),
+                            "matched_lyric_count": ms.get("matched_lyric_count"),
+                            "source": ms.get("source"),
+                        }
+                        for ms in matched_songs[:5]
+                    ],
+                    "ledger_record": summarize_ledger_record(effective_ledger),
+                    "ledger_match_basis": track_ledger_match_basis,
+                    "ledger_rights_holder": ledger_rights_holder,
+                    "tag_declared_license": tag_license,
                 },
                 "coverage": {
-                    "database": "local-metadata-and-rights-ledger" + (" + AcoustID" if acoustid_hit else ""),
+                    "database": (
+                        "offline-asr-lyrics-corpus-and-rights-ledger"
+                        + (" + LRCLIB" if network_lyrics_status == "queried_lrclib_free_api" else "")
+                        + (" + AcoustID" if acoustid_hit else "")
+                    ),
                     "limitations": [
-                        "未识别／曲库未命中，版权状态未知" if not acoustid_hit else "已获取录音候选，授权仍须台账核验",
-                        "音频标签元数据（title/artist/copyright）不等于有效商业或同步授权",
-                        "未启用全网商业曲库或翻唱旋律检索（Panako/Essentia 需单独合规审查后启用）",
+                        "默认已排除联网搜索（优先免费离线）；仅检索本地 --lyrics-corpus 与 --rights-ledger 曲库"
+                        if network_lyrics_status == "excluded_by_default"
+                        else f"歌词联网检索状态：{network_lyrics_status}",
+                        "未识别／曲库未命中，版权状态未知" if (not matched_songs and not acoustid_hit) else "已发现歌曲候选，商业授权仍以两层台账核验为准",
+                        "音频标签元数据（title/artist/copyright）不等于有效商业或视频同步授权",
                     ],
                 },
             })
@@ -511,9 +1296,154 @@ class AudioInspectionDetector(Detector):
                 "audio_items": raw_audio_entries,
             },
             findings_by_asset=findings_by_asset,
+            derived_assets=derived_assets,
             failed_asset_ids=sorted(set(failed_asset_ids)),
             errors=audio_errors,
+            warnings=audio_warnings,
         )
+
+    @staticmethod
+    def _ledger_has_non_commercial_license(ledger: dict[str, Any] | None) -> bool:
+        if not isinstance(ledger, dict):
+            return False
+        if classify_license_expression(ledger.get("license")) == "non_commercial":
+            return True
+        for layer_key in ("recording_rights", "composition_rights"):
+            layer = ledger.get(layer_key)
+            if isinstance(layer, dict) and classify_license_expression(layer.get("license")) == "non_commercial":
+                return True
+        return False
+
+    @staticmethod
+    def _extract_explicit_ledger_denials(
+        ledger: dict[str, Any] | None,
+        usage: UsageContext,
+        *,
+        require_video_sync: bool,
+    ) -> list[str]:
+        """Extract all applicable explicit false denials and invalid boolean types from top-level and both rights layers."""
+        if not isinstance(ledger, dict):
+            return []
+        denials: list[str] = []
+        top_labels = (
+            ("cleared", "整体清权状态"),
+            ("sync_ok", "视频音画同步使用"),
+            ("commercial_ok", "商业使用"),
+            ("redistribution_ok", "对外再分发"),
+            ("modification_ok", "修改或二次创作"),
+        )
+        for flag_key, flag_label in top_labels:
+            if flag_key not in ledger:
+                continue
+            val = ledger[flag_key]
+            if val is False:
+                denials.append(f"授权台账顶层明确禁止{flag_label}（{flag_key} == false），嵌套层不得覆盖该限制")
+            elif not isinstance(val, bool):
+                denials.append(f"授权台账顶层 {flag_key} 字段类型无效（不得为 null 或非布尔值，必须为 true/false）")
+
+        for layer_key, label in (("recording_rights", "录音制品权"), ("composition_rights", "词曲作品权")):
+            layer = ledger.get(layer_key)
+            if not isinstance(layer, dict):
+                continue
+            for bf in ("cleared", "commercial_ok", "redistribution_ok", "modification_ok", "sync_ok"):
+                if bf in layer and not isinstance(layer[bf], bool):
+                    denials.append(f"[{label}] 授权台账 {bf} 字段类型无效（不得为 null 或非布尔值，必须为 true/false）")
+            if layer.get("cleared") is False:
+                denials.append(f"[{label}] 授权台账明确标注未清权（cleared == false）")
+            if usage.commercial_use == "yes" and layer.get("commercial_ok") is False:
+                denials.append(f"[{label}] 授权台账明确禁止商业使用（commercial_ok == false）")
+            if usage.distribution == "distribution" and layer.get("redistribution_ok") is False:
+                denials.append(f"[{label}] 授权台账明确禁止对外再分发（redistribution_ok == false）")
+            if usage.modifications == "yes" and layer.get("modification_ok") is False:
+                denials.append(f"[{label}] 授权台账明确禁止修改或二次创作（modification_ok == false）")
+            if require_video_sync and layer.get("sync_ok") is False:
+                denials.append(f"[{label}] 授权台账明确禁止视频音画同步使用（sync_ok == false）")
+        return list(dict.fromkeys(denials))
+
+    def _evaluate_two_layer_commercial_auth(
+        self,
+        ledger: dict[str, Any] | None,
+        usage: UsageContext,
+        *,
+        require_video_sync: bool,
+    ) -> tuple[bool, list[str]]:
+        if not isinstance(ledger, dict):
+            missing = [
+                "缺少录音制品权（recording_rights）商业授权凭证",
+                "缺少词曲作品权（composition_rights）商业授权凭证",
+            ]
+            if require_video_sync:
+                missing.append("音轨来自视频，缺少音画同步权（Sync License / sync_ok）授权凭证")
+            return False, missing
+
+        missing: list[str] = []
+
+        # Record-level explicit denials (false or invalid non-bool, including top-level cleared) ALWAYS block clearance unconditionally!
+        top_denial_labels = (
+            ("cleared", "整体清权状态"),
+            ("sync_ok", "视频音画同步使用"),
+            ("commercial_ok", "商业使用"),
+            ("redistribution_ok", "对外再分发"),
+            ("modification_ok", "修改或二次创作"),
+        )
+        for flag_key, flag_label in top_denial_labels:
+            if flag_key not in ledger:
+                continue
+            flag_val = ledger[flag_key]
+            if flag_val is False:
+                missing.append(f"授权台账顶层明确禁止{flag_label}（{flag_key} == false），嵌套层不得覆盖该限制")
+            elif not isinstance(flag_val, bool):
+                missing.append(f"授权台账顶层 {flag_key} 字段类型无效（不得为 null 或非布尔值，必须为 true/false）")
+
+        def _validate_layer_bool_types(layer: dict[str, Any], label: str) -> list[str]:
+            errs: list[str] = []
+            for bf in ("cleared", "commercial_ok", "redistribution_ok", "modification_ok", "sync_ok"):
+                if bf in layer and not isinstance(layer[bf], bool):
+                    errs.append(f"[{label}] 授权台账 {bf} 字段类型无效（不得为 null 或非布尔值，必须为 true/false）")
+            return errs
+
+        rec_layer = ledger.get("recording_rights") if isinstance(ledger.get("recording_rights"), dict) else None
+        comp_layer = ledger.get("composition_rights") if isinstance(ledger.get("composition_rights"), dict) else None
+
+        if rec_layer is None:
+            missing.append("录音制品权（recording_rights）尚未在授权台账中核验清权")
+        else:
+            type_errs_r = _validate_layer_bool_types(rec_layer, "录音制品权")
+            if rec_layer.get("cleared") is not True:
+                missing.append("录音制品权（recording_rights）尚未在授权台账中核验清权")
+                missing.extend(type_errs_r)
+            else:
+                ok_r, gaps_r = ledger_covers_usage(rec_layer, usage, require_video_sync=require_video_sync)
+                if not ok_r:
+                    missing.extend(f"[录音制品权] {g}" for g in gaps_r)
+
+        if comp_layer is None:
+            missing.append("词曲作品权（composition_rights）尚未在授权台账中核验清权")
+        else:
+            type_errs_c = _validate_layer_bool_types(comp_layer, "词曲作品权")
+            if comp_layer.get("cleared") is not True:
+                missing.append("词曲作品权（composition_rights）尚未在授权台账中核验清权")
+                missing.extend(type_errs_c)
+            else:
+                ok_c, gaps_c = ledger_covers_usage(comp_layer, usage, require_video_sync=require_video_sync)
+                if not ok_c:
+                    missing.extend(f"[词曲作品权] {g}" for g in gaps_c)
+
+        # Merge all applicable explicit top-level and nested denials regardless of whether a layer had cleared!=true
+        explicit_denials = self._extract_explicit_ledger_denials(
+            ledger, usage, require_video_sync=require_video_sync
+        )
+        missing = list(dict.fromkeys([*missing, *explicit_denials]))
+
+        # Audio two-layer clearance & scope verification strictly require known usage dimensions
+        if usage.commercial_use == "unknown" and not any("commercial_use=unknown" in m for m in missing):
+            missing.append("未提供商业使用场景（commercial_use=unknown），尚无法完成商业用途范围核对")
+        if usage.distribution == "unknown" and not any("distribution=unknown" in m for m in missing):
+            missing.append("未提供分发方式（distribution=unknown），尚无法完成音频分发范围核对")
+        if usage.modifications == "unknown" and not any("modifications=unknown" in m for m in missing):
+            missing.append("未提供是否修改/二次创作场景（modifications=unknown），尚无法完成音频改编范围核对")
+
+        return (len(missing) == 0), missing
 
     def evaluate_with_context(
         self,
@@ -521,6 +1451,11 @@ class AudioInspectionDetector(Detector):
         usage: UsageContext,
     ) -> WorkspaceDetectorResult:
         evaluated_map: dict[str, list[dict[str, Any]]] = {}
+        all_usage_dims_known = (
+            usage.commercial_use != "unknown"
+            and usage.distribution != "unknown"
+            and usage.modifications != "unknown"
+        )
         for asset_key, templates in result.findings_by_asset.items():
             out_list: list[dict[str, Any]] = []
             for raw_template in templates:
@@ -530,71 +1465,265 @@ class AudioInspectionDetector(Detector):
                     out_list.append(template)
                     continue
 
+                method = template.get("method")
                 evidence = template.get("evidence", {})
                 ledger = evidence.get("ledger_record")
+                derived_from_video = bool(evidence.get("derived_from_video"))
+                audio_role = str(evidence.get("audio_role") or "standalone_audio")
                 declared = (template.get("license") or {}).get("declared")
                 declared_cat = classify_license_expression(declared)
 
-                # Explicit non-commercial tag under commercial usage -> confirmed_conflict/high
-                if declared_cat == "non_commercial" and usage.commercial_use == "yes":
+                # Stage 2 -> Stage 3 dedicated lyric-matched song commercial authorization evaluation
+                if method == "audio_lyrics_song_match":
+                    title = (template.get("candidate") or {}).get("title") or "未知曲目"
+                    artist = (template.get("candidate") or {}).get("author")
+                    song_label = f"《{title}》" + (f"（{artist}）" if artist else "")
+                    corpus_status = str(evidence.get("corpus_commercial_status") or "unknown").lower()
+                    match_basis = str(evidence.get("ledger_match_basis") or "none")
+                    file_identity_verified = match_basis == "sha256_verified"
+                    asset_exact_ledger = (
+                        evidence.get("asset_exact_ledger_record")
+                        if isinstance(evidence.get("asset_exact_ledger_record"), dict)
+                        else None
+                    )
+                    tag_lic = evidence.get("tag_declared_license")
+                    tag_cat = classify_license_expression(tag_lic)
+                    exact_nc_conflict = usage.commercial_use == "yes" and (
+                        tag_cat == "non_commercial"
+                        or (file_identity_verified and self._ledger_has_non_commercial_license(ledger))
+                        or self._ledger_has_non_commercial_license(asset_exact_ledger)
+                    )
+
+                    cleared, gaps = self._evaluate_two_layer_commercial_auth(
+                        ledger,
+                        usage,
+                        require_video_sync=derived_from_video,
+                    )
+                    ledger_denials = self._extract_explicit_ledger_denials(
+                        ledger, usage, require_video_sync=derived_from_video
+                    )
+                    asset_denials = (
+                        self._extract_explicit_ledger_denials(
+                            asset_exact_ledger, usage, require_video_sync=derived_from_video
+                        )
+                        if asset_exact_ledger is not None and asset_exact_ledger != ledger
+                        else []
+                    )
+                    explicit_denials = list(dict.fromkeys([*ledger_denials, *asset_denials]))
+                    all_gaps = list(dict.fromkeys([*gaps, *explicit_denials]))
+                    if asset_denials:
+                        cleared = False
+
+                    evidence["stage3_commercial_auth"] = {
+                        "song_title": title,
+                        "artist": artist,
+                        "ledger_match_basis": match_basis,
+                        "song_level_ledger_cleared": bool(cleared and not exact_nc_conflict and not explicit_denials),
+                        "master_recording_identity_verified": file_identity_verified,
+                        "commercial_auth_cleared": bool(
+                            cleared
+                            and file_identity_verified
+                            and all_usage_dims_known
+                            and not exact_nc_conflict
+                            and not explicit_denials
+                        ),
+                        "require_video_sync": derived_from_video,
+                        "explicit_denials": explicit_denials,
+                        "gaps": all_gaps,
+                    }
+
+                    if exact_nc_conflict:
+                        template["status"] = "confirmed_conflict"
+                        template["risk"] = "high"
+                        template["license"]["concluded"] = None
+                        template["license"]["conditions"] = ["non_commercial_restriction"]
+                        template["license"]["scope_checked"] = bool(all_usage_dims_known and not explicit_denials)
+                        template["missing_evidence"] = [
+                            f"歌词候选歌曲 {song_label} 的音频元数据/精确台账声明限制非商业使用，与当前商业场景冲突",
+                            *explicit_denials,
+                        ]
+                        template["recommendations"] = [
+                            "替换已获商业授权音频，或向录音与词曲权利人另行取得商业授权"
+                        ]
+                    elif cleared and file_identity_verified and all_usage_dims_known:
+                        template["status"] = "verified_license"
+                        template["risk"] = "low"
+                        template["license"]["concluded"] = (ledger or {}).get("license") or declared
+                        template["license"]["scope_checked"] = True
+                        template["missing_evidence"] = []
+                        template["recommendations"] = [
+                            f"歌词候选歌曲 {song_label} 已按精确 SHA-256 文件台账核验录音权与词曲权商业授权；请留存授权合同与署名归档"
+                        ]
+                    elif cleared and match_basis in {"song_candidate_only", "path_candidate_only"}:
+                        # Neither song-level nor path-only records verify master recording SHA-256 identity!
+                        template["status"] = "candidate_match"
+                        template["risk"] = "low"
+                        template["license"]["concluded"] = None
+                        template["license"]["scope_checked"] = False
+                        basis_desc = "相对路径" if match_basis == "path_candidate_only" else "歌词/歌曲级"
+                        template["missing_evidence"] = [
+                            f"台账仅按{basis_desc}匹配显示 {song_label} 已登记两层商业授权，未核验文件 SHA-256，无法证明当前音频即为已授权母带录音版本"
+                        ]
+                        template["recommendations"] = [
+                            f"人工核实当前音频确为已获授权的 {song_label} 母带录音版本后，将该文件 SHA-256 写入 --rights-ledger 即可完成精确清权"
+                        ]
+                    elif (corpus_status == "commercial_restricted" or declared_cat == "non_commercial") and usage.commercial_use == "yes":
+                        template["status"] = "candidate_match"
+                        template["risk"] = "high"
+                        template["license"]["conditions"] = ["commercial_music_license_required"]
+                        template["missing_evidence"] = [
+                            f"通过音频转文字→歌词检索命中受商业版权保护候选歌曲 {song_label}，但授权台账未查到有效商业授权",
+                            *all_gaps,
+                        ]
+                        template["recommendations"] = [
+                            f"请核实音频是否使用了 {song_label}：商业发布前须向词曲著作权人及唱片公司取得商业授权"
+                            + ("与视频同步权（Sync License），" if derived_from_video else "，")
+                            + "或替换为已清权无版权/商用配乐"
+                        ]
+                    else:
+                        template["status"] = "candidate_match"
+                        template["risk"] = "high" if usage.commercial_use == "yes" else "medium"
+                        template["license"]["scope_checked"] = False
+                        template["missing_evidence"] = [
+                            f"通过歌词检索命中候选歌曲 {song_label}，商业授权状态尚未清权",
+                            *all_gaps,
+                        ]
+                        template["recommendations"] = [
+                            f"核实歌曲 {song_label} 的词曲著作权与录音制品权授权并写入 --rights-ledger，或替换已清权配乐"
+                        ]
+                    out_list.append(template)
+                    continue
+
+                # Explicit non-commercial declaration from independent audio tags OR sha256_verified ledger -> confirmed_conflict/high
+                # Evaluated BEFORE narration_speech branch so narration stems cannot bypass exact-hash/tag non-commercial conflicts!
+                match_basis = str(evidence.get("ledger_match_basis") or "none")
+                tag_lic = evidence.get("tag_declared_license")
+                tag_cat = classify_license_expression(tag_lic)
+                if usage.commercial_use == "yes" and (
+                    tag_cat == "non_commercial"
+                    or (match_basis == "sha256_verified" and self._ledger_has_non_commercial_license(ledger))
+                ):
+                    extra_invalid = self._extract_explicit_ledger_denials(
+                        ledger, usage, require_video_sync=derived_from_video
+                    )
                     template["status"] = "confirmed_conflict"
                     template["risk"] = "high"
+                    template["license"]["concluded"] = None
                     template["license"]["conditions"] = ["non_commercial_restriction"]
-                    template["license"]["scope_checked"] = True
-                    template["missing_evidence"] = ["音频元数据/声明限制非商业使用，与当前商业场景冲突"]
+                    template["license"]["scope_checked"] = bool(all_usage_dims_known and not extra_invalid)
+                    template["missing_evidence"] = [
+                        "音频元数据/精确台账声明限制非商业使用，与当前商业场景冲突",
+                        *extra_invalid,
+                    ]
                     template["recommendations"] = ["替换已获商业授权音频，或向录音与词曲权利人另行取得商业授权"]
                     out_list.append(template)
                     continue
 
-                # Two-layer rights ledger check: recording_rights AND composition_rights
+                # Narration speech isolated stem from video: focus on speech script & voiceover rights, not BGM song rights
+                if audio_role == "narration_speech":
+                    t_count = int(evidence.get("stage1_transcript_count") or 0)
+                    dispatched = evidence.get("narration_transcript_dispatched") is True
+                    nar_asr_status = str(evidence.get("narration_asr_status") or evidence.get("stage1_asr_status") or "unknown")
+                    nar_extra_invalid = self._extract_explicit_ledger_denials(
+                        ledger, usage, require_video_sync=derived_from_video
+                    )
+                    template["status"] = "needs_information"
+                    if nar_extra_invalid:
+                        template["risk"] = "medium" if usage.commercial_use == "yes" else "needs_evidence"
+                    elif isinstance(ledger, dict) and match_basis == "sha256_verified":
+                        template["risk"] = "low"
+                    else:
+                        template["risk"] = "needs_evidence"
+                    if dispatched:
+                        trunc_suffix = (
+                            f"（注意：转写达到分段上限，仅覆盖至 {evidence.get('stage1_asr_covered_end_ms')}ms）"
+                            if evidence.get("stage1_asr_truncated")
+                            else ""
+                        )
+                        dispatch_note = f"已自动派生为解说文本并送入下游文章查重链路{trunc_suffix}，请核验解说词原创性/引用来源及配音演员表演者权"
+                        rec_note = "结合下游解说转写文本查重结果确认解说稿无抄袭，并确认配音为自有或已获商业配音授权"
+                    else:
+                        dispatch_note = f"未能自动派生解说转写文本（ASR 状态：{nar_asr_status}），本次未对解说词执行文本查重，请人工核验解说稿与配音权"
+                        rec_note = "请确认本地已缓存完整 faster-whisper 离线模型或手动提交解说词文本进行查重，并核验配音授权"
+                    template["missing_evidence"] = [
+                        f"已从视频中降噪并隔离出解说人声轨（转写文字分段：{t_count} 条），已与歌曲/BGM 音轨分流处理",
+                        dispatch_note,
+                        *nar_extra_invalid,
+                    ]
+                    template["recommendations"] = [rec_note]
+                    out_list.append(template)
+                    continue
+
+                # Two-layer rights ledger check: recording_rights AND composition_rights (+ video sync if derived)
+                cleared, gaps = self._evaluate_two_layer_commercial_auth(
+                    ledger,
+                    usage,
+                    require_video_sync=derived_from_video,
+                )
                 if isinstance(ledger, dict):
-                    rec_layer = ledger.get("recording_rights") if isinstance(ledger.get("recording_rights"), dict) else None
-                    comp_layer = ledger.get("composition_rights") if isinstance(ledger.get("composition_rights"), dict) else None
-                    missing: list[str] = []
-                    if not rec_layer or rec_layer.get("cleared") is not True:
-                        missing.append("录音制品权（recording_rights）尚未在授权台账中核验清权")
-                    else:
-                        ok_r, gaps_r = ledger_covers_usage(rec_layer, usage)
-                        if not ok_r:
-                            missing.extend(f"[录音制品权] {g}" for g in gaps_r)
-
-                    if not comp_layer or comp_layer.get("cleared") is not True:
-                        missing.append("词曲作品权（composition_rights）尚未在授权台账中核验清权")
-                    else:
-                        ok_c, gaps_c = ledger_covers_usage(comp_layer, usage)
-                        if not ok_c:
-                            missing.extend(f"[词曲作品权] {g}" for g in gaps_c)
-
-                    if not missing and usage.commercial_use != "unknown":
+                    if cleared and match_basis == "sha256_verified" and all_usage_dims_known:
                         template["status"] = "verified_license"
                         template["risk"] = "low"
                         template["license"]["concluded"] = ledger.get("license") or declared
                         template["license"]["scope_checked"] = True
                         template["missing_evidence"] = []
-                        template["recommendations"] = ["录音制品权与词曲作品权已在台账核验；请按协议保留必要署名与授权归档"]
-                    else:
-                        if not missing and usage.commercial_use == "unknown":
-                            missing.append("未提供商业使用场景（commercial_use=unknown），尚无法完成用途范围核对")
-                        template["status"] = "needs_information"
+                        template["recommendations"] = [
+                            "录音制品权与词曲作品权"
+                            + ("（含视频音画同步范围）" if derived_from_video else "")
+                            + "已在精确 SHA-256 文件台账核验；请按协议保留必要署名与授权归档"
+                        ]
+                    elif cleared and match_basis in {"song_candidate_only", "path_candidate_only"}:
+                        # Neither path-only entries nor editable tags/lyric matches grant track-level verified_license!
+                        template["status"] = "candidate_match"
                         template["risk"] = "medium" if usage.commercial_use == "yes" else "needs_evidence"
-                        template["missing_evidence"] = missing
-                        template["recommendations"] = ["在授权台账中补齐录音制品权与词曲作品权两层清权证据及适用场景"]
+                        template["license"]["concluded"] = None
+                        template["license"]["scope_checked"] = False
+                        basis_label = "路径同名（未绑定 SHA-256）" if match_basis == "path_candidate_only" else "可编辑音频标签或歌词线索"
+                        template["missing_evidence"] = [
+                            f"仅凭{basis_label}匹配到授权记录，无法证明当前音频文件确系已授权母带录音版本",
+                            "请核对当前录音文件的真实来源并将其精确 SHA-256 登记至 --rights-ledger 后再确认清权",
+                        ]
+                        template["recommendations"] = [
+                            "核实当前录音母带与授权合同曲目一致后，将本文件 SHA-256 写入 --rights-ledger 完成精确清权"
+                        ]
+                    else:
+                        template["status"] = "candidate_match" if match_basis == "path_candidate_only" else "needs_information"
+                        template["risk"] = "medium" if usage.commercial_use == "yes" else "needs_evidence"
+                        template["missing_evidence"] = (
+                            ["仅按相对路径匹配到未绑定 SHA-256 的授权候选记录，且授权范围存在缺口", *gaps]
+                            if match_basis == "path_candidate_only"
+                            else gaps
+                        )
+                        template["recommendations"] = ["在授权台账中补齐录音制品权与词曲作品权两层清权证据、适用场景及精确文件 SHA-256"]
                 else:
+                    matched_songs = evidence.get("matched_songs") or []
                     acoustid_hit = bool(evidence.get("acoustid_hit"))
-                    template["status"] = "needs_information"
-                    template["risk"] = "medium" if usage.commercial_use == "yes" else "needs_evidence"
-                    lead_gap = (
-                        "已获得 AcoustID 录音候选，但授权状态仍待核验"
-                        if acoustid_hit
-                        else "未识别／曲库未命中，版权状态未知"
+                    asr_status = str(evidence.get("stage1_asr_status") or "")
+                    template["status"] = "candidate_match" if matched_songs else "needs_information"
+                    template["risk"] = (
+                        "high"
+                        if (matched_songs and usage.commercial_use == "yes")
+                        else ("medium" if usage.commercial_use == "yes" else "needs_evidence")
                     )
-                    template["missing_evidence"] = [
-                        lead_gap,
-                        "缺少录音制品权（recording_rights）授权凭证",
-                        "缺少词曲作品权（composition_rights）授权凭证",
-                    ]
+                    if matched_songs:
+                        top_s = matched_songs[0]
+                        lead_gap = (
+                            f"通过音频转文字→歌词检索命中候选歌曲《{top_s.get('title')}》"
+                            f"{'（' + str(top_s.get('artist')) + '）' if top_s.get('artist') else ''}，但尚未查到商业授权"
+                        )
+                    elif acoustid_hit:
+                        lead_gap = "已获得 AcoustID 录音候选，但授权状态仍待核验"
+                    else:
+                        lead_gap = "未识别／曲库未命中，版权状态未知"
+                    extra_asr_gap: list[str] = []
+                    if asr_status == "local_model_not_cached":
+                        extra_asr_gap.append("本机未缓存离线 faster-whisper 模型权重，未能执行本地离线音频转文字（已拒绝静默联网下载）")
+                    elif int(evidence.get("stage2_offline_song_pool_size") or 0) == 0:
+                        extra_asr_gap.append("未提供本地 --lyrics-corpus 歌词库且默认已排除联网搜歌词，无法比对外部歌曲歌词")
+                    template["missing_evidence"] = [lead_gap, *extra_asr_gap, *gaps]
                     template["recommendations"] = [
-                        "在 --rights-ledger 授权台账中补充来源、录音制品权与词曲作品权两层授权凭证，或替换为已清权配乐"
+                        "在 --rights-ledger 授权台账中补充来源、录音制品权与词曲作品权（视频配乐另需 sync_ok）两层授权凭证，或替换为已清权配乐",
+                        "如需扩大离线歌词匹配范围，可通过 --lyrics-corpus 指定本地免费 .json/.lrc 歌词库",
                     ]
                 out_list.append(template)
             evaluated_map[asset_key] = out_list

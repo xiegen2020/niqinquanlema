@@ -13,12 +13,13 @@ from .models import Asset, ErrorRecord, make_asset_id
 DEFAULT_EXCLUDED_DIRS = frozenset({".git", ".hg", ".svn", "__pycache__"})
 
 CODE_EXTENSIONS = {
-    ".bat", ".c", ".cc", ".cfg", ".cmake", ".cpp", ".cs", ".css", ".dart",
-    ".go", ".gradle", ".graphql", ".h", ".hpp", ".ini", ".java",
-    ".js", ".json", ".jsx", ".kt", ".less", ".license", ".lock", ".lua",
-    ".m", ".mm", ".php", ".pl", ".pm", ".proto", ".ps1", ".py", ".r",
-    ".rb", ".rs", ".sass", ".scala", ".scss", ".sh", ".sql", ".svelte",
-    ".swift", ".toml", ".ts", ".tsx", ".vue", ".xml", ".yaml", ".yml",
+    ".bat", ".c", ".cc", ".cfg", ".cjs", ".cmake", ".cpp", ".cs", ".css",
+    ".cts", ".dart", ".ets", ".go", ".gradle", ".graphql", ".h", ".hpp",
+    ".ini", ".java", ".js", ".json", ".json5", ".jsx", ".kt", ".less",
+    ".license", ".lock", ".lua", ".m", ".mjs", ".mm", ".mts", ".php", ".pl",
+    ".pm", ".proto", ".ps1", ".py", ".r", ".rb", ".rs", ".sass", ".scala",
+    ".scss", ".sh", ".sql", ".svelte", ".swift", ".toml", ".ts", ".tsx",
+    ".vue", ".xml", ".yaml", ".yml",
 }
 WEBPAGE_EXTENSIONS = {".htm", ".html", ".xhtml"}
 TEXT_EXTENSIONS = {".md", ".rst", ".txt"}

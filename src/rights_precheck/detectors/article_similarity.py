@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import base64
+from collections.abc import Callable
 from datetime import datetime, timezone
 from difflib import SequenceMatcher
 import hashlib
+import http.client
 import importlib
 from importlib import metadata as importlib_metadata
 import json
@@ -17,7 +20,8 @@ from urllib import request as urllib_request
 from .. import __version__
 from ..inventory import scan_inventory
 from ..models import ComponentRecord, UsageContext
-from ..snapshot import DEFAULT_USER_AGENT, SnapshotError, fetch_url_snapshot, is_http_url
+from ..search_providers import is_valid_http_url
+from ..snapshot import DEFAULT_USER_AGENT, SnapshotError, fetch_url_snapshot, redact_url_for_report
 from .article_extract import ExtractedArticle, extract_article_document, extract_salient_sentences
 from .base import AvailabilityResult, Detector, RunContext, WorkspaceDetectorResult
 
@@ -166,10 +170,92 @@ def _align_fragments(source_text: str, candidate_text: str) -> tuple[list[dict[s
 
 
 def _normalize_url_for_citation(url: str) -> str:
-    parsed = urllib_parse.urlparse(url.strip())
+    try:
+        parsed = urllib_parse.urlsplit(url.strip())
+    except ValueError:
+        return ""
     host = parsed.netloc.lower()
     path = parsed.path.rstrip("/")
     return f"{host}{path}"
+
+
+def _safe_searxng_origin(url: str) -> str:
+    """Return scheme://host[:port] with userinfo, path, query, and fragment stripped to prevent credential leaks."""
+    cleaned = url.strip()
+    if not is_valid_http_url(cleaned):
+        return "searxng://redacted"
+    try:
+        parsed = urllib_parse.urlsplit(cleaned)
+        if parsed.scheme in {"http", "https"} and parsed.hostname:
+            host = f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname
+            port = f":{parsed.port}" if parsed.port else ""
+            return f"{parsed.scheme}://{host}{port}"
+    except ValueError:
+        pass
+    return "searxng://redacted"
+
+
+def _build_searxng_request(base_url: str, query: str) -> tuple[urllib_request.Request, str]:
+    """Validate and construct a SearXNG search Request from parsed URL components without leaking credentials."""
+    cleaned = base_url.strip()
+    if not is_valid_http_url(cleaned):
+        raise ValueError("invalid_searxng_url")
+    try:
+        parsed = urllib_parse.urlsplit(cleaned)
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("invalid_searxng_url") from exc
+    if not parsed.hostname:
+        raise ValueError("invalid_searxng_url")
+
+    host_only = f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname
+    host_port = f"{host_only}:{port}" if port else host_only
+    safe_origin = f"{parsed.scheme}://{host_port}"
+
+    base_path = parsed.path.rstrip("/")
+    search_path = base_path if base_path.endswith("/search") else f"{base_path}/search"
+
+    existing_params = [
+        (k, v)
+        for k, v in urllib_parse.parse_qsl(parsed.query, keep_blank_values=True)
+        if k.lower() not in {"q", "format"}
+    ]
+    merged_query = urllib_parse.urlencode([*existing_params, ("q", query), ("format", "json")])
+    endpoint = urllib_parse.urlunsplit((parsed.scheme, host_port, search_path, merged_query, ""))
+
+    headers = {"User-Agent": DEFAULT_USER_AGENT, "Accept": "application/json"}
+    if parsed.username is not None or parsed.password is not None:
+        raw_user = urllib_parse.unquote(parsed.username or "")
+        raw_pass = urllib_parse.unquote(parsed.password or "")
+        token = base64.b64encode(f"{raw_user}:{raw_pass}".encode("utf-8")).decode("ascii")
+        headers["Authorization"] = f"Basic {token}"
+
+    req = urllib_request.Request(endpoint, headers=headers, method="GET")
+    return req, safe_origin
+
+
+class _SafeSearxngRedirectHandler(urllib_request.HTTPRedirectHandler):
+    """Block cross-origin and HTTPS->HTTP redirects so Basic credentials & query tokens never leak off-origin."""
+
+    @staticmethod
+    def _origin_tuple(url: str) -> tuple[str, str, int] | None:
+        try:
+            p = urllib_parse.urlsplit(url)
+            scheme = p.scheme.lower()
+            if scheme not in {"http", "https"} or not p.hostname:
+                return None
+            port = p.port or (443 if scheme == "https" else 80)
+            return (scheme, p.hostname.lower(), port)
+        except ValueError:
+            return None
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        resolved_newurl = urllib_parse.urljoin(req.full_url, newurl)
+        orig = self._origin_tuple(req.full_url)
+        dest = self._origin_tuple(resolved_newurl)
+        if orig is None or dest is None or dest != orig or (orig[0] == "https" and dest[0] != "https"):
+            raise urllib_error.HTTPError(req.full_url, int(code), "blocked_redirect", headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, resolved_newurl)
 
 
 def _query_searxng(
@@ -178,30 +264,40 @@ def _query_searxng(
     *,
     timeout_seconds: float = 15.0,
     max_results: int = 5,
+    on_network_request: Callable[[], None] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    cleaned_base = base_url.rstrip("/")
-    if not is_http_url(cleaned_base):
-        raise ValueError(f"invalid SearXNG URL: {base_url}")
-    endpoint = f"{cleaned_base}/search?{urllib_parse.urlencode({'q': query, 'format': 'json'})}"
-    req = urllib_request.Request(
-        endpoint,
-        headers={"User-Agent": DEFAULT_USER_AGENT, "Accept": "application/json"},
-        method="GET",
-    )
     queried_at = datetime.now(timezone.utc).isoformat()
+    try:
+        req, safe_origin = _build_searxng_request(base_url, query)
+    except ValueError:
+        return [], {
+            "engine": "searxng://redacted",
+            "query": query,
+            "queried_at": queried_at,
+            "status_code": None,
+            "result_count": 0,
+            "error": "invalid_searxng_url",
+        }
+
     log: dict[str, Any] = {
-        "engine": cleaned_base,
+        "engine": safe_origin,
         "query": query,
         "queried_at": queried_at,
         "status_code": None,
         "result_count": 0,
         "error": None,
     }
+    if on_network_request is not None:
+        on_network_request()
+    opener = urllib_request.build_opener(_SafeSearxngRedirectHandler())
     try:
-        with urllib_request.urlopen(req, timeout=timeout_seconds) as resp:
+        with opener.open(req, timeout=timeout_seconds) as resp:
             log["status_code"] = int(getattr(resp, "status", 200))
             payload = json.loads(resp.read(2 * 1024 * 1024).decode("utf-8", errors="replace"))
-        raw_results = payload.get("results") if isinstance(payload, dict) else []
+        if not isinstance(payload, dict) or not isinstance(payload.get("results"), list):
+            log["error"] = "invalid_response_shape"
+            return [], log
+        raw_results = payload["results"]
         candidates: list[dict[str, Any]] = []
         for rank, entry in enumerate(raw_results[:max_results], start=1):
             if not isinstance(entry, dict) or not isinstance(entry.get("url"), str):
@@ -215,8 +311,21 @@ def _query_searxng(
             })
         log["result_count"] = len(candidates)
         return candidates, log
-    except (urllib_error.HTTPError, urllib_error.URLError, TimeoutError, json.JSONDecodeError) as exc:
-        log["error"] = str(exc)
+    except urllib_error.HTTPError as exc:
+        log["status_code"] = int(exc.code)
+        log["error"] = "blocked_redirect" if exc.reason == "blocked_redirect" else f"http_error:{int(exc.code)}"
+        return [], log
+    except http.client.HTTPException:
+        log["error"] = "http_protocol_error"
+        return [], log
+    except TimeoutError:
+        log["error"] = "timeout"
+        return [], log
+    except json.JSONDecodeError:
+        log["error"] = "invalid_json"
+        return [], log
+    except (urllib_error.URLError, OSError, UnicodeError, ValueError):
+        log["error"] = "network_error"
         return [], log
 
 
@@ -249,10 +358,15 @@ class ArticleSimilarityDetector(Detector):
             config={
                 "reference_corpus": str(self.reference_corpus) if self.reference_corpus else None,
                 "reference_fingerprint": ref_fingerprint,
-                "searxng_url": self.searxng_url,
+                "searxng_configured": bool(self.searxng_url),
+                "searxng_fingerprint": (
+                    hashlib.sha256(self.searxng_url.encode("utf-8")).hexdigest()[:16]
+                    if self.searxng_url
+                    else None
+                ),
                 "network_enabled": bool(network_enabled and self.searxng_url),
             },
-            rules_version="article-sim-2026-12",
+            rules_version="article-sim-2026-12-v5",
         )
 
     def _compute_reference_fingerprint(self) -> str | None:
@@ -306,9 +420,9 @@ class ArticleSimilarityDetector(Detector):
                 version="external",
                 role="database",
                 code_license="AGPL-3.0",
-                source_url=self.searxng_url,
+                source_url="https://github.com/searxng/searxng",
                 commercial_status="review_required",
-                notes="外部 SearXNG 实例会将特征句发往上游搜索引擎，需用户显式开启双联网开关并核查 AGPL/隐私条款",
+                notes="外部 SearXNG 实例会将特征句发往上游搜索引擎，需用户显式开启双联网开关并核查 AGPL/隐私条款（私有实例地址不写入运行产物）",
             ))
         return records
 
@@ -455,7 +569,7 @@ class ArticleSimilarityDetector(Detector):
                     "and context.allow_external_services=true; private article sentences were NOT sent externally."
                 )
             else:
-                search_scope_parts.append(f"searxng({self.searxng_url})")
+                search_scope_parts.append(f"searxng({_safe_searxng_origin(self.searxng_url)})")
                 seen_urls: dict[str, dict[str, Any]] = {}
                 for entry in extracted_items:
                     asset = entry["item"].asset
@@ -465,6 +579,7 @@ class ArticleSimilarityDetector(Detector):
                             self.searxng_url,
                             sentence["text"],
                             max_results=self.max_candidates_per_article,
+                            on_network_request=lambda: run_ctx.record_network_event("article_similarity:searxng"),
                         )
                         log["asset_id"] = asset.asset_id
                         log["text_start"] = sentence["text_start"]
@@ -473,13 +588,27 @@ class ArticleSimilarityDetector(Detector):
                         query_logs.append(log)
 
                         for cand in results:
-                            url = cand["url"]
+                            raw_url = cand.get("url")
+                            if not isinstance(raw_url, str) or not is_valid_http_url(raw_url.strip()):
+                                candidate_snapshots.append({
+                                    "requested_url": "redacted_invalid_url",
+                                    "error": "invalid_candidate_url",
+                                })
+                                continue
+                            url = raw_url.strip()
                             if asset.source_url and _normalize_url_for_citation(url) == _normalize_url_for_citation(asset.source_url):
                                 continue
                             if url not in seen_urls:
                                 slug = hashlib.sha256(url.encode("utf-8")).hexdigest()[:12]
                                 try:
-                                    snap = fetch_url_snapshot(url, run_ctx.work_dir / "candidates", filename_stem=f"cand_{slug}")
+                                    snap = fetch_url_snapshot(
+                                        url,
+                                        run_ctx.work_dir / "candidates",
+                                        filename_stem=f"cand_{slug}",
+                                        on_network_connect=lambda: run_ctx.record_network_event(
+                                            "article_similarity:candidate_snapshot"
+                                        ),
+                                    )
                                     cand_ext = extract_article_document(snap.file_path, "webpage", source_url=snap.final_url)
                                     candidate_snapshots.append(snap.to_dict())
                                     if not cand_ext.failed and len(cand_ext.text) >= 40:
@@ -494,7 +623,10 @@ class ArticleSimilarityDetector(Detector):
                                             "shingles": _shingles(cand_ext.text),
                                         }
                                 except SnapshotError as exc:
-                                    candidate_snapshots.append({"requested_url": url, "error": str(exc)})
+                                    candidate_snapshots.append({
+                                        "requested_url": redact_url_for_report(url),
+                                        "error": str(exc),
+                                    })
                             if url in seen_urls and seen_urls[url] not in asset_candidates:
                                 asset_candidates.append(seen_urls[url])
                     web_candidates_by_asset[asset.asset_id] = asset_candidates[: self.max_candidates_per_article]

@@ -1,0 +1,104 @@
+{
+  "schema_version": "1.0",
+  "mode": "offline_only",
+  "preferred_provider": "agent_native",
+  "fallback_order": [
+    "agent_native",
+    "lrclib",
+    "searxng",
+    "baidu_qianfan",
+    "bocha",
+    "tavily",
+    "exa",
+    "serper",
+    "brave",
+    "jina",
+    "volcengine_doubao",
+    "aliyun_bailian"
+  ],
+  "providers": {
+    "agent_native": {
+      "enabled": true,
+      "cost": "free_with_host_agent",
+      "notes": "默认首选：由宿主 AI Agent 直接调用自身内置免费联网搜索工具，消费 <run_dir>/web-search-queries.json；无需填任何 API Key"
+    },
+    "lrclib": {
+      "enabled": false,
+      "base_url": "https://lrclib.net/api/search",
+      "api_key": "",
+      "cost": "free_no_key",
+      "scope": "lyrics_only",
+      "notes": "免费免 Key 公开歌词查歌 API（CLI 开启需 --allow-lyrics-search + 双网络授权）"
+    },
+    "searxng": {
+      "enabled": false,
+      "base_url": "",
+      "api_key": "",
+      "cost": "free_self_hosted",
+      "notes": "开源免费自托管元搜索引擎（AGPL-3.0），填写私有实例 URL（也可通过 --searxng-url 或 RIGHTS_PRECHECK_SEARXNG_URL）"
+    },
+    "baidu_qianfan": {
+      "enabled": false,
+      "base_url": "https://qianfan.baidubce.com/v2/ai_search/web_search",
+      "api_key": "",
+      "cost": "free_daily_quota_then_paid",
+      "notes": "国内主流：百度千帆搜索（通常提供每日约100次免费额度），中文歌词/公众号文章/国内版权方检索覆盖广"
+    },
+    "bocha": {
+      "enabled": false,
+      "base_url": "https://api.bochaai.com/v1/web-search",
+      "api_key": "",
+      "cost": "trial_credits_then_paid",
+      "notes": "国内主流：博查 AI Search API（新手约1000次试用，按量约 ¥0.036/次），结构化中文 RAG 摘要友好"
+    },
+    "volcengine_doubao": {
+      "enabled": false,
+      "endpoint": "",
+      "api_key": "",
+      "cost": "free_monthly_trial_then_paid",
+      "notes": "国内主流：火山引擎 / 豆包搜索服务（基础月度免费试用额度，覆盖国内全网与字节内容生态）"
+    },
+    "aliyun_bailian": {
+      "enabled": false,
+      "endpoint": "",
+      "api_key": "",
+      "cost": "platform_quota_or_paid",
+      "notes": "国内主流：阿里云百炼 / 夸克联网搜索（结合百炼控制台搜索权益或联网 MCP）"
+    },
+    "tavily": {
+      "enabled": false,
+      "base_url": "https://api.tavily.com/search",
+      "api_key": "",
+      "cost": "free_1000_monthly_no_card",
+      "notes": "国际主流：Tavily AI Search（每月约1000次免费额度，免信用卡，专为 AI Agent/RAG 优化）"
+    },
+    "exa": {
+      "enabled": false,
+      "base_url": "https://api.exa.ai/search",
+      "api_key": "",
+      "cost": "free_signup_credits_no_card",
+      "notes": "国际主流：Exa 神经语义搜索（新用户约 $10-$20 免费额度 / ~2500次，免信用卡）"
+    },
+    "serper": {
+      "enabled": false,
+      "base_url": "https://google.serper.dev/search",
+      "api_key": "",
+      "cost": "free_2500_signup_no_card",
+      "notes": "国际主流：Serper.dev Google SERP JSON（新用户约2500次免费额度，免信用卡）"
+    },
+    "brave": {
+      "enabled": false,
+      "base_url": "https://api.search.brave.com/res/v1/web/search",
+      "api_key": "",
+      "cost": "free_monthly_credit_card_required",
+      "notes": "国际主流：Brave Search 独立网页索引（每月约 $5 / 1000次免费额度，新账号需绑卡验证）"
+    },
+    "jina": {
+      "enabled": false,
+      "base_url": "https://s.jina.ai/",
+      "api_key": "",
+      "cost": "free_tier_available",
+      "notes": "国际主流：Jina Search/Reader（直接返回 LLM 友好的 Markdown 内容与摘要）"
+    }
+  }
+}

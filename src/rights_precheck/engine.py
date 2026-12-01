@@ -21,7 +21,8 @@ from .detectors.cli_tool import ToolMissingError, set_untrusted_roots
 from .inventory import InventoryItem, scan_inventory, sha256_file
 from .models import Asset, ErrorRecord, Finding, UsageContext, make_finding_id
 from .report import write_reports
-from .snapshot import SnapshotError, fetch_url_snapshot, is_http_url
+from .rights_taxonomy import infer_rights_implicated
+from .snapshot import SnapshotError, fetch_url_snapshot, looks_like_http_url, sanitize_url_for_report
 from .spdx_export import write_spdx_document
 
 
@@ -67,7 +68,7 @@ def _finding_for(
     if not isinstance(method, str) or not method:
         raise ValueError("finding method must be a non-empty string")
     optional_names = (
-        "location", "candidate", "license", "coverage",
+        "location", "candidate", "license", "coverage", "rights_implicated",
         "missing_evidence", "recommendations", "review_status",
     )
     options = {
@@ -81,14 +82,26 @@ def _finding_for(
     evidence["raw_result_path"] = raw_result_path
     evidence["cache_hit"] = cache_hit
     options["evidence"] = evidence
+    status_val = template.get("status", "needs_information")
+    risk_val = template.get("risk", "needs_evidence")
+    if not options.get("rights_implicated"):
+        options["rights_implicated"] = infer_rights_implicated(
+            detector=detector.detector_id,
+            method=method,
+            status=status_val,
+            risk=risk_val,
+            license_info=options.get("license"),
+            evidence=evidence,
+            candidate=options.get("candidate"),
+        )
     return Finding(
         finding_id=make_finding_id(detector.detector_id, asset_id, method, index),
         asset_id=asset_id,
         detector=detector.detector_id,
         detector_version=detector.version,
         method=method,
-        status=template.get("status", "needs_information"),
-        risk=template.get("risk", "needs_evidence"),
+        status=status_val,
+        risk=risk_val,
         **options,
     )
 
@@ -199,12 +212,14 @@ class ScanEngine:
         allow_private_urls: bool = False,
         optional_detector_ids: Iterable[str] = (),
         export_spdx: bool = False,
+        search_provider_status: dict[str, Any] | None = None,
     ) -> None:
         self.detectors = tuple(detectors)
         self.allow_network = allow_network
         self.allow_private_urls = allow_private_urls
         self.optional_detector_ids = frozenset(optional_detector_ids)
         self.export_spdx = bool(export_spdx)
+        self.search_provider_status = search_provider_status
 
     def run(
         self,
@@ -212,13 +227,15 @@ class ScanEngine:
         output_root: Path,
         context: UsageContext,
     ) -> dict[str, Any]:
-        is_url = is_http_url(input_path)
+        is_url = looks_like_http_url(input_path)
+        transport_url: str | None = None
         raw_input_label: Path | str
         resolved_local_path: Path | None = None
         output_root = output_root.absolute()
 
         if is_url:
-            raw_input_label = str(input_path).strip()
+            transport_url = str(input_path).strip()
+            raw_input_label = sanitize_url_for_report(transport_url)
         else:
             resolved_local_path = Path(input_path).absolute()
             raw_input_label = resolved_local_path
@@ -245,6 +262,7 @@ class ScanEngine:
         warnings: list[dict[str, Any]] = []
         detectors_manifest: list[dict[str, Any]] = []
         actually_run_detectors: list[str] = []
+        cli_network_operations: list[str] = []
         input_snapshot: dict[str, Any] | None = None
         log_details: list[str] = []
         cache = Cache(output_root / "cache")
@@ -275,11 +293,13 @@ class ScanEngine:
                         retryable=True,
                     ))
                 else:
+                    assert transport_url is not None
                     try:
                         snap = fetch_url_snapshot(
-                            str(raw_input_label),
+                            transport_url,
                             run_dir / "snapshots",
                             allow_private=self.allow_private_urls or None,
+                            on_network_connect=lambda: cli_network_operations.append("url_snapshot"),
                         )
                         input_snapshot = snap.to_dict()
                         input_root = snap.file_path.parent
@@ -297,7 +317,14 @@ class ScanEngine:
                             "url_snapshot",
                             retryable=True,
                         ))
-                        log_details.append(traceback.format_exc())
+                    except Exception:
+                        errors.append(ErrorRecord(
+                            "fetch_failed",
+                            "unexpected_snapshot_error",
+                            str(raw_input_label),
+                            "url_snapshot",
+                            retryable=True,
+                        ))
             else:
                 assert resolved_local_path is not None
                 input_is_file = resolved_local_path.is_file()
@@ -373,18 +400,50 @@ class ScanEngine:
                     derived_dir=detector_derived_dir,
                     target_path=target_path,
                     input_is_file=input_is_file,
+                    on_network_event=cli_network_operations.append,
                 )
 
                 if detector.scope in {"workspace", "batch"}:
                     bundle_id = bundle_content_id(
                         (item.asset.path, item.asset.content_id) for item in applicable_items
                     )
+                    meta_fingerprint_rows = []
+                    for item in applicable_items:
+                        meta = item.asset.metadata or {}
+                        meta_sig = {
+                            "path": item.asset.path,
+                            "parent_asset_id": item.asset.parent_asset_id,
+                            "container_path": item.asset.container_path,
+                            "location": item.asset.location,
+                            "audio_role": meta.get("audio_role"),
+                            "source_role": meta.get("source_role"),
+                            "derived_from_video": meta.get("derived_from_video"),
+                            "separation_method": meta.get("separation_method"),
+                            "narration_transcript_dispatched": meta.get("narration_transcript_dispatched"),
+                            "narration_asr_status": meta.get("narration_asr_status"),
+                            "narration_asr_truncated": meta.get("narration_asr_truncated"),
+                            "narration_asr_covered_end_ms": meta.get("narration_asr_covered_end_ms"),
+                            "truncated": meta.get("truncated"),
+                            "covered_end_ms": meta.get("covered_end_ms"),
+                            "pre_extracted_transcript": meta.get("pre_extracted_transcript"),
+                        }
+                        if any(v is not None for k, v in meta_sig.items() if k != "path"):
+                            meta_fingerprint_rows.append(meta_sig)
                     extra_id = {
                         "input_is_file": input_is_file,
+                        "network_allowed": bool(network_allowed),
                         "source_urls": sorted(
                             (item.asset.path, item.asset.source_url or "")
                             for item in applicable_items
                             if item.asset.source_url
+                        ),
+                        "asset_metadata_digest": (
+                            bundle_content_id(
+                                (row["path"], canonical_json(row))
+                                for row in sorted(meta_fingerprint_rows, key=lambda r: r["path"])
+                            )
+                            if meta_fingerprint_rows
+                            else None
                         ),
                     }
                     raw_path = raw_dir / _safe_name(detector.detector_id) / "workspace.json"
@@ -595,6 +654,7 @@ class ScanEngine:
             log_lines.extend(canonical_json(error.to_dict()) for error in errors)
             log_lines.extend(log_details)
             _atomic_text(run_dir / "errors.log", "\n".join(log_lines) + ("\n" if log_lines else ""))
+            unique_network_ops = sorted(set(cli_network_operations))
             write_reports(
                 run_dir,
                 assets,
@@ -603,6 +663,9 @@ class ScanEngine:
                 warnings,
                 status,
                 detectors_manifest=detectors_manifest,
+                search_provider_status=self.search_provider_status,
+                cli_network_executed=bool(unique_network_ops),
+                cli_network_operations=unique_network_ops,
             )
             spdx_path: str | None = None
             if self.export_spdx:
@@ -632,6 +695,7 @@ class ScanEngine:
                 "failure_count": len(errors),
                 "detectors_run": actually_run_detectors,
                 "report_path": str(run_dir / "report.md"),
+                "web_search_queries_path": str(run_dir / "web-search-queries.json"),
             }
             if spdx_path:
                 summary["spdx_path"] = spdx_path

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from abc import ABC
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -20,6 +21,11 @@ class RunContext:
     derived_dir: Path | None = None
     target_path: Path | None = None
     input_is_file: bool = False
+    on_network_event: Callable[[str], None] | None = None
+
+    def record_network_event(self, operation: str) -> None:
+        if self.on_network_event is not None:
+            self.on_network_event(operation)
 
 
 @dataclass(frozen=True)

@@ -8,6 +8,8 @@ from typing import Any
 import uuid
 
 from .models import Asset, ErrorRecord, Finding
+from .rights_taxonomy import format_rights_summary
+from .search_providers import build_web_search_queries
 
 _CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 
@@ -101,6 +103,32 @@ def _format_evidence_summary(finding: Finding) -> str:
             f"sub={ev.get('derived_subtitle_count', 0)}, "
             f"frames={ev.get('derived_frame_count', 0)}"
         )
+        if ev.get("audio_isolation_method"):
+            parts.append(f"isolation={ev['audio_isolation_method']}")
+    elif finding.method in {"audio_lyrics_song_match", "audio_rights_precheck"}:
+        ev = finding.evidence
+        role = ev.get("audio_role")
+        if role:
+            parts.append(f"role={role}")
+        # Never label a verified_license track row with an unverified lyric candidate
+        if finding.method == "audio_lyrics_song_match" or finding.status != "verified_license":
+            matched_songs = ev.get("matched_songs")
+            if isinstance(matched_songs, list) and matched_songs:
+                top_song = matched_songs[0]
+                if isinstance(top_song, dict) and top_song.get("title"):
+                    artist = f"-{top_song['artist']}" if top_song.get("artist") else ""
+                    parts.append(f"song=《{top_song['title']}》{artist}")
+        elif finding.candidate.get("title"):
+            artist = f"-{finding.candidate['author']}" if finding.candidate.get("author") else ""
+            parts.append(f"verified_work=《{finding.candidate['title']}》{artist}")
+        if finding.method == "audio_lyrics_song_match" and ev.get("raw_score") is not None:
+            parts.append(f"lyric_score={ev['raw_score']}")
+    elif finding.detector == "icon_inspect":
+        ev = finding.evidence
+        if ev.get("icon_source"):
+            parts.append(f"source={ev['icon_source']}")
+        if ev.get("brand_names"):
+            parts.append(f"brands={','.join(str(b) for b in ev['brand_names'][:4])}")
     return " / ".join(parts) or "-"
 
 
@@ -184,20 +212,22 @@ def _markdown(
         "",
         "## 发现",
         "",
-        "| 位置 | 检测器 | 许可证据 | 状态 | 风险 | 建议 |",
-        "|---|---|---|---|---|---|",
+        "| 位置 | 检测器 | 许可证据 | 可能涉及权利 | 状态 | 风险 | 建议 |",
+        "|---|---|---|---|---|---|---|",
     ])
     if not findings:
-        lines.append("| 本次没有标准化发现；这不表示许可安全。 | - | - | - | - | - |")
+        lines.append("| 本次没有标准化发现；这不表示许可安全。 | - | - | - | - | - | - |")
     for finding in findings:
         recommendation = "；".join(finding.recommendations) or "人工复核"
         raw_loc = asset_paths.get(finding.asset_id, finding.asset_id)
         loc_display = _format_location(raw_loc, finding.location)
         lic_display = _format_evidence_summary(finding)
+        rights_display = format_rights_summary(finding.rights_implicated)
         lines.append(
             f"| {_cell(loc_display)} | "
             f"{_cell(finding.detector)}@{_cell(finding.detector_version)} | "
             f"{_cell(lic_display)} | "
+            f"{_cell(rights_display)} | "
             f"{finding.status} | {finding.risk} | {_cell(recommendation)} |"
         )
 
@@ -238,19 +268,24 @@ def _review_csv(
     warnings: list[dict[str, Any]],
 ) -> None:
     asset_paths = {asset.asset_id: asset.path for asset in assets}
-    fields = ["entry_type", "entry_id", "location", "asset_id", "status", "risk", "reason", "recommendation"]
+    fields = [
+        "entry_type", "entry_id", "location", "asset_id", "status", "risk",
+        "rights_implicated", "reason", "recommendation",
+    ]
     temporary = path.with_name(f"{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
     with temporary.open("w", encoding="utf-8", newline="") as target:
         writer = csv.DictWriter(target, fieldnames=fields)
         writer.writeheader()
         for finding in findings:
+            raw_loc = asset_paths.get(finding.asset_id, finding.asset_id)
             writer.writerow({
                 "entry_type": "finding",
                 "entry_id": _csv_safe(finding.finding_id),
-                "location": _csv_safe(asset_paths.get(finding.asset_id, finding.asset_id)),
+                "location": _csv_safe(_format_location(raw_loc, finding.location)),
                 "asset_id": _csv_safe(finding.asset_id),
                 "status": _csv_safe(finding.status),
                 "risk": _csv_safe(finding.risk),
+                "rights_implicated": _csv_safe(format_rights_summary(finding.rights_implicated)),
                 "reason": _csv_safe("；".join(finding.missing_evidence)),
                 "recommendation": _csv_safe("；".join(finding.recommendations)),
             })
@@ -262,6 +297,7 @@ def _review_csv(
                 "asset_id": "",
                 "status": "not_detectable",
                 "risk": "not_assessable",
+                "rights_implicated": "",
                 "reason": _csv_safe(error.message),
                 "recommendation": "Retry after correcting the error" if error.retryable else "Manual review",
             })
@@ -273,6 +309,7 @@ def _review_csv(
                 "asset_id": "",
                 "status": "not_detectable",
                 "risk": "not_assessable",
+                "rights_implicated": "",
                 "reason": _csv_safe(warning.get("message", "")),
                 "recommendation": "Review the skipped input explicitly if it is in scope",
             })
@@ -288,9 +325,23 @@ def write_reports(
     status: str,
     *,
     detectors_manifest: list[dict[str, Any]] | None = None,
+    search_provider_status: dict[str, Any] | None = None,
+    cli_network_executed: bool = False,
+    cli_network_operations: list[str] | None = None,
 ) -> None:
     manifest = detectors_manifest or []
     _jsonl(run_dir / "assets.jsonl", assets)
     _jsonl(run_dir / "findings.jsonl", findings)
     _atomic_text(run_dir / "report.md", _markdown(assets, findings, errors, warnings, status, manifest))
     _review_csv(run_dir / "review-queue.csv", assets, findings, errors, warnings)
+    queries_payload = build_web_search_queries(
+        assets,
+        findings,
+        search_provider_status=search_provider_status,
+        cli_network_executed=cli_network_executed,
+        cli_network_operations=cli_network_operations,
+    )
+    _atomic_text(
+        run_dir / "web-search-queries.json",
+        json.dumps(queries_payload, ensure_ascii=False, sort_keys=True, indent=2) + "\n",
+    )

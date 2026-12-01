@@ -2,13 +2,14 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from ..ledger import FontWhitelist, RightsLedger
+from ..ledger import FontWhitelist, LyricsCorpus, RightsLedger
 from .article_extract import ArticleInspectionDetector
 from .article_similarity import ArticleSimilarityDetector
 from .audio_inspect import AudioInspectionDetector
 from .base import Detector
 from .code_declarations import BuiltinCodeDeclarationDetector
 from .font_inspect import FontInspectionDetector
+from .icon_inspect import IconInspectionDetector
 from .image_inspect import ImageInspectionDetector
 from .reuse import ReuseDetector
 from .scancode import ScanCodeDetector
@@ -19,6 +20,7 @@ TOPOLOGICAL_ORDER: tuple[str, ...] = (
     "video_pipeline",
     "article_inspect",
     "builtin_code_declarations",
+    "icon_inspect",
     "scancode",
     "reuse",
     "article_similarity",
@@ -29,7 +31,8 @@ TOPOLOGICAL_ORDER: tuple[str, ...] = (
 
 GROUP_ALIASES: dict[str, tuple[str, ...]] = {
     "all": TOPOLOGICAL_ORDER,
-    "code": ("builtin_code_declarations", "scancode", "reuse"),
+    "code": ("builtin_code_declarations", "icon_inspect", "scancode", "reuse"),
+    "icons": ("icon_inspect",),
     "articles": ("article_inspect", "article_similarity"),
     "audio": ("audio_inspect",),
     "images": ("image_inspect",),
@@ -40,6 +43,8 @@ GROUP_ALIASES: dict[str, tuple[str, ...]] = {
 CANONICAL_NAMES: dict[str, str] = {
     "builtin": "builtin_code_declarations",
     "builtin_code_declarations": "builtin_code_declarations",
+    "icon_inspect": "icon_inspect",
+    "icons": "icon_inspect",
     "scancode": "scancode",
     "reuse": "reuse",
     "article_inspect": "article_inspect",
@@ -61,9 +66,14 @@ def _build_detector(
     network_enabled: bool,
     rights_ledger: RightsLedger | None,
     font_whitelist: FontWhitelist | None,
+    lyrics_corpus: LyricsCorpus | None,
+    allow_lyrics_search: bool,
+    enable_stem_separation: bool,
 ) -> Detector:
     if canonical == "builtin_code_declarations":
         return BuiltinCodeDeclarationDetector()
+    if canonical == "icon_inspect":
+        return IconInspectionDetector(rights_ledger=rights_ledger)
     if canonical == "scancode":
         return ScanCodeDetector()
     if canonical == "reuse":
@@ -79,14 +89,16 @@ def _build_detector(
     if canonical == "audio_inspect":
         return AudioInspectionDetector(
             rights_ledger=rights_ledger,
+            lyrics_corpus=lyrics_corpus,
             network_enabled=network_enabled,
+            allow_lyrics_search=allow_lyrics_search,
         )
     if canonical == "image_inspect":
-        return ImageInspectionDetector(rights_ledger=rights_ledger)
+        return ImageInspectionDetector(rights_ledger=rights_ledger, network_enabled=network_enabled)
     if canonical == "font_inspect":
         return FontInspectionDetector(font_whitelist=font_whitelist)
     if canonical == "video_pipeline":
-        return VideoPipelineDetector()
+        return VideoPipelineDetector(enable_stem_separation=enable_stem_separation)
     raise ValueError(f"unsupported detector: {canonical}")
 
 
@@ -98,6 +110,9 @@ def resolve_detectors(
     network_enabled: bool = False,
     rights_ledger: RightsLedger | None = None,
     font_whitelist: FontWhitelist | None = None,
+    lyrics_corpus: LyricsCorpus | None = None,
+    allow_lyrics_search: bool = False,
+    enable_stem_separation: bool = False,
 ) -> tuple[list[Detector], frozenset[str]]:
     """Resolve CLI --detectors specification into topologically ordered (detectors, optional_ids)."""
     cleaned = spec.strip().lower()
@@ -110,6 +125,9 @@ def resolve_detectors(
                 network_enabled=network_enabled,
                 rights_ledger=rights_ledger,
                 font_whitelist=font_whitelist,
+                lyrics_corpus=lyrics_corpus,
+                allow_lyrics_search=allow_lyrics_search,
+                enable_stem_separation=enable_stem_separation,
             )
             for name in TOPOLOGICAL_ORDER
         ]
@@ -129,8 +147,8 @@ def resolve_detectors(
         else:
             supported = ", ".join(
                 [
-                    "auto", "none", "all", "code", "articles", "audio", "images", "fonts", "video",
-                    "builtin", "scancode", "reuse", "article_inspect", "article_similarity",
+                    "auto", "none", "all", "code", "icons", "articles", "audio", "images", "fonts", "video",
+                    "builtin", "icon_inspect", "scancode", "reuse", "article_inspect", "article_similarity",
                     "audio_inspect", "image_inspect", "font_inspect", "video_pipeline",
                 ]
             )
@@ -145,6 +163,9 @@ def resolve_detectors(
             network_enabled=network_enabled,
             rights_ledger=rights_ledger,
             font_whitelist=font_whitelist,
+            lyrics_corpus=lyrics_corpus,
+            allow_lyrics_search=allow_lyrics_search,
+            enable_stem_separation=enable_stem_separation,
         )
         for name in ordered_names
     ]

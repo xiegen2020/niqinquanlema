@@ -1,29 +1,45 @@
 ---
 name: rights-precheck
-description: Cross-media copyright and license risk precheck for code repositories, articles/blogs, audio, images, fonts, and videos (跨媒介版权与许可风险预检：开源代码许可证审计、文章/博客引文与查重核查、音频/配乐/图片/字体/视频版权预检、授权台账与字体白名单核验、SPDX 导出与复核队列生成). Preserves SHA-256 evidence, occurrence locations, cross-media derived assets, authorization ledger verification, and review queues. Use when users ask to audit code licenses, check article citations/overlap, inspect audio/image/font/video rights, check whether files are safe for commercial use, or generate a rights-precheck report.
+description: Cross-media copyright, trademark, and license risk precheck for code repositories, icons, articles/blogs, audio, images, fonts, and videos (跨媒介版权/商标与许可风险预检：开源代码与图标引用审计、文章查重、音频转文字搜歌词查商用授权、视频降噪与解说/歌曲隔离、图片/字体商业风险词典与白名单核验、法定权利映射与复核队列生成). Free-first & offline-by-default (network search excluded unless explicitly opted in). Use when users ask to audit code licenses, check icon/brand references, inspect article citations/overlap, check audio lyrics/music commercial rights, isolate video speech vs BGM, inspect image/font rights, or generate a rights-precheck report.
 ---
 
 # 跨媒介版权与许可风险预检
 
-本技能调用本地 Python 3.11+ 标准库 CLI 对**代码、文章/博客、声音、图片、字体和视频**执行统一素材盘点、风险预检与证据整理，输出位于 `<output>/runs/<run_id>/`（含 `run.json`、`context.json`、`assets.jsonl`、`findings.jsonl`、`raw/`、`report.md`、`review-queue.csv`、可选 `spdx.json`）及 `<output>/derived/`、`<output>/cache/`。
+本技能采用**优先免费、默认纯离线**架构，调用本地 Python 3.11+ 标准库 CLI 对**代码、图标、文章/博客、声音、图片、字体和视频**执行统一素材盘点、法定权利映射（`rights_implicated`）与证据整理。输出位于 `<output>/runs/<run_id>/`（含 `run.json`、`context.json`、`assets.jsonl`、`findings.jsonl`、`raw/`、`report.md`、`review-queue.csv`、可选 `spdx.json`）及 `<output>/derived/`、`<output>/cache/`。
+
+> **默认排除联网搜索**：远程 URL 抓取、SearXNG 查重、AcoustID 指纹查曲、LRCLIB 免费搜歌词均**默认关闭且排除在标准免费离线流程之外**；可通过 `doctor` 查看完整的 `free_offline_policy` 清单。
 
 ## 已集成模块（拓扑自动编排）
 
-1. **视频拆包与时间轴（`video_pipeline`）**：`ffprobe` 流盘点、文本字幕导出与解析、单次抽音轨、场景+周期并集采样、可选 `RapidOCR` + `scikit-learn` 样式聚类，按 PTS 从原视频重取全分辨率代表帧并流转下游检测器。
-2. **文章与博客（`article_inspect`, `article_similarity`）**：HTML DOM/JSON-LD/Markdown/DOCX 拆包 + 可选 `Trafilatura`/`Extruct`/`Docling`；引用/署名核查与内嵌媒体派生；本地近重复与双侧字符偏移对齐，支持 `--reference-corpus` 与双授权受控 SearXNG。
-3. **项目代码（`builtin_code_declarations`, `scancode`, `reuse`）**：包清单与 SPDX 头零依赖预检 + 已健康安装时自动启用的 ScanCode Toolkit 与 REUSE Tool（独立外部进程；`reuse` 仅面向代码仓库）。
-4. **声音（`audio_inspect`）**：`ffprobe` 流/标签盘点、FFmpeg `-buildconf` 许可审计、重叠分段清单、离线 Chromaprint 指纹、可选 `faster-whisper` 歌词辅助与受控 AcoustID，严格区分**录音制品权**与**词曲作品权**两层授权台账。
-5. **图片（`image_inspect`）**：`ExifTool`/内置 PNG/JPEG/SVG/XMP 元数据、`c2patool` 离线 C2PA 验证、`ImageHash` 近重复预分组、授权台账核验；可选本地 YuNet 仅输出人脸存在提醒（不识别身份、不存向量、不联网搜脸）。
-6. **字体（`font_inspect`）**：`fontTools`/内置 SFNT `name` 表解析（`nameID 0/1/4/8/9/11/13/14`）、按文件 SHA-256 逐字体白名单核验与 Reserved Font Name 提醒，提供已审核开放字体安全替换建议（禁用非商用识别权重）。
+1. **视频拆包与声道降噪隔离（`video_pipeline`）**：`ffprobe` 流盘点、字幕导出，对音轨执行**免费内置 FFmpeg 降噪 + 解说人声/歌曲 BGM 隔离**（立体声 M/S 中置解说 vs 侧声道伴奏，自动检测伪立体声并安全回退；可选 `--enable-stem-separation` 调用本地离线 Demucs）。隔离后的**解说人声轨**离线转文字后流向文章/台词查重，**歌曲/BGM 轨**流向 `audio_inspect` 核验歌曲商业授权与视频同步权；并按 PTS 从原视频重取全分辨率代表帧。
+2. **文章与博客（`article_inspect`, `article_similarity`）**：HTML DOM/JSON-LD/Markdown/DOCX 拆包 + 可选 `Trafilatura`/`Extruct`/`Docling`；引文署名核查、工作区内近重复与 `--reference-corpus` 离线比对（SearXNG 联网查重默认排除）。
+3. **项目代码（`builtin_code_declarations`, `scancode`, `reuse`）**：包清单与 SPDX 头零依赖预检 + 已健康安装时自动启用的 ScanCode Toolkit 与 REUSE Tool（`reuse` 仅面向代码仓库）。
+4. **图标与品牌引用（`icon_inspect`）**：100% 免费离线扫描包清单（`package.json` / `oh-package.json5` / `pubspec.yaml` / `build.gradle`）、代码静态引用（精确到行号：阿里 `at.alicdn.com` iconfont、FontAwesome Free/Pro、Flaticon、Noun Project、Iconify 集合前缀、CSS 类、静态路径与 ArkTS `$r('app.media.ic_...')`）及本地 `.svg`/`.ico` 注释与第三方品牌 Logo **注册商标专用权**告警。
+5. **声音与歌词商业授权链路（`audio_inspect`）**：按三步列表流水线运行：
+   - **Step 1 音频转文字列表**：提取内嵌歌词标签 + 自动使用本地已缓存 `faster-whisper`（严格 `local_files_only=True`，绝不静默联网下载）生成带时间戳文字/歌词列表；
+   - **Step 2 文字搜歌词找歌曲**：默认完全离线比对 `--lyrics-corpus`（本地 `.json`/`.jsonl`/`.lrc` 歌词库）与 `--rights-ledger` 曲目（联网免费 LRCLIB 检索默认排除，仅显式 `--allow-lyrics-search` + 双网络授权时触发）；
+   - **Step 3 查歌曲商业授权**：核验录音制作者权（`recording_rights`）、词曲作品著作权（`composition_rights`），视频派生音轨额外强制核查音画同步权（`sync_ok` / `video` 平台范围）。
+6. **图片（`image_inspect`）**：`ExifTool`/内置 PNG/JPEG/SVG/XMP 元数据、`c2patool` 离线 C2PA、`ImageHash` 近重复、台账核验与可选本地 YuNet 人脸存在提醒（标明**自然人肖像权**风险）。
+7. **字体（`font_inspect`）**：`fontTools`/内置 SFNT `name` 表解析 + **内置商业/专有字库风险词典**（微软雅黑/苹方/方正/汉仪/华康/蒙纳/造字工房等）与开放字体参考目录 + `--font-whitelist` 逐字体 SHA-256 白名单硬校验。
+
+## 专业权利映射（`rights_implicated`）
+
+每条 Finding 均结构化标注可能涉及的法定权利、权利人角色与法律/许可依据（同时展示在 `report.md` 和 `review-queue.csv` 中）：
+- 代码：计算机软件著作权（复制/修改/发行/信息网络传播权）+ 开源许可合同义务（Copyleft/署名/NC）
+- 图标：美术作品著作权 + 图标库商业/单作者许可 + 第三方品牌**注册商标专用权**（《商标法》第57条）
+- 文章/字幕/解说词：文字作品著作权（署名/复制/信息网络传播/改编/翻译权）
+- 音频/歌曲：音乐作品著作权（词曲）+ 录音制作者权 + 表演者权 + 视频音画**摄制权/同步权**
+- 图片：摄影/美术作品著作权 + 含人脸时的**自然人肖像权**（《民法典》第1018-1019条）
+- 字体：字库计算机软件著作权（嵌入/再分发）+ 商业美术字形著作权 + OFL 保留字体名（RFN）限制
 
 ## 输入 JSON 契约（直接使用，无需读源码）
 
-### 1. 使用场景 `--context context.json`（严格键校验；仅支持下列字段）
+### 1. 使用场景 `--context context.json`（严格键校验）
 
 ```json
 {
   "commercial_use": "yes",
-  "platforms": ["web"],
+  "platforms": ["web", "video"],
   "regions": ["CN"],
   "distribution": "public",
   "modifications": "no",
@@ -32,91 +48,110 @@ description: Cross-media copyright and license risk precheck for code repositori
 }
 ```
 
-- `commercial_use` / `modifications` / `evidence_available`：枚举 `"yes" | "no" | "unknown"`（未回答填 `"unknown"`）。
-- `distribution`：枚举 `"internal" | "public" | "distribution" | "unknown"`。
-- `platforms` / `regions`：**字符串数组**（未知填 `[]` 或 `["unknown"]`，禁止填裸字符串）。
-- `allow_external_services`：**布尔值** `true | false`（默认 `false`）；归档的 `context.json`（含 `schema_version`）可直接原样重放。
+- `commercial_use` / `modifications` / `evidence_available`：`"yes" | "no" | "unknown"`；`distribution`：`"internal" | "public" | "distribution" | "unknown"`。
+- `platforms` / `regions`：字符串数组（未知填 `[]` 或 `["unknown"]`）；`allow_external_services`：布尔值（默认 `false`）。
 
-### 2. 授权台账 `--rights-ledger ledger.json`（JSON 数组或 `{"records": [...]}`）
+### 2. 授权台账 `--rights-ledger ledger.json`（支持按文件 `sha256`、歌曲 `song_title`+`artist` 或图标 `icon_package`/`icon_source` 登记）
 
 ```json
 [
   {
-    "sha256": "<64位小写hex或sha256:...>",
+    "sha256": "<64位小写hex>",
+    "song_title": "示例商业配乐",
+    "artist": "示例作者",
     "license": "Commercial Royalty-Free",
-    "source_url": "https://...",
-    "recording_rights": {"cleared": true, "commercial_ok": true},
-    "composition_rights": {"cleared": true, "commercial_ok": true}
+    "recording_rights": {"cleared": true, "commercial_ok": true, "sync_ok": true, "platforms": ["web", "video"], "regions": ["CN"]},
+    "composition_rights": {"cleared": true, "commercial_ok": true, "sync_ok": true, "platforms": ["web", "video"], "regions": ["CN"]}
   },
   {
     "sha256": "<64位小写hex>",
-    "author": "Author",
-    "license": "CC0-1.0",
-    "landing_page": "https://...",
+    "song_title": "示例公版纯音乐",
+    "artist": "Public Domain",
+    "recording_rights": {"cleared": true, "license": "CC0-1.0", "commercial_ok": true},
+    "composition_rights": {"cleared": true, "license": "CC0-1.0", "commercial_ok": true}
+  },
+  {
+    "icon_package": "@fortawesome/pro-solid-svg-icons",
+    "license": "Font Awesome Pro Commercial",
     "commercial_ok": true,
-    "redistribution_ok": true,
-    "modification_ok": true,
-    "platforms": ["web"],
-    "regions": ["global"]
+    "platforms": ["web", "video"],
+    "regions": ["CN"]
   }
 ]
 ```
 
-> 含 `sha256` 的记录只精确按哈希命中，不会跨内容沿用旧路径授权；若场景指定了具体 `platforms`/`regions`、修改或对外分发原文件，须显式填写对应字段（全球/全平台可用 `["global"]` / `["all"]`，`CC0-1.0`/`Unlicense` 例外）。
+> 严格核验规则：
+> - 仅精确 `sha256` 命中（音频/图片/本地 SVG）或独立资源键命中（代码/清单引用的图标 `icon_package`/`icon_source`）方可输出 `verified_license`；路径同名（`path`-only）、歌曲级记录或可编辑 ID3 标签在**身份归属与清权放行**上仅作 `candidate_match` 线索，绝不跨内容继承授权或自动放行（但音频元数据或文件内嵌标签自身明确声明 `CC-BY-NC` 等非商用限制且当前为商用场景时，仍会直接触发 `confirmed_conflict` 高风险告警）。
+> - 凡存在布尔权限字段（`cleared`/`sync_ok`/`commercial_ok`/`redistribution_ok`/`modification_ok`），**必须为有效布尔值 `true | false`**（不得填 `null` 或非布尔类型）。对两层音频台账记录，顶层上述任一字段为 `false` 或无效类型均无条件阻断清权；嵌套层（`recording_rights` 与 `composition_rights`）须各自设置 `"cleared": true`，其任意字段为无效类型均阻断清权，其显式 `false` 按当前请求的使用维度生效（`commercial_use="yes"` 核验 `commercial_ok`、`distribution="distribution"` 核验 `redistribution_ok`、`modifications="yes"` 核验 `modification_ok`、视频派生音轨强制核验 `sync_ok`），平台通配符不得覆盖显式拒绝（扁平图片/图标台账按对应使用维度及类型规则核验）。
+> - 视频派生音轨要求 `recording_rights` 与 `composition_rights` 两层各自显式 `"sync_ok": true`，且 `platforms` 同时覆盖 `"video"` 与使用场景请求的所有其它平台（或 `"all"`/`"global"`/`"*"`）；`CC0-1.0`/`Unlicense` 公版对地区/平台/未声明同步权的豁免按**每层独立的** `recording_rights.license` 与 `composition_rights.license` 分别判定（商用场景仍须确认 `commercial_ok: true`，且针对当前请求维度的任一显式 `false` 或任一字段的无效类型均阻断清权）；音频两层核验要求 `commercial_use`、`distribution`、`modifications` 三项均非 `"unknown"` 方可得出 `verified_license` 与 `scope_checked: true`。
 
-### 3. 字体白名单 `--font-whitelist font_whitelist.json`（JSON 数组或 `{"fonts": [...]}`）
+### 3. 本地离线歌词库 `--lyrics-corpus lyrics.json`（支持 `.json` / `.jsonl` / `.lrc` 或目录）
 
 ```json
 [
   {
-    "name": "Noto Sans SC",
-    "version": "2.004",
-    "sha256": "<64位小写hex>",
-    "source_url": "https://github.com/notofonts/noto-cjk",
-    "license": "OFL-1.1",
-    "checked_at": "2026-12-01",
-    "commercial_use": true,
-    "redistribution_allowed": true,
-    "modification_allowed": true,
-    "platforms": ["all"],
-    "regions": ["global"]
+    "song_id": "song_001",
+    "title": "示例歌曲",
+    "artist": "示例歌手",
+    "lyrics": "第一句歌词\n第二句歌词",
+    "commercial_status": "commercial_restricted",
+    "license": "All Rights Reserved",
+    "copyright_holder": "权利人公司"
   }
 ]
 ```
 
-> 需具备具体 `version`、`checked_at`、`source_url`、`license`、覆盖当前请求的 `platforms`/`regions`（全平台/全球可填 `["all"]`/`["global"]`）及对应布尔字段（如 `commercial_use: true`；对外分发/修改场景还需 `redistribution_allowed: true` / `modification_allowed: true`）才可判定 `verified_license`。
+### 4. 字体白名单 `--font-whitelist font_whitelist.json`（按官方文件 SHA-256 逐字体登记）
+
+需包含 `version`、`sha256`、`source_url`、`license`、`checked_at`、`platforms`、`regions` 及对应布尔字段（`commercial_use: true` 等）方可判定 `verified_license`；仅命中内置参考目录或 `nameID 13` 绝不自动放行。
+
+### 5. 联网搜索分层与主流 API 留空配置（优先宿主 Agent 自带搜索）
+
+本技能严格按**三层递进策略**处理联网搜索：
+1. **默认第 0 层（100% 离线免费）**：CLI 扫描默认**零外网请求**，并在 `<run_dir>/web-search-queries.json` 自动生成待补查查询清单（含歌词短句搜歌、候选歌曲版权方/商业授权核查、文章显著句出处、商业字体/图标官方许可）。
+2. **优先第 1 层（宿主 Agent 原生免费搜索）**：若用户同意补充联网核查，且当前宿主 AI Agent 本身具备联网搜索工具（如 `search_web` / `WebSearch` / 内置联网 MCP），**默认优先直接由宿主 Agent 免费检索 `web-search-queries.json` 中的查询词**，无需申请任何第三方 API Key。
+3. **可选第 2 层（主流搜索 API 留空配置槽位）**：模板位于 `$SKILL_DIR/references/search-providers.template.json`（也可通过 `--search-config <json>` 或环境变量注入；所有槽位默认留空，且 CLI 发起外网请求仍须双网络授权 `--allow-network` + `allow_external_services: true`）：
+
+| 提供商标识 | 区域 | 免费额度 / 成本参考 | 留空配置槽位（JSON 键 / 环境变量） | 适用场景 |
+|---|---|---|---|---|
+| `agent_native` | 全球 | **免费（默认首选）** | `preferred_provider: "agent_native"` | 宿主 Agent 自带联网搜索消费 `web-search-queries.json` |
+| `lrclib` | 全球 | **完全免费免 Key** | `providers.lrclib.enabled` / `--allow-lyrics-search` | 音频歌词查歌专项 API |
+| `searxng` | 全球 | **开源免费自托管** | `base_url: ""` / `RIGHTS_PRECHECK_SEARXNG_URL` | 私有元搜索引擎（AGPL-3.0） |
+| `baidu_qianfan` | 国内 | 日均约 100 次免费 | `api_key: ""` / `RIGHTS_PRECHECK_BAIDU_QIANFAN_API_KEY` | 中文歌词、国内公众号与版权方核查 |
+| `bocha` | 国内 | 新手约 1000 次试用 | `api_key: ""` / `RIGHTS_PRECHECK_BOCHA_API_KEY` | 中文 AI Search / RAG 结构化摘要 |
+| `volcengine_doubao` | 国内 | 月度基础免费试用 | `api_key: ""`, `endpoint: ""` / `RIGHTS_PRECHECK_VOLCENGINE_SEARCH_*` | 字节生态与国内全网搜索 |
+| `aliyun_bailian` | 国内 | 平台权益 / 按量 | `api_key: ""`, `endpoint: ""` / `RIGHTS_PRECHECK_ALIYUN_BAILIAN_*` | 阿里云百炼 / 夸克联网搜索 |
+| `tavily` | 国际 | 每月 ~1000 次免绑卡 | `api_key: ""` / `RIGHTS_PRECHECK_TAVILY_API_KEY` | AI Agent 通用联网检索与正文提纯 |
+| `exa` | 国际 | 新户 ~$10-$20 免绑卡 | `api_key: ""` / `RIGHTS_PRECHECK_EXA_API_KEY` | 神经语义搜索与长文出处发现 |
+| `serper` | 国际 | 新户 ~2500 次免绑卡 | `api_key: ""` / `RIGHTS_PRECHECK_SERPER_API_KEY` | 原始 Google SERP JSON 检索 |
+| `brave` | 国际 | 每月 ~$5（需绑卡） | `api_key: ""` / `RIGHTS_PRECHECK_BRAVE_API_KEY` | 独立网页索引，隐私友好 |
+| `jina` | 国际 | 提供免费额度 | `api_key: ""` / `RIGHTS_PRECHECK_JINA_API_KEY` | `s.jina.ai` / `r.jina.ai` Markdown 检索 |
 
 ## 工作流程
 
-1. 确认待检本地文件/目录，或公开 `http://`/`https://` 博客 URL。
-2. 只询问一次全局使用场景（商业使用、平台与地区、分发方式、是否修改、已有台账/字体白名单、是否允许外部服务）；未回答字段按上方默认值填写，不要反复追问。
-3. **外部服务默认关闭**：抓取远程 URL、调用 SearXNG 或 AcoustID，均必须用户明确同意，并同时设 `context.json` 中 `"allow_external_services": true` 且命令行加 `--allow-network`。默认阻止 `localhost`/内网 IP（SSRF 防护）；仅当用户明确要求扫描本机预览地址时追加 `--allow-private-urls`。
-4. 将技能目录记为 `SKILL_DIR`，本地目标解析为绝对路径 `TARGET`（URL 保持原样）。在 Windows 若 `python` 不在 PATH，优先尝试 `py -3` 或本机已安装的 Python 3.11+（`rights_precheck.py` 核心仅依赖标准库，任意 Python 3.11+ 均可直接运行）。
-5. 可先执行环境与组件健康自检（含外部 CLI `--version` 健康检查）：
+1. 确认待检本地文件/目录（默认纯免费离线；不开启联网搜索）。
+2. 只询问一次全局使用场景（商业使用、平台与地区、分发方式、是否修改、已有台账/歌词库/字体白名单、是否允许补充联网核查）；默认 `allow_external_services: false`。
+3. 记技能目录为 `SKILL_DIR`，目标解析为绝对路径 `TARGET`：
 
 ```bash
 python "$SKILL_DIR/scripts/rights_precheck.py" doctor
-```
-
-6. 运行预检（默认 `--detectors auto`；PowerShell 请用 UTF-8 无 BOM 写 `context.json`）：
-
-```bash
 python "$SKILL_DIR/scripts/rights_precheck.py" scan "$TARGET" --output "$PWD/rights-precheck-output" --context "$CONTEXT"
 ```
 
 常用可选参数：
-- `--rights-ledger "$LEDGER_JSON"` / `--font-whitelist "$FONT_WHITELIST_JSON"` / `--reference-corpus "$REF_DIR"`
-- `--detectors auto|none|all|code|articles|audio|images|fonts|video|<comma-list>`
+- `--rights-ledger "$LEDGER_JSON"` / `--lyrics-corpus "$LYRICS_JSON_OR_DIR"` / `--font-whitelist "$FONT_WHITELIST_JSON"` / `--reference-corpus "$REF_DIR"` / `--search-config "$SEARCH_CFG_JSON"`
+- `--detectors auto|none|all|code|icons|articles|audio|images|fonts|video|<comma-list>`
 - `--export-spdx`（导出含 SHA-1 与 SHA-256 的 SPDX 2.3 JSON 补充件）
-- `--allow-network` / `--searxng-url "$SEARXNG_URL"` / `--allow-private-urls`（仅双授权且明确需要时）
+- `--enable-stem-separation`（可选：配合 `RIGHTS_PRECHECK_DEMUCS_REPO` 本地权重仓库启用离线 Demucs 做深度视频人声/伴奏分离；绝不联网下载权重）
+- 以下 CLI 联网参数**默认排除**，仅用户明确要求且同时传 `--allow-network` 与 `allow_external_services: true` 才允许：`--allow-lyrics-search`、`--searxng-url`、`--allow-private-urls`
 
-7. 解析 stdout JSON 摘要（`run_id`、`status`、`detectors_run`、`report_path`、`spdx_path`），读取 `report.md` 汇报报告路径、覆盖统计、高/中风险发现、检测器实际执行与跳过情况及 `review-queue.csv`。
-8. 退出码：`0` 完成；`4` `completed_with_errors`（读取部分报告并明确说明扫描不完整，**不自动重试**）；`2` 参数错误；`3` 输入或配置错误；`5` 内部或落盘错误。
+4. 解析 stdout JSON 摘要（含 `report_path` 与 `web_search_queries_path`），读取 `report.md` 汇报覆盖统计、高/中风险发现、**可能涉及的具体法定权利**与 `review-queue.csv`。
+5. **可选联网补查（宿主 Agent 优先）**：仅当用户明确要求补充联网核查（如搜歌词找对应歌曲、查歌曲版权方与商业授权、查未知文章原文出处或未知商业字体授权）时，优先由宿主 Agent 读取 `web-search-queries.json` 并调用**自身内置免费联网搜索工具**逐条核查；若宿主 Agent 无内置搜索，则提示用户按 `references/search-providers.template.json` 填入任一主流搜索 API 槽位。
+6. 退出码：`0` 完成；`4` `completed_with_errors`（读取部分报告并明确说明，**不自动重试**）；`2/3/5` 错误。
 
 ## 结论边界
 
-- 检测命中不构成侵权判定，未命中也不表示许可安全；相似度与算法分数 `raw_score` 不得改名为版权置信度。
-- 页面级许可不自动覆盖文章内嵌的图片/音视频；未下载外部媒体链接以 `urlref:` 标识，不等同于文件 SHA-256；C2PA 验证通过不等于授权完整；音频标签元数据不等于授权；字体 `nameID 13` 文本不替代 SHA-256 逐字体白名单。
-- 音频未命中曲库统一表述为“未识别／曲库未命中，版权状态未知”；视频不修改原文件、不擦除烧录文字、不把样式聚类说成字体鉴定。
+- 预检发现与权利映射不构成司法侵权判定，未命中也不表示许可安全；`raw_score` 不得改名为版权置信度。
+- 第三方品牌图标的开源 SVG 许可（含 CC0/MIT）不授予商标权许可；音频标签不等于商业或同步授权；内置字体参考词典与 `nameID 13` 不替代 SHA-256 白名单。
+- 视频不修改原文件；FFmpeg 声道/频段隔离对单声道或伪立体声混音存在物理残留边界，报告会如实披露。
 - 检测到人脸时仅提示：“检测到人脸，可能涉及人像授权，请确认素材授权是否覆盖当前用途。”
-- 不把 GPL/AGPL 简述为“禁止商用”，应如实说明分发/网络交互义务；不绕过登录、付费墙或反爬限制。

@@ -35,6 +35,58 @@ UNKNOWN_PATTERN = re.compile(
     r"(^unknown$|unknown-license|licenseref-scancode-unknown|^noassertion$|^none$)",
     re.IGNORECASE,
 )
+_EXACT_CC_LICENSE_URL_RE = re.compile(
+    r"^https?://(?:www\.)?creativecommons\.org/licenses/(by(?:-[a-z]+)*)/([0-9.]+)(?:/[a-z]{2,10})?(?:/(?:(?:legalcode|deed)(?:\.[a-z0-9-]+)?))?/?$",
+    re.IGNORECASE,
+)
+_EXACT_CC0_URL_RE = re.compile(
+    r"^https?://(?:www\.)?creativecommons\.org/publicdomain/zero/([0-9.]+)(?:/(?:(?:legalcode|deed)(?:\.[a-z0-9-]+)?))?/?$",
+    re.IGNORECASE,
+)
+# RFC 3986 IPv6-literal host aware URL token matcher (handles https://[2001:db8::1]/... while stopping at prose <>"'[])
+_ANY_HTTP_URL_TOKEN_RE = re.compile(r"https?://(?:\[[0-9A-Fa-f:.%]+\][^\s<>\"'\[\]]*|[^\s<>\"'\[\]]+)", re.IGNORECASE)
+
+
+def _trim_url_token(raw_tok: str) -> str:
+    """Trim trailing prose punctuation and unbalanced closing parens while keeping balanced vendor URL parens intact."""
+    tok = raw_tok.rstrip(".,;:")
+    while tok.endswith(")") and tok.count(")") > tok.count("("):
+        tok = tok[:-1].rstrip(".,;:")
+    return tok
+
+
+def _normalize_url_atom(atom: str) -> tuple[bool, str]:
+    """Return (is_single_http_url, canonical_token). Unwraps matching <...>/[...]/\"...\"/'...' delimiters on single URL atoms."""
+    cleaned = atom.strip()
+    if not cleaned or any(ch.isspace() for ch in cleaned):
+        return False, cleaned
+    for open_d, close_d in (("<", ">"), ("[", "]"), ('"', '"'), ("'", "'")):
+        if len(cleaned) >= 2 and cleaned[0] == open_d and cleaned[-1] == close_d:
+            cleaned = cleaned[1:-1].strip()
+            break
+    if not cleaned or any(ch.isspace() for ch in cleaned):
+        return False, cleaned
+    if not cleaned.lower().startswith(("http://", "https://")):
+        return False, cleaned
+    m_cc = _EXACT_CC_LICENSE_URL_RE.match(cleaned)
+    if m_cc:
+        return True, f"CC-{m_cc.group(1).upper()}-{m_cc.group(2)}"
+    m_cc0 = _EXACT_CC0_URL_RE.match(cleaned)
+    if m_cc0:
+        return True, f"CC0-{m_cc0.group(1)}"
+    return True, ""
+
+
+def _sanitize_urls_for_fallback(text: str) -> str:
+    """Replace official CC URLs with canonical SPDX tokens and strip non-CC vendor URLs before fallback regex scans."""
+    def _repl(m: re.Match[str]) -> str:
+        raw_match = m.group(0)
+        tok = _trim_url_token(raw_match)
+        trailing = raw_match[len(tok):]
+        is_u, mapped = _normalize_url_atom(tok)
+        return (f"{mapped}{trailing}" if (is_u and mapped) else f" {trailing}")
+
+    return _ANY_HTTP_URL_TOKEN_RE.sub(_repl, text)
 
 # Precedence when combining conjunctive (AND) operands: strictest / most uncertain governs primary risk!
 _AND_SEVERITY = {
@@ -65,6 +117,11 @@ def _classify_atom(atom: str) -> str:
     cleaned = atom.strip()
     if not cleaned:
         return "missing"
+    is_url, mapped = _normalize_url_atom(cleaned)
+    if is_url:
+        if not mapped:
+            return "other"
+        cleaned = mapped
     lowered = cleaned.lower()
     if UNKNOWN_PATTERN.search(lowered):
         return "unknown"
@@ -224,33 +281,45 @@ def _analyze_license_expression(expression: str | None) -> _ExprAnalysis:
     if not expression or not expression.strip():
         return _ExprAnalysis("missing", frozenset(), frozenset({"missing"}), True, False)
     normalized = expression.strip()
-    lowered = normalized.lower()
 
+    # Check single whitespace-free HTTP(S) URL BEFORE checking parentheses/SPDX syntax
+    # so vendor URLs containing parentheses in query strings never enter fallback regex scans!
+    is_single_url, mapped_single_url = _normalize_url_atom(normalized)
+    if is_single_url:
+        if not mapped_single_url:
+            return _ExprAnalysis("other", frozenset(), frozenset({"other"}), True, False)
+        normalized = mapped_single_url
+
+    lowered = normalized.lower()
     has_syntax = (
         "(" in normalized
         or ")" in normalized
         or bool(re.search(r"\b(?:AND|OR|WITH)\b", normalized, re.IGNORECASE))
     )
     if not has_syntax:
-        if UNKNOWN_PATTERN.search(lowered):
+        safe_prose = _sanitize_urls_for_fallback(normalized).strip()
+        safe_lowered = safe_prose.lower()
+        if UNKNOWN_PATTERN.search(safe_lowered):
             return _ExprAnalysis("unknown", frozenset(), frozenset({"unknown"}), True, False)
-        if NON_COMMERCIAL_PATTERN.search(lowered):
+        if NON_COMMERCIAL_PATTERN.search(safe_lowered):
             return _ExprAnalysis(
                 "non_commercial", frozenset({"non_commercial_restriction"}), frozenset({"non_commercial"}), False, False
             )
-        if PROPRIETARY_PATTERN.search(lowered):
+        if PROPRIETARY_PATTERN.search(safe_lowered):
             return _ExprAnalysis(
                 "proprietary", frozenset({"explicit_authorization_required"}), frozenset({"proprietary"}), False, False
             )
-        atom_cat = _classify_atom(normalized)
+        atom_cat = _classify_atom(safe_prose)
         if atom_cat != "other":
             return _ExprAnalysis(
                 atom_cat,
-                _obligations_for_atom(normalized, atom_cat),
+                _obligations_for_atom(safe_prose, atom_cat),
                 frozenset({atom_cat}),
                 atom_cat in {"unknown", "other", "missing"},
                 False,
             )
+        # No SPDX operators or parens present: never fall through to parse unsanitized raw URLs!
+        return _ExprAnalysis("other", frozenset(), frozenset({"other"}), True, False)
 
     tokens = _EXPR_TOKEN_RE.findall(normalized)
     if not tokens:
@@ -259,17 +328,174 @@ def _analyze_license_expression(expression: str | None) -> _ExprAnalysis:
         ast = _SpdxExprParser(tokens).parse()
         return _eval_ast_full(ast)
     except ValueError:
-        if NON_COMMERCIAL_PATTERN.search(lowered):
+        safe_fallback = _sanitize_urls_for_fallback(normalized).lower()
+        if NON_COMMERCIAL_PATTERN.search(safe_fallback):
             return _ExprAnalysis(
                 "non_commercial", frozenset({"non_commercial_restriction"}), frozenset({"non_commercial"}), False, False
             )
-        if PROPRIETARY_PATTERN.search(lowered):
+        if PROPRIETARY_PATTERN.search(safe_fallback):
             return _ExprAnalysis(
                 "proprietary", frozenset({"explicit_authorization_required"}), frozenset({"proprietary"}), False, False
             )
-        if UNKNOWN_PATTERN.search(lowered):
+        if UNKNOWN_PATTERN.search(safe_fallback):
             return _ExprAnalysis("unknown", frozenset(), frozenset({"unknown"}), True, False)
         return _ExprAnalysis("other", frozenset(), frozenset({"other"}), True, False)
+
+
+NO_DERIVATIVES_PATTERN = re.compile(
+    r"(?:cc-by(?:-nc)?-nd(?:-?[0-9.]+)?|\bby(?:-nc)?-nd\b|no-?derivatives|prohibits\s+derivativeworks)",
+    re.IGNORECASE,
+)
+
+
+def _atom_requires_no_derivatives(atom: str) -> bool:
+    is_url, mapped = _normalize_url_atom(atom)
+    if is_url:
+        return bool(mapped and NO_DERIVATIVES_PATTERN.search(mapped))
+    return bool(NO_DERIVATIVES_PATTERN.search(atom))
+
+
+def _ast_requires_no_derivatives(node: Any) -> bool:
+    kind = node[0]
+    if kind in {"ATOM", "WITH"}:
+        return _atom_requires_no_derivatives(node[1])
+    if kind == "AND":
+        return any(_ast_requires_no_derivatives(child) for child in node[1])
+    if kind == "OR":
+        return bool(node[1]) and all(_ast_requires_no_derivatives(child) for child in node[1])
+    return False
+
+
+def expression_requires_no_derivatives(expression: str | None) -> bool:
+    """Return True only when a license expression mandates NoDerivatives across all valid OR alternatives."""
+    if not isinstance(expression, str) or not expression.strip():
+        return False
+    normalized = " ".join(expression.strip().split())
+    is_url, mapped_url = _normalize_url_atom(normalized)
+    if is_url:
+        return bool(mapped_url and NO_DERIVATIVES_PATTERN.search(mapped_url))
+    tokens = _EXPR_TOKEN_RE.findall(normalized)
+    if not tokens:
+        return False
+    try:
+        ast = _SpdxExprParser(tokens).parse()
+        return _ast_requires_no_derivatives(ast)
+    except ValueError:
+        safe_fallback = _sanitize_urls_for_fallback(normalized)
+        return bool(NO_DERIVATIVES_PATTERN.search(safe_fallback))
+
+
+def _eval_atom_usage_restrictions(atom: str, usage: UsageContext) -> tuple[str, set[str]]:
+    """Evaluate NC and ND restrictions JOINTLY on a single license atom against UsageContext."""
+    is_nc = _classify_atom(atom) == "non_commercial"
+    is_nd = _atom_requires_no_derivatives(atom)
+    conflict_reasons: set[str] = set()
+    needs_info_reasons: set[str] = set()
+
+    if is_nc:
+        if usage.commercial_use == "yes":
+            conflict_reasons.add("non_commercial_restriction")
+        elif usage.commercial_use == "unknown":
+            needs_info_reasons.add("non_commercial_restriction")
+    if is_nd:
+        if usage.modifications == "yes" and usage.distribution in {"public", "distribution"}:
+            conflict_reasons.add("no_derivatives_restriction")
+        elif (
+            (usage.modifications == "yes" and usage.distribution == "unknown")
+            or (usage.modifications == "unknown" and usage.distribution in {"public", "distribution", "unknown"})
+        ):
+            needs_info_reasons.add("no_derivatives_restriction")
+
+    if conflict_reasons:
+        return "conflict", conflict_reasons | needs_info_reasons
+    if needs_info_reasons:
+        return "needs_info", needs_info_reasons
+    return "compatible", set()
+
+
+def _eval_ast_usage_restrictions(node: Any, usage: UsageContext) -> tuple[str, set[str]]:
+    kind = node[0]
+    if kind in {"ATOM", "WITH"}:
+        return _eval_atom_usage_restrictions(node[1], usage)
+    if kind == "AND":
+        child_results = [_eval_ast_usage_restrictions(child, usage) for child in node[1]]
+        conflict_reasons: set[str] = set()
+        needs_reasons: set[str] = set()
+        has_conflict = False
+        has_needs = False
+        for state, reasons in child_results:
+            if state == "conflict":
+                has_conflict = True
+                conflict_reasons.update(reasons)
+            elif state == "needs_info":
+                has_needs = True
+                needs_reasons.update(reasons)
+        if has_conflict:
+            return "conflict", conflict_reasons | needs_reasons
+        if has_needs:
+            return "needs_info", needs_reasons
+        return "compatible", set()
+    if kind == "OR":
+        child_results = [_eval_ast_usage_restrictions(child, usage) for child in node[1]]
+        if any(state == "compatible" for state, _ in child_results):
+            return "compatible", set()
+        all_reasons: set[str] = set()
+        for _, reasons in child_results:
+            all_reasons.update(reasons)
+        if any(state == "needs_info" for state, _ in child_results):
+            return "needs_info", all_reasons
+        return ("conflict", all_reasons) if child_results else ("compatible", set())
+    return "compatible", set()
+
+
+def evaluate_expression_usage_restrictions(
+    expression: str | None,
+    usage: UsageContext,
+) -> tuple[str, list[str]]:
+    """Jointly evaluate NC and ND restrictions across SPDX AND/OR branches (prevents CC-BY-NC OR CC-BY-ND false clearance)."""
+    if not isinstance(expression, str) or not expression.strip():
+        return "compatible", []
+    normalized = " ".join(expression.strip().split())
+    is_url, mapped_url = _normalize_url_atom(normalized)
+    if is_url:
+        if not mapped_url:
+            return "compatible", []
+        state, reasons = _eval_atom_usage_restrictions(mapped_url, usage)
+        return state, sorted(reasons)
+
+    tokens = _EXPR_TOKEN_RE.findall(normalized)
+    if not tokens:
+        return "compatible", []
+    try:
+        ast = _SpdxExprParser(tokens).parse()
+        state, reasons = _eval_ast_usage_restrictions(ast, usage)
+        return state, sorted(reasons)
+    except ValueError:
+        safe_fallback = _sanitize_urls_for_fallback(normalized)
+        state, reasons = _eval_atom_usage_restrictions(safe_fallback, usage)
+        return state, sorted(reasons)
+
+
+def evaluate_conjunctive_usage_restrictions(
+    expressions: list[str],
+    usage: UsageContext,
+) -> tuple[str, list[str], list[str]]:
+    """Evaluate a conjunctive list of independent declarations; returns (worst_state, sorted_reasons, triggering_exprs)."""
+    worst_state = "compatible"
+    all_reasons: set[str] = set()
+    triggering: list[str] = []
+    for expr in expressions:
+        state, reasons = evaluate_expression_usage_restrictions(expr, usage)
+        if state == "conflict":
+            worst_state = "conflict"
+            all_reasons.update(reasons)
+            triggering.append(expr)
+        elif state == "needs_info":
+            if worst_state != "conflict":
+                worst_state = "needs_info"
+            all_reasons.update(reasons)
+            triggering.append(expr)
+    return worst_state, sorted(all_reasons), triggering
 
 
 def classify_license_expression(expression: str | None) -> str:
@@ -345,12 +571,50 @@ def evaluate_license_finding(
     elif "weak_copyleft_modification_disclosure" in conditions_set and category != "weak_copyleft":
         recommendations.append("复合表达式包含 LGPL/MPL 等弱 Copyleft 组件：需核验修改披露与链接义务")
 
-    # Determine whether a high-confidence non-commercial restriction exists (never masked by another low-score match!)
+    # Determine whether a high-confidence NC / ND / joint-OR usage conflict exists
+    # (never let a low-score companion match in ScanCode min_score mask a >=85 high-confidence NC/ND match!)
+    full_joint_state, full_joint_reasons = evaluate_expression_usage_restrictions(expression, usage)
+    if score_is_high_85:
+        joint_state, joint_reasons = full_joint_state, full_joint_reasons
+    else:
+        hc_exprs: list[str] = []
+        if isinstance(matches, list):
+            for match in matches:
+                if not isinstance(match, dict):
+                    continue
+                m_score = match.get("score")
+                if not isinstance(m_score, (int, float)) or float(m_score) < 85.0:
+                    continue
+                m_expr = match.get("license_expression_spdx") or match.get("license_expression")
+                if isinstance(m_expr, str) and m_expr.strip():
+                    hc_exprs.append(m_expr.strip())
+        hc_state, hc_reasons, _ = evaluate_conjunctive_usage_restrictions(hc_exprs, usage)
+        if hc_state == "conflict" and full_joint_state == "conflict":
+            joint_state = "conflict"
+            joint_reasons = sorted(set(hc_reasons) | set(full_joint_reasons))
+        elif hc_state == "needs_info" and full_joint_state in {"conflict", "needs_info"}:
+            joint_state = "needs_info"
+            joint_reasons = hc_reasons
+        else:
+            joint_state, joint_reasons = "compatible", []
     has_hc_non_commercial = (
         (category == "non_commercial" and score_is_high_85)
         or (category == "non_commercial" and "non_commercial" in hc_cats)
         or ("non_commercial" in hc_cats and "non_commercial" in analysis.categories_seen)
     )
+    # Joint NC / ND / OR-alternative conflict ALWAYS takes precedence (never swallowed by has_hc_non_commercial on CC-BY-NC-ND!)
+    if joint_state == "conflict":
+        conditions_set.update(joint_reasons)
+        if has_hc_non_commercial:
+            conditions_set.add("non_commercial_restriction")
+        if raw_score is not None and raw_score < 85.0:
+            missing_evidence.append(f"同文件另含低分匹配（最低分 {raw_score:.1f}），但不影响已高置信度命中的许可限制冲突")
+        if has_conflict:
+            missing_evidence.append("存在多处不一致的许可证声明或检测结果")
+            recommendations.append("人工核对仓库顶层 LICENSE、包清单与源码文件头，消除声明冲突")
+        missing_evidence.append("许可证表达式的所有可选分支均与当前使用场景（商业使用或修改分发）存在明确限制冲突")
+        recommendations.append("替换为允许当前商业/修改分发场景的开源或商业许可素材，或另行取得书面授权")
+        return "confirmed_conflict", "high", sorted(conditions_set), missing_evidence, recommendations
     if has_hc_non_commercial:
         conditions_set.add("non_commercial_restriction")
         if raw_score is not None and raw_score < 85.0:
@@ -361,12 +625,24 @@ def evaluate_license_finding(
         if usage.commercial_use == "yes":
             recommendations.append("当前为商业使用场景，与非商用许可冲突：请替换素材/代码或另行取得商业授权")
             return "confirmed_conflict", "high", sorted(conditions_set), missing_evidence, recommendations
-        if usage.commercial_use == "unknown":
-            missing_evidence.append("未明确是否商业使用，无法核验非商用条款覆盖范围")
-            recommendations.append("补充 commercial_use 场景信息；如计划商用须替换或取得书面授权")
+        if joint_state == "needs_info" or usage.commercial_use == "unknown":
+            conditions_set.update(joint_reasons)
+            if usage.commercial_use == "unknown":
+                missing_evidence.append("未明确是否商业使用，无法核验非商用条款覆盖范围")
+            if "no_derivatives_restriction" in joint_reasons:
+                missing_evidence.append("许可证包含禁止演绎（NoDerivatives）条款，尚未明确修改/分发场景，无法确认清权")
+            recommendations.append("补充商业使用及修改分发场景信息；如涉及受限用途须替换或另行取得书面授权")
             return "needs_information", "medium", sorted(conditions_set), missing_evidence, recommendations
         recommendations.append("确认非商业使用边界与署名条件，避免后续转入商用发布")
         return "candidate_match", "low", sorted(conditions_set), missing_evidence, recommendations
+    if joint_state == "needs_info":
+        conditions_set.update(joint_reasons)
+        if has_conflict:
+            missing_evidence.append("存在多处不一致的许可证声明或检测结果")
+            recommendations.append("人工核对仓库顶层 LICENSE、包清单与源码文件头，消除声明冲突")
+        missing_evidence.append("许可证包含受限条款（如禁止演绎 NoDerivatives 或组合 OR 限制），需明确商业/修改/分发场景后方可确认清权")
+        recommendations.append("补充商业使用与修改分发场景信息；如涉及受限用途须替换或另行取得书面授权")
+        return "needs_information", "medium", sorted(conditions_set), missing_evidence, recommendations
 
     # Low-score (< 85) without any high-confidence non-commercial conflict: keep high-confidence obligations, stay candidate_match
     if raw_score is not None and raw_score < 85.0:

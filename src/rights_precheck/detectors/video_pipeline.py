@@ -8,12 +8,14 @@ import os
 from pathlib import Path
 import re
 from typing import TYPE_CHECKING, Any
+import uuid
 
 from .. import __version__
 from ..inventory import sha256_file
 from ..models import ComponentRecord, make_asset_id
+from .audio_inspect import transcribe_audio_offline, whisper_capability_fingerprint
 from .base import AvailabilityResult, Detector, RunContext, WorkspaceDetectorResult
-from .cli_tool import ToolExecutionError, ToolMissingError, run_cli
+from .cli_tool import ToolExecutionError, ToolMissingError, find_executable, run_cli
 from .ffmpeg_utils import ffmpeg_component_record, ffprobe_media, inspect_ffmpeg_build
 
 if TYPE_CHECKING:
@@ -201,41 +203,104 @@ def _merge_sample_timestamps(
     return merged
 
 
-def _try_rapidocr_on_frame(frame_path: Path) -> tuple[list[dict[str, Any]], str | None]:
-    """Run RapidOCR if installed; returns list of OCR boxes with normalized text and confidence."""
-    for mod_name in ("rapidocr_onnxruntime", "rapidocr"):
+_RAPIDOCR_ENGINE_CACHE: dict[str, Any] = {}
+
+
+def _find_local_rapidocr_models() -> tuple[str | None, dict[str, str] | None, str | None]:
+    """Locate strictly local RapidOCR ONNX models (det + rec) without allowing any auto-download."""
+    custom_dir_raw = os.environ.get("RIGHTS_PRECHECK_RAPIDOCR_MODEL_DIR", "").strip()
+    search_dirs: list[Path] = []
+    if custom_dir_raw:
+        search_dirs.append(Path(custom_dir_raw).expanduser())
+
+    mod_obj = None
+    mod_name: str | None = None
+    try:
+        mod_obj = importlib.import_module("rapidocr_onnxruntime")
+        mod_name = "rapidocr_onnxruntime"
+        pkg_models = Path(mod_obj.__file__).parent / "models"
+        if pkg_models.is_dir():
+            search_dirs.append(pkg_models)
+    except Exception:
+        pass
+
+    for mdir in search_dirs:
+        if not mdir.is_dir():
+            continue
+        onnx_files = sorted(mdir.glob("*.onnx"))
+        det = next((f for f in onnx_files if "det" in f.name.lower()), None)
+        rec = next((f for f in onnx_files if "rec" in f.name.lower()), None)
+        cls_m = next((f for f in onnx_files if "cls" in f.name.lower()), None)
+        if det and rec and mod_name:
+            paths = {"det": str(det.resolve()), "rec": str(rec.resolve())}
+            if cls_m:
+                paths["cls"] = str(cls_m.resolve())
+            return mod_name, paths, None
+
+    if mod_name is None:
+        return None, None, "rapidocr_onnxruntime_not_installed"
+    return None, None, "rapidocr_local_onnx_models_missing"
+
+
+def _rapidocr_capability_fingerprint() -> dict[str, Any]:
+    mod_name, paths, reason = _find_local_rapidocr_models()
+    pkg_ver: str | None = None
+    if mod_name:
         try:
+            pkg_ver = importlib_metadata.version(mod_name.replace("_", "-"))
+        except importlib_metadata.PackageNotFoundError:
+            pkg_ver = "installed"
+    digest: str | None = None
+    if paths:
+        parts = []
+        for k in sorted(paths):
+            p = Path(paths[k])
+            try:
+                st = p.stat()
+                parts.append(f"{k}:{p.name}:{st.st_size}:{st.st_mtime_ns}")
+            except OSError:
+                parts.append(f"{k}:{p.name}:err")
+        digest = hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:16]
+    return {"ready": bool(mod_name and paths), "engine": mod_name, "version": pkg_ver, "models_digest": digest, "reason": reason}
+
+
+def _try_rapidocr_on_frame(frame_path: Path) -> tuple[list[dict[str, Any]], str | None]:
+    """Run RapidOCR strictly with verified local ONNX model paths (never triggers remote model downloads)."""
+    mod_name, paths, _reason = _find_local_rapidocr_models()
+    if not mod_name or not paths:
+        return [], None
+    cache_key = f"{mod_name}|{paths.get('det')}|{paths.get('rec')}|{paths.get('cls', '')}"
+    try:
+        engine = _RAPIDOCR_ENGINE_CACHE.get(cache_key)
+        if engine is None:
             mod = importlib.import_module(mod_name)
-            engine = mod.RapidOCR()
-            res = engine(str(frame_path))
-            # rapidocr_onnxruntime returns (result_list, elapse); rapidocr v2+ returns an object with .boxes/.txts/.scores
-            boxes_out: list[dict[str, Any]] = []
-            if isinstance(res, tuple) and isinstance(res[0], list):
-                for item in res[0]:
-                    if isinstance(item, (list, tuple)) and len(item) >= 3:
-                        poly, text, conf = item[0], str(item[1]), float(item[2])
-                        xs = [float(pt[0]) for pt in poly]
-                        ys = [float(pt[1]) for pt in poly]
-                        boxes_out.append({
-                            "text_raw": text,
-                            "text_norm": _normalize_text(text),
-                            "bbox": [min(xs), min(ys), max(xs), max(ys)],
-                            "ocr_conf": round(conf, 4),
-                        })
-            elif hasattr(res, "txts") and res.txts:
-                for poly, text, conf in zip(res.boxes or [], res.txts or [], res.scores or []):
+            kwargs: dict[str, Any] = {
+                "det_model_path": paths["det"],
+                "rec_model_path": paths["rec"],
+            }
+            if "cls" in paths:
+                kwargs["cls_model_path"] = paths["cls"]
+            else:
+                kwargs["use_cls"] = False
+            engine = mod.RapidOCR(**kwargs)
+            _RAPIDOCR_ENGINE_CACHE[cache_key] = engine
+        res = engine(str(frame_path))
+        boxes_out: list[dict[str, Any]] = []
+        if isinstance(res, tuple) and isinstance(res[0], list):
+            for item in res[0]:
+                if isinstance(item, (list, tuple)) and len(item) >= 3:
+                    poly, text, conf = item[0], str(item[1]), float(item[2])
                     xs = [float(pt[0]) for pt in poly]
                     ys = [float(pt[1]) for pt in poly]
                     boxes_out.append({
-                        "text_raw": str(text),
-                        "text_norm": _normalize_text(str(text)),
+                        "text_raw": text,
+                        "text_norm": _normalize_text(text),
                         "bbox": [min(xs), min(ys), max(xs), max(ys)],
-                        "ocr_conf": round(float(conf), 4),
+                        "ocr_conf": round(conf, 4),
                     })
-            return boxes_out, mod_name
-        except Exception:
-            continue
-    return [], None
+        return boxes_out, mod_name
+    except Exception:
+        return [], None
 
 
 def _cluster_ocr_styles(ocr_events: list[dict[str, Any]]) -> str | None:
@@ -264,17 +329,192 @@ def _cluster_ocr_styles(ocr_events: list[dict[str, Any]]) -> str | None:
         return None
 
 
+_VOLUME_MEAN_RE = re.compile(r"mean_volume:\s*(-?[0-9]+(?:\.[0-9]+)?)\s*dB", re.IGNORECASE)
+_VOLUME_MAX_RE = re.compile(r"max_volume:\s*(-?[0-9]+(?:\.[0-9]+)?)\s*dB", re.IGNORECASE)
+
+
+def _probe_audio_volume_db(ffmpeg_bin: str, audio_path: Path) -> tuple[float | None, float | None]:
+    """Measure mean/max volume (dB) via FFmpeg volumedetect (strictly file,pipe)."""
+    res = run_cli(
+        [
+            ffmpeg_bin, "-v", "info", "-protocol_whitelist", "file,pipe",
+            "-i", str(audio_path), "-af", "volumedetect", "-f", "null", "-",
+        ],
+        timeout_seconds=60.0,
+    )
+    combined = (res.stderr or "") + "\n" + (res.stdout or "")
+    m_mean = _VOLUME_MEAN_RE.search(combined)
+    m_max = _VOLUME_MAX_RE.search(combined)
+    mean_db = float(m_mean.group(1)) if m_mean else None
+    max_db = float(m_max.group(1)) if m_max else None
+    return mean_db, max_db
+
+
+def _unique_tmp(path: Path, suffix: str) -> Path:
+    return path.with_name(f"{path.stem}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp{suffix}")
+
+
+def _publish_content_addressed(tmp_path: Path, dest_dir: Path, prefix: str, suffix: str) -> tuple[Path, str]:
+    """Publish a staged file atomically under its full SHA-256 content hash so concurrent runs never overwrite."""
+    digest = sha256_file(tmp_path)
+    final_path = dest_dir / f"{prefix}_{digest[:16]}{suffix}"
+    tmp_path.replace(final_path)
+    return final_path, f"sha256:{digest}"
+
+
+def _run_ffmpeg_audio_filter(
+    ffmpeg_bin: str,
+    src_audio: Path,
+    dest_dir: Path,
+    prefix: str,
+    af_expr: str,
+    *,
+    sample_rate: int = 44100,
+    channels: int = 1,
+) -> tuple[Path | None, str | None]:
+    tmp_out = _unique_tmp(dest_dir / f"{prefix}.wav", ".wav")
+    res = run_cli(
+        [
+            ffmpeg_bin, "-y", "-v", "error", "-protocol_whitelist", "file,pipe",
+            "-i", str(src_audio),
+            "-vn", "-af", af_expr, "-ac", str(channels), "-ar", str(sample_rate),
+            str(tmp_out),
+        ],
+        timeout_seconds=180.0,
+    )
+    if (not res.timed_out) and res.returncode == 0 and tmp_out.is_file() and tmp_out.stat().st_size > 44:
+        return _publish_content_addressed(tmp_out, dest_dir, prefix, ".wav")
+    tmp_out.unlink(missing_ok=True)
+    return None, None
+
+
+def _find_local_demucs_repo() -> tuple[Path | None, str | None, str | None]:
+    """Require an explicit local Demucs --repo directory with complete model YAML + weights (zero torch.hub downloads)."""
+    repo_raw = os.environ.get("RIGHTS_PRECHECK_DEMUCS_REPO", "").strip()
+    if not repo_raw:
+        return None, None, "demucs_local_repo_not_configured"
+    repo_dir = Path(repo_raw).expanduser()
+    if not repo_dir.is_dir():
+        return None, None, "demucs_local_repo_missing"
+    yamls = sorted(repo_dir.glob("*.yaml"))
+    weights = sorted(list(repo_dir.glob("*.th")) + list(repo_dir.glob("*.pt")))
+    if not yamls or not weights:
+        return None, None, "demucs_local_repo_incomplete"
+    requested_model = os.environ.get("RIGHTS_PRECHECK_DEMUCS_MODEL", "").strip()
+    if requested_model:
+        if not (repo_dir / f"{requested_model}.yaml").is_file():
+            return None, None, f"demucs_model_yaml_missing:{requested_model}"
+        model_name = requested_model
+    else:
+        model_name = yamls[0].stem
+    return repo_dir.resolve(), model_name, None
+
+
+MAX_VIDEO_AUDIO_STREAMS = 8
+
+
+def _file_content_fingerprint(file_path: Path) -> str:
+    """Stream every byte of YAML/checkpoint files into SHA-256 so any modification invalidates cache."""
+    st = file_path.stat()
+    h = hashlib.sha256()
+    h.update(f"{file_path.name}:{st.st_size}:".encode("utf-8"))
+    with file_path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()[:16]
+
+
+def _demucs_capability_fingerprint(enabled: bool) -> dict[str, Any]:
+    if not enabled:
+        return {"enabled": False}
+    demucs_bin = find_executable(["demucs"], env_var="RIGHTS_PRECHECK_DEMUCS_BIN")
+    try:
+        pkg_ver = importlib_metadata.version("demucs")
+    except importlib_metadata.PackageNotFoundError:
+        pkg_ver = None
+    bin_digest: str | None = None
+    if demucs_bin:
+        try:
+            st = Path(demucs_bin).stat()
+            bin_digest = f"{Path(demucs_bin).name}:{st.st_size}:{st.st_mtime_ns}"
+        except OSError:
+            bin_digest = str(demucs_bin)
+
+    repo_dir, model_name, reason = _find_local_demucs_repo()
+    digest: str | None = None
+    if repo_dir is not None and model_name:
+        parts: list[str] = [str(repo_dir), model_name]
+        # Fingerprint selected YAML + all YAML/checkpoint file contents in the local repo
+        for f in sorted(repo_dir.iterdir()):
+            if f.is_file() and f.suffix.lower() in {".yaml", ".yml", ".th", ".pt", ".ckpt"}:
+                try:
+                    parts.append(f"{f.name}={_file_content_fingerprint(f)}")
+                except OSError:
+                    parts.append(f"{f.name}=err")
+        digest = hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:16]
+    return {
+        "enabled": True,
+        "ready": bool(demucs_bin and repo_dir and model_name),
+        "package_version": pkg_ver,
+        "binary_sig": bin_digest,
+        "model": model_name,
+        "repo_digest": digest,
+        "reason": reason if (repo_dir is None) else (None if demucs_bin else "demucs_not_installed"),
+    }
+
+
+def _try_offline_demucs_separation(
+    src_audio: Path,
+    out_dir: Path,
+) -> tuple[Path | None, Path | None, str | None]:
+    """Optional offline AI stem separation (Demucs) ONLY with an explicit local --repo; never downloads checkpoints."""
+    demucs_bin = find_executable(["demucs"], env_var="RIGHTS_PRECHECK_DEMUCS_BIN")
+    if not demucs_bin:
+        return None, None, "demucs_not_installed"
+    repo_dir, model_name, repo_err = _find_local_demucs_repo()
+    if not repo_dir or not model_name:
+        return None, None, repo_err or "demucs_local_repo_missing"
+    sub_env = dict(os.environ)
+    sub_env["HF_HUB_OFFLINE"] = "1"
+    demucs_out = out_dir / f"demucs_stems_{uuid.uuid4().hex[:8]}"
+    demucs_out.mkdir(parents=True, exist_ok=True)
+    res = run_cli(
+        [
+            demucs_bin,
+            "--repo", str(repo_dir),
+            "-n", model_name,
+            "--two-stems=vocals",
+            "-o", str(demucs_out),
+            str(src_audio),
+        ],
+        timeout_seconds=300.0,
+        env=sub_env,
+    )
+    if res.timed_out or res.returncode != 0:
+        return None, None, f"demucs_failed:{(res.stderr or res.stdout).strip()[:160]}"
+    vocals = next(demucs_out.rglob("vocals.wav"), None)
+    no_vocals = next(demucs_out.rglob("no_vocals.wav"), None)
+    if vocals and vocals.is_file() and no_vocals and no_vocals.is_file():
+        return vocals, no_vocals, None
+    return None, None, "demucs_stems_missing"
+
+
 class VideoPipelineDetector(Detector):
-    """FFmpeg/ffprobe video stream inventory, single-pass audio extraction, subtitle export, union sampling, and full-res representative frame extraction."""
+    """FFmpeg/ffprobe video stream inventory, denoised speech-vs-BGM audio isolation, subtitle export, union sampling, and full-res representative frame extraction."""
 
     def __init__(
         self,
         *,
         sample_interval_ms: int = 2000,
         max_representative_frames: int = 4,
+        enable_stem_separation: bool = False,
     ) -> None:
         self.sample_interval_ms = max(500, int(sample_interval_ms))
         self.max_representative_frames = max(1, int(max_representative_frames))
+        self.enable_stem_separation = bool(
+            enable_stem_separation
+            or os.environ.get("RIGHTS_PRECHECK_ENABLE_DEMUCS", "").strip().lower() in {"1", "true", "yes"}
+        )
         self._build_info_cache: dict[str, Any] | None = None
         super().__init__(
             detector_id="video_pipeline",
@@ -286,8 +526,13 @@ class VideoPipelineDetector(Detector):
             config={
                 "sample_interval_ms": self.sample_interval_ms,
                 "max_representative_frames": self.max_representative_frames,
+                "enable_stem_separation": self.enable_stem_separation,
+                "whisper_fingerprint": whisper_capability_fingerprint(),
+                "rapidocr_fingerprint": _rapidocr_capability_fingerprint(),
+                "demucs_fingerprint": _demucs_capability_fingerprint(self.enable_stem_separation),
+                "max_video_audio_streams": MAX_VIDEO_AUDIO_STREAMS,
             },
-            rules_version="video-pipeline-2026-12-v2",
+            rules_version="video-pipeline-2026-12-v6",
         )
 
     def _get_build_info(self) -> dict[str, Any]:
@@ -330,6 +575,17 @@ class VideoPipelineDetector(Detector):
         ]
         if build_info.get("ffmpeg_path"):
             records.append(ffmpeg_component_record(build_info))
+        if self.enable_stem_separation:
+            records.append(ComponentRecord(
+                name="demucs-optional-stem-separator",
+                version="external-offline",
+                role="model",
+                code_license="MIT",
+                asset_license="Unclear/Research-restricted pretrained weights (verify before commercial distribution)",
+                source_url="https://github.com/adefossez/demucs",
+                commercial_status="review_required",
+                notes="仅在显式开启 --enable-stem-separation 时离线调用；默认使用纯 FFmpeg 免费降噪与声道频段隔离",
+            ))
         for pkg, lic in (("pysubs2", "MIT"), ("scenedetect", "BSD-3-Clause"), ("scikit-learn", "BSD-3-Clause")):
             try:
                 ver = importlib_metadata.version(pkg)
@@ -346,7 +602,7 @@ class VideoPipelineDetector(Detector):
         out_png: Path,
     ) -> bool:
         pts_sec = f"{max(0, pts_ms) / 1000.0:.3f}"
-        tmp_png = out_png.with_name(f"{out_png.stem}.{os.getpid()}.tmp.png")
+        tmp_png = _unique_tmp(out_png, ".png")
         attempts = (
             [
                 ffmpeg_bin, "-y", "-v", "error", "-protocol_whitelist", "file,pipe",
@@ -441,10 +697,10 @@ class VideoPipelineDetector(Detector):
                 else False
             )
 
-            video_slug = asset.content_id.split(":", 1)[1][:16]
-            video_derived_dir = derived_base / video_slug
+            full_video_hash = asset.content_id.split(":", 1)[1] if ":" in asset.content_id else asset.content_id
+            video_derived_dir = derived_base / full_video_hash
             video_derived_dir.mkdir(parents=True, exist_ok=True)
-            video_work_dir = run_ctx.work_dir / video_slug
+            video_work_dir = run_ctx.work_dir / full_video_hash[:16]
             video_work_dir.mkdir(parents=True, exist_ok=True)
 
             timeline_events: list[dict[str, Any]] = []
@@ -452,57 +708,342 @@ class VideoPipelineDetector(Detector):
             extracted_audio_refs: list[str] = []
             extracted_subtitle_refs: list[str] = []
             extracted_frame_refs: list[str] = []
+            audio_isolations: list[dict[str, Any]] = []
             tool_versions: dict[str, str] = {"ffmpeg": str(build_info.get("version"))}
 
-            # 1. Single-pass primary audio track extraction -> flows to audio_inspect
-            if audio_streams:
-                a_stream = audio_streams[0]
+            # 1. Process ALL audio streams independently (up to safety cap) with denoised narration-speech vs song/BGM isolation
+            if len(audio_streams) > MAX_VIDEO_AUDIO_STREAMS:
+                video_warnings.append({
+                    "code": "audio_streams_truncated",
+                    "detector": self.detector_id,
+                    "path": asset.path,
+                    "message": f"视频包含 {len(audio_streams)} 条音频流，超过单视频安全处理上限 {MAX_VIDEO_AUDIO_STREAMS}，超限音频流未纳入检测",
+                })
+
+            for a_stream in audio_streams[:MAX_VIDEO_AUDIO_STREAMS]:
                 a_idx = int(a_stream.get("index", 0))
-                audio_out = video_derived_dir / f"audio_stream_{a_idx}.wav"
-                tmp_audio = audio_out.with_name(f"{audio_out.stem}.{os.getpid()}.tmp.wav")
+                orig_channels = int(a_stream.get("channels") or 1)
+                extract_ac = "2" if orig_channels >= 2 else "1"
+                tmp_audio = _unique_tmp(video_derived_dir / f"audio_stream_{a_idx}.wav", ".wav")
                 a_res = run_cli(
                     [
                         ffmpeg_bin, "-y", "-v", "error", "-protocol_whitelist", "file,pipe",
                         "-i", str(item.absolute_path),
-                        "-map", f"0:{a_idx}", "-vn", "-ac", "2", "-ar", "44100", str(tmp_audio),
+                        "-map", f"0:{a_idx}", "-vn", "-ac", extract_ac, "-ar", "44100", str(tmp_audio),
                     ],
                     timeout_seconds=180.0,
                 )
                 if a_res.timed_out or a_res.returncode != 0 or not tmp_audio.is_file():
                     tmp_audio.unlink(missing_ok=True)
-                    raise ToolExecutionError(f"ffmpeg audio extraction failed: {(a_res.stderr or a_res.stdout)[:300]}")
-                tmp_audio.replace(audio_out)
-                if audio_out.is_file():
-                    a_cid = "sha256:" + sha256_file(audio_out)
-                    a_container = f"stream:audio:{a_idx}"
-                    a_path = f"{asset.path}#{a_container}"
-                    a_asset_id = make_asset_id(a_path, a_container, a_cid)
-                    extracted_audio_refs.append(a_asset_id)
-                    derived_assets.append({
-                        "asset_id": a_asset_id,
-                        "content_id": a_cid,
-                        "kind": "audio",
-                        "path": a_path,
-                        "source_path": asset.path,
-                        "container_path": a_container,
-                        "parent_asset_id": asset.asset_id,
-                        "location": {"start_ms": 0, "end_ms": duration_ms},
-                        "mime": "audio/wav",
-                        "size": audio_out.stat().st_size,
-                        "metadata": {
-                            "local_extracted_path": str(audio_out),
+                    failed_asset_ids.append(asset.asset_id)
+                    video_errors.append({
+                        "code": "audio_extract_failed",
+                        "path": f"{asset.path}#stream:audio:{a_idx}",
+                        "message": f"ffmpeg audio extraction failed for stream {a_idx}: {(a_res.stderr or a_res.stdout)[:240]}",
+                        "retryable": True,
+                    })
+                    continue
+                audio_out, orig_audio_cid = _publish_content_addressed(
+                    tmp_audio, video_derived_dir, f"audio_stream_{a_idx}", ".wav"
+                )
+
+                narration_out: Path | None = None
+                narration_cid: str | None = None
+                bgm_out: Path | None = None
+                bgm_cid: str | None = None
+                separation_method = "none"
+                isolation_notes: list[str] = []
+                side_mean_db: float | None = None
+                side_max_db: float | None = None
+                mid_mean_db: float | None = None
+
+                # Optional AI stem separation (Demucs) ONLY with explicit local --repo (never downloads checkpoints)
+                demucs_used = False
+                if self.enable_stem_separation:
+                    d_vocals, d_no_vocals, d_err = _try_offline_demucs_separation(audio_out, video_work_dir)
+                    if d_vocals and d_no_vocals:
+                        narration_out, narration_cid = _run_ffmpeg_audio_filter(
+                            ffmpeg_bin, d_vocals, video_derived_dir, f"narration_speech_stream_{a_idx}",
+                            "highpass=f=100,lowpass=f=3600,afftdn=nf=-25",
+                            sample_rate=16000, channels=1,
+                        )
+                        bgm_out, bgm_cid = _run_ffmpeg_audio_filter(
+                            ffmpeg_bin, d_no_vocals, video_derived_dir, f"music_bgm_stream_{a_idx}",
+                            "afftdn=nf=-28",
+                            sample_rate=44100, channels=2,
+                        )
+                        if narration_out and bgm_out:
+                            demucs_used = True
+                            separation_method = "demucs_offline_two_stems+ffmpeg_afftdn"
+                            tool_versions["audio_isolation"] = "demucs+ffmpeg-afftdn"
+                            isolation_notes.append(f"[stream:{a_idx}] 使用本地离线 Demucs 深度人声/伴奏分离 + FFmpeg 降噪")
+                    elif d_err:
+                        isolation_notes.append(f"[stream:{a_idx}] 可选 Demucs 未启用/失败（{d_err}），已自动回退至免费内置 FFmpeg 声道频段隔离")
+
+                # Default free zero-extra-dep FFmpeg denoising & speech/BGM isolation
+                if not demucs_used:
+                    nar_af = (
+                        "pan=mono|c0=0.5*c0+0.5*c1,highpass=f=100,lowpass=f=3600,afftdn=nf=-25"
+                        if orig_channels >= 2
+                        else "highpass=f=100,lowpass=f=3600,afftdn=nf=-25"
+                    )
+                    narration_out, narration_cid = _run_ffmpeg_audio_filter(
+                        ffmpeg_bin, audio_out, video_derived_dir, f"narration_speech_stream_{a_idx}",
+                        nar_af, sample_rate=16000, channels=1,
+                    )
+                    mid_mean_db, _ = _probe_audio_volume_db(ffmpeg_bin, narration_out) if narration_out else (None, None)
+
+                    if orig_channels >= 2:
+                        side_path, side_cid = _run_ffmpeg_audio_filter(
+                            ffmpeg_bin, audio_out, video_derived_dir, f"music_bgm_side_stream_{a_idx}",
+                            "pan=mono|c0=0.5*c0-0.5*c1,afftdn=nf=-28",
+                            sample_rate=44100, channels=1,
+                        )
+                        if side_path and side_cid:
+                            side_mean_db, side_max_db = _probe_audio_volume_db(ffmpeg_bin, side_path)
+                            if side_max_db is not None and side_max_db > -55.0:
+                                bgm_out, bgm_cid = side_path, side_cid
+                                separation_method = "ffmpeg_ms_stereo_phase_isolation"
+                                tool_versions["audio_isolation"] = "ffmpeg-ms-phase+afftdn"
+                                isolation_notes.append(
+                                    f"[stream:{a_idx}] 立体声 M/S 声道隔离成功：中置解说人声轨（100-3600Hz + afftdn 降噪）与侧声道歌曲/BGM 伴奏轨已分离（Side max={side_max_db:.1f}dB）"
+                                )
+                            else:
+                                # Pseudo-stereo (L == R): side cancel yields silence, fall back cleanly
+                                bgm_out, bgm_cid = _run_ffmpeg_audio_filter(
+                                    ffmpeg_bin, audio_out, video_derived_dir, f"music_bgm_band_stream_{a_idx}",
+                                    "afftdn=nf=-28,equalizer=f=1000:t=q:w=1.2:g=-6",
+                                    sample_rate=44100, channels=1,
+                                )
+                                separation_method = "ffmpeg_pseudo_stereo_band_fallback"
+                                tool_versions["audio_isolation"] = "ffmpeg-band-denoise"
+                                isolation_notes.append(
+                                    f"[stream:{a_idx}] 原视频为伪立体声（左右声道一致，Side 声道无明显配乐能量），已自动回退至降噪+人声频段衰减监测轨；若需高精度人声/音乐分离，建议配置本地 Demucs 仓库"
+                                )
+                    else:
+                        bgm_out, bgm_cid = _run_ffmpeg_audio_filter(
+                            ffmpeg_bin, audio_out, video_derived_dir, f"music_bgm_band_stream_{a_idx}",
+                            "afftdn=nf=-28,equalizer=f=1000:t=q:w=1.2:g=-6",
+                            sample_rate=44100, channels=1,
+                        )
+                        separation_method = "ffmpeg_mono_denoise_band_isolation"
+                        tool_versions["audio_isolation"] = "ffmpeg-band-denoise"
+                        isolation_notes.append(
+                            f"[stream:{a_idx}] 原视频为单声道音轨，已执行 FFmpeg 降噪与频段分流（解说 100-3600Hz / BGM 全频带人声衰减）；单声道纯滤波存在混叠残留，关键商用视频建议人工复核或配置本地 Demucs"
+                        )
+
+                    if not (narration_out and bgm_out):
+                        separation_method = "fallback_unseparated_mixed"
+                        isolation_notes.append(f"[stream:{a_idx}] 音频隔离滤镜未能完整产出双轨，已回退使用原始混音音轨")
+
+                # Always dispatch original mixed recording so full-recording Chromaprint & centered singing are never lost!
+                orig_container = f"stream:audio:{a_idx}"
+                orig_path = f"{asset.path}#{orig_container}"
+                orig_asset_id = make_asset_id(orig_path, orig_container, orig_audio_cid)
+                extracted_audio_refs.append(orig_asset_id)
+                derived_assets.append({
+                    "asset_id": orig_asset_id,
+                    "content_id": orig_audio_cid,
+                    "kind": "audio",
+                    "path": orig_path,
+                    "source_path": asset.path,
+                    "container_path": orig_container,
+                    "parent_asset_id": asset.asset_id,
+                    "location": {"start_ms": 0, "end_ms": duration_ms},
+                    "mime": "audio/wav",
+                    "size": audio_out.stat().st_size,
+                    "metadata": {
+                        "local_extracted_path": str(audio_out),
+                        "stream_index": a_idx,
+                        "codec_orig": a_stream.get("codec_name"),
+                        "time_base": a_stream.get("time_base"),
+                        "audio_role": "mixed_original",
+                        "derived_from_video": True,
+                        "separation_method": separation_method,
+                        "original_channels": orig_channels,
+                    },
+                    "extraction": {
+                        "tool": "ffmpeg",
+                        "version": str(build_info.get("version")),
+                        "parameters": {"single_pass": True, "stream_index": a_idx, "audio_role": "mixed_original"},
+                        "warnings": [],
+                    },
+                    "coverage": "out_of_scope",
+                })
+
+                narration_asr_status = "not_attempted"
+                narration_asr_truncated = False
+                narration_asr_covered_end_ms: int | None = None
+                narration_transcript_dispatched = False
+
+                # Register supplementary isolated tracks (narration_speech + music_bgm)
+                if separation_method != "fallback_unseparated_mixed" and narration_out and narration_cid and bgm_out and bgm_cid:
+                    nar_asr = transcribe_audio_offline(narration_out)
+                    raw_asr_status = str(nar_asr.get("status") or "unknown")
+                    narration_asr_truncated = bool(nar_asr.get("truncated"))
+                    narration_asr_covered_end_ms = nar_asr.get("covered_end_ms")
+                    nar_segments = nar_asr.get("segments") if raw_asr_status in {"ok", "ok_truncated"} else []
+                    if raw_asr_status == "ok" and not nar_segments:
+                        narration_asr_status = "empty_speech"
+                    else:
+                        narration_asr_status = raw_asr_status
+
+                    if nar_segments:
+                        tmp_nar_txt = _unique_tmp(video_derived_dir / f"narration_transcript_stream_{a_idx}.txt", ".txt")
+                        tmp_nar_txt.write_text(
+                            "\n".join(str(seg.get("text", "")).strip() for seg in nar_segments if seg.get("text")),
+                            encoding="utf-8",
+                        )
+                        nar_txt_out, nt_cid = _publish_content_addressed(
+                            tmp_nar_txt, video_derived_dir, f"narration_transcript_stream_{a_idx}", ".txt"
+                        )
+                        nt_container = f"stream:narration_transcript:{a_idx}"
+                        nt_path = f"{asset.path}#{nt_container}"
+                        nt_asset_id = make_asset_id(nt_path, nt_container, nt_cid)
+                        extracted_subtitle_refs.append(nt_asset_id)
+                        narration_transcript_dispatched = True
+                        tool_versions["narration_asr"] = f"faster-whisper@{nar_asr.get('model_id')}"
+                        transcript_end_ms = (
+                            int(narration_asr_covered_end_ms)
+                            if (narration_asr_truncated and isinstance(narration_asr_covered_end_ms, int))
+                            else duration_ms
+                        )
+                        if narration_asr_truncated:
+                            video_warnings.append({
+                                "code": "narration_transcript_truncated",
+                                "detector": self.detector_id,
+                                "path": nt_path,
+                                "message": f"音轨 {a_idx} 解说转写达到分段上限，仅覆盖 0ms-{transcript_end_ms}ms，后续解说词未纳入文章查重",
+                            })
+                        derived_assets.append({
+                            "asset_id": nt_asset_id,
+                            "content_id": nt_cid,
+                            "kind": "text",
+                            "path": nt_path,
+                            "source_path": asset.path,
+                            "container_path": nt_container,
+                            "parent_asset_id": asset.asset_id,
+                            "location": {"start_ms": 0, "end_ms": transcript_end_ms},
+                            "mime": "text/plain",
+                            "size": nar_txt_out.stat().st_size,
+                            "metadata": {
+                                "local_extracted_path": str(nar_txt_out),
+                                "stream_index": a_idx,
+                                "source_role": "narration_speech_transcript",
+                                "segment_count": len(nar_segments),
+                                "truncated": narration_asr_truncated,
+                                "covered_end_ms": narration_asr_covered_end_ms,
+                            },
+                            "extraction": {
+                                "tool": "ffmpeg+faster-whisper-offline",
+                                "version": str(nar_asr.get("model_id") or "local"),
+                                "parameters": {"separation_method": separation_method, "stream_index": a_idx},
+                                "warnings": (
+                                    [f"truncated_at_{transcript_end_ms}ms"] if narration_asr_truncated else []
+                                ),
+                            },
+                            "coverage": "out_of_scope",
+                        })
+                        for seg in nar_segments:
+                            timeline_events.append({
+                                "event_id": f"nar_{a_idx}_{seg['index']}",
+                                "asset_id": asset.asset_id,
+                                "source": "narration_asr",
+                                "stream_id": a_idx,
+                                "scene_id": None,
+                                "start_ms": seg["start_ms"],
+                                "end_ms": seg["end_ms"],
+                                "pts_ms": seg["start_ms"],
+                                "text_raw": seg["text"],
+                                "text_norm": _normalize_text(seg["text"]),
+                                "bbox_norm": None,
+                                "ocr_conf": None,
+                                "style_cluster_id": None,
+                                "frame_refs": [],
+                                "audio_match_refs": [],
+                                "tool_versions": tool_versions,
+                            })
+                    else:
+                        video_warnings.append({
+                            "code": "narration_transcript_not_dispatched",
+                            "detector": self.detector_id,
+                            "path": f"{asset.path}#stream:audio:{a_idx}",
+                            "message": f"音轨 {a_idx} 解说人声轨未生成可派发的转写文本（ASR 状态：{narration_asr_status}），下游文章查重未覆盖解说词",
+                        })
+
+                    for role_name, track_file, t_cid, track_tag in (
+                        ("narration_speech", narration_out, narration_cid, f"stream:audio:{a_idx}:narration_speech"),
+                        ("music_bgm", bgm_out, bgm_cid, f"stream:audio:{a_idx}:music_bgm"),
+                    ):
+                        t_path = f"{asset.path}#{track_tag}"
+                        t_asset_id = make_asset_id(t_path, track_tag, t_cid)
+                        extracted_audio_refs.append(t_asset_id)
+                        track_meta: dict[str, Any] = {
+                            "local_extracted_path": str(track_file),
                             "stream_index": a_idx,
                             "codec_orig": a_stream.get("codec_name"),
                             "time_base": a_stream.get("time_base"),
-                        },
-                        "extraction": {
-                            "tool": "ffmpeg",
-                            "version": str(build_info.get("version")),
-                            "parameters": {"single_pass": True, "stream_index": a_idx},
-                            "warnings": [],
-                        },
-                        "coverage": "out_of_scope",
+                            "audio_role": role_name,
+                            "derived_from_video": True,
+                            "separation_method": separation_method,
+                            "noise_reduced": True,
+                            "original_channels": orig_channels,
+                        }
+                        if role_name == "narration_speech":
+                            track_meta["narration_asr_status"] = narration_asr_status
+                            track_meta["narration_asr_truncated"] = narration_asr_truncated
+                            track_meta["narration_asr_covered_end_ms"] = narration_asr_covered_end_ms
+                            track_meta["narration_transcript_dispatched"] = narration_transcript_dispatched
+                            if nar_segments:
+                                track_meta["pre_extracted_transcript"] = nar_segments
+                        derived_assets.append({
+                            "asset_id": t_asset_id,
+                            "content_id": t_cid,
+                            "kind": "audio",
+                            "path": t_path,
+                            "source_path": asset.path,
+                            "container_path": track_tag,
+                            "parent_asset_id": asset.asset_id,
+                            "location": {"start_ms": 0, "end_ms": duration_ms},
+                            "mime": "audio/wav",
+                            "size": track_file.stat().st_size,
+                            "metadata": track_meta,
+                            "extraction": {
+                                "tool": "ffmpeg",
+                                "version": str(build_info.get("version")),
+                                "parameters": {
+                                    "stream_index": a_idx,
+                                    "audio_role": role_name,
+                                    "separation_method": separation_method,
+                                },
+                                "warnings": isolation_notes if role_name == "music_bgm" else [],
+                            },
+                            "coverage": "out_of_scope",
+                        })
+                else:
+                    video_warnings.append({
+                        "code": "narration_transcript_not_dispatched",
+                        "detector": self.detector_id,
+                        "path": f"{asset.path}#stream:audio:{a_idx}",
+                        "message": f"音轨 {a_idx} 音频隔离失败并回退原始混音，未生成解说转写文本",
                     })
+
+                audio_isolations.append({
+                    "stream_index": a_idx,
+                    "original_channels": orig_channels,
+                    "separation_method": separation_method,
+                    "mid_mean_db": mid_mean_db,
+                    "side_mean_db": side_mean_db,
+                    "side_max_db": side_max_db,
+                    "narration_asr_status": narration_asr_status,
+                    "narration_asr_truncated": narration_asr_truncated,
+                    "narration_asr_covered_end_ms": narration_asr_covered_end_ms,
+                    "narration_transcript_dispatched": narration_transcript_dispatched,
+                    "notes": isolation_notes,
+                    "original_mixed_path": str(audio_out),
+                })
+
+            audio_isolation_info = audio_isolations[0] if audio_isolations else {}
 
             # 2. Export & parse text subtitle streams; flag bitmap subtitles for OCR path
             for sub in subtitle_streams:
@@ -512,8 +1053,7 @@ class VideoPipelineDetector(Detector):
                     bitmap_subtitle_streams.append({"stream_index": s_idx, "codec": codec})
                     continue
                 if codec in TEXT_SUBTITLE_CODECS or not codec:
-                    srt_out = video_derived_dir / f"subtitle_stream_{s_idx}.srt"
-                    tmp_srt = srt_out.with_name(f"{srt_out.stem}.{os.getpid()}.tmp.srt")
+                    tmp_srt = _unique_tmp(video_derived_dir / f"subtitle_stream_{s_idx}.srt", ".srt")
                     s_res = run_cli(
                         [
                             ffmpeg_bin, "-y", "-v", "error", "-protocol_whitelist", "file,pipe",
@@ -533,14 +1073,17 @@ class VideoPipelineDetector(Detector):
                             "retryable": True,
                         })
                         continue
-                    tmp_srt.replace(srt_out)
+                    srt_out, _srt_cid = _publish_content_addressed(
+                        tmp_srt, video_derived_dir, f"subtitle_stream_{s_idx}", ".srt"
+                    )
                     if srt_out.is_file() and srt_out.stat().st_size > 0:
                         events, sub_tool, sub_ver = parse_subtitle_file(srt_out)
                         tool_versions["subtitle_parser"] = f"{sub_tool}@{sub_ver}"
-                        plain_txt = video_derived_dir / f"subtitle_stream_{s_idx}.txt"
-                        plain_txt.write_text("\n".join(ev["text_norm"] for ev in events), encoding="utf-8")
-
-                        t_cid = "sha256:" + sha256_file(plain_txt)
+                        tmp_txt = _unique_tmp(video_derived_dir / f"subtitle_stream_{s_idx}.txt", ".txt")
+                        tmp_txt.write_text("\n".join(ev["text_norm"] for ev in events), encoding="utf-8")
+                        plain_txt, t_cid = _publish_content_addressed(
+                            tmp_txt, video_derived_dir, f"subtitle_stream_{s_idx}", ".txt"
+                        )
                         t_container = f"stream:subtitle:{s_idx}"
                         t_path = f"{asset.path}#{t_container}"
                         t_asset_id = make_asset_id(t_path, t_container, t_cid)
@@ -669,10 +1212,11 @@ class VideoPipelineDetector(Detector):
 
             for f_idx, pick in enumerate(chosen_pts):
                 pts_ms = int(pick["pts_ms"])
-                frame_out = video_derived_dir / f"frame_{f_idx:02d}_{pts_ms}ms.png"
-                # Always regenerate atomically from original video so tampered derived frames can never be re-accepted
-                extracted_ok = self._extract_full_res_frame(ffmpeg_bin, item.absolute_path, pts_ms, frame_out)
-                if not extracted_ok or not frame_out.is_file():
+                staged_frame = _unique_tmp(video_work_dir / f"frame_{f_idx:02d}_{pts_ms}ms.png", ".png")
+                # Always regenerate atomically from original video and publish by content SHA-256
+                extracted_ok = self._extract_full_res_frame(ffmpeg_bin, item.absolute_path, pts_ms, staged_frame)
+                if not extracted_ok or not staged_frame.is_file():
+                    staged_frame.unlink(missing_ok=True)
                     failed_asset_ids.append(asset.asset_id)
                     video_errors.append({
                         "code": "frame_extract_failed",
@@ -681,8 +1225,10 @@ class VideoPipelineDetector(Detector):
                         "retryable": True,
                     })
                     continue
+                frame_out, f_cid = _publish_content_addressed(
+                    staged_frame, video_derived_dir, f"frame_{f_idx:02d}_{pts_ms}ms", ".png"
+                )
                 if frame_out.is_file():
-                    f_cid = "sha256:" + sha256_file(frame_out)
                     f_container = f"frame:pts_{pts_ms}ms"
                     f_path = f"{asset.path}#{f_container}"
                     f_asset_id = make_asset_id(f_path, f_container, f_cid)
@@ -745,17 +1291,31 @@ class VideoPipelineDetector(Detector):
                 "extracted_audio_refs": extracted_audio_refs,
                 "extracted_subtitle_refs": extracted_subtitle_refs,
                 "extracted_frame_refs": extracted_frame_refs,
+                "audio_isolation": audio_isolation_info,
+                "audio_isolations": audio_isolations,
                 "tool_versions": tool_versions,
                 "timeline_events": timeline_events[:500],
             })
 
             missing_notes = [
-                f"视频已拆解为 {len(extracted_audio_refs)} 条音轨、{len(extracted_subtitle_refs)} 条文本字幕、{len(extracted_frame_refs)} 张原分辨率代表帧，请结合下游跨模态发现与授权台账复核"
+                f"视频已拆解为 {len(extracted_audio_refs)} 条音频流/隔离轨、{len(extracted_subtitle_refs)} 条字幕/解说文本、{len(extracted_frame_refs)} 张原分辨率代表帧，请结合下游跨模态发现与授权台账复核"
             ]
+            for iso in audio_isolations:
+                for n in iso.get("notes") or []:
+                    missing_notes.append(str(n))
+                if not iso.get("narration_transcript_dispatched"):
+                    missing_notes.append(
+                        f"音轨 {iso.get('stream_index')} 解说人声轨未派发转写文本（narration_asr_status={iso.get('narration_asr_status', 'unknown')}），请人工核验解说词版权"
+                    )
+                elif iso.get("narration_asr_truncated"):
+                    missing_notes.append(
+                        f"音轨 {iso.get('stream_index')} 解说转写达到分段上限（仅覆盖至 {iso.get('narration_asr_covered_end_ms')}ms），后续解说内容请人工复核"
+                    )
             if bitmap_subtitle_streams:
                 missing_notes.append(f"检测到 {len(bitmap_subtitle_streams)} 条位图字幕流（PGS/VobSub），需要 OCR 路径复核")
             if not ocr_engine_used:
-                missing_notes.append("未安装 RapidOCR，本次未对视频烧录花字/画面文字执行 OCR 检测")
+                _ocr_eng, _ocr_paths, ocr_miss_reason = _find_local_rapidocr_models()
+                missing_notes.append(f"未执行本地离线 RapidOCR（原因：{ocr_miss_reason or 'unavailable'}），未对画面烧录文字进行 OCR 识别")
 
             findings_by_asset.setdefault(asset.asset_id, []).append({
                 "method": "video_cross_media_dispatch",
@@ -770,6 +1330,9 @@ class VideoPipelineDetector(Detector):
                     "derived_audio_count": len(extracted_audio_refs),
                     "derived_subtitle_count": len(extracted_subtitle_refs),
                     "derived_frame_count": len(extracted_frame_refs),
+                    "audio_isolation_method": audio_isolation_info.get("separation_method"),
+                    "audio_isolation": audio_isolation_info,
+                    "audio_isolations": audio_isolations,
                     "timeline_event_count": len(timeline_events),
                     "ocr_enabled": bool(ocr_engine_used),
                     "tool_versions": tool_versions,
@@ -777,13 +1340,14 @@ class VideoPipelineDetector(Detector):
                 "coverage": {
                     "database": "ffmpeg-cross-media-timeline",
                     "limitations": [
-                        "视频流水线通过抽音轨、导字幕与按 PTS 重取全分辨率代表帧复用下游检测器，不修改原视频或擦除烧录文字",
+                        "视频流水线通过抽音轨与降噪/解说-BGM隔离、导字幕与按 PTS 重取全分辨率代表帧复用下游检测器，不修改原视频或擦除烧录文字",
+                        "FFmpeg 声道/频段隔离为免费离线启发式分离，对单声道混音或居中演唱歌曲可能存在残留；需更高分离度可按需启用独立审核后的离线 Demucs",
                         "视觉样式聚类仅表示画面样式接近，不等同于字体鉴定或版权认定",
                     ],
                 },
                 "missing_evidence": missing_notes,
                 "recommendations": [
-                    "结合下方派生音轨（audio_inspect）、字幕文本（article_*）与原分辨率代表帧（image_inspect）逐项核对素材来源与授权凭证"
+                    "结合下方派生解说轨/解说文本（article_* 查重）、隔离歌曲/BGM 轨（audio_inspect 歌词查歌与视频同步商业授权）及代表帧（image_inspect）逐项核对授权凭证"
                 ],
             })
 

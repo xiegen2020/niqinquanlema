@@ -755,7 +755,7 @@ class ArticleInspectionDetector(Detector):
             scope="workspace",
             requires_network=False,
             context_sensitive=False,
-            rules_version="article-rules-2026-12",
+            rules_version="article-rules-2026-12-v2",
         )
 
     def check_available(self) -> AvailabilityResult:
@@ -977,6 +977,7 @@ class ArticleInspectionDetector(Detector):
                         "license_conflict": has_conflict,
                         "extractor_tool": extracted.extractor_tool,
                         "metadata_tool": extracted.metadata_tool,
+                        "salient_sentences": salient[:5],
                     },
                     "coverage": {
                         "database": extracted.metadata_tool,
@@ -1003,6 +1004,7 @@ class ArticleInspectionDetector(Detector):
                         "calibrated_confidence": None,
                         "authors": extracted.authors,
                         "citation_status": "attribution_without_license" if extracted.authors else "no_declaration_found",
+                        "salient_sentences": salient[:5],
                     },
                     "missing_evidence": ["文章未发现明确的开放许可声明（如 CC 协议或版权授权说明）"],
                     "recommendations": ["确认文章为原创、已获书面授权或补充明确的来源链接与许可协议"],
@@ -1024,6 +1026,7 @@ class ArticleInspectionDetector(Detector):
                     "evidence": {
                         "citation_status": "quote_without_source_link",
                         "unlinked_quotes": [q["text"][:160] for q in unlinked_quotes[:5]],
+                        "salient_sentences": salient[:5],
                     },
                     "missing_evidence": [f"发现 {len(unlinked_quotes)} 处较长引文块未附带明确的出处链接（cite/URL）"],
                     "recommendations": ["为每处引用补充原文标题、作者、来源 URL 与引用范围说明"],
@@ -1036,6 +1039,7 @@ class ArticleInspectionDetector(Detector):
                     "_skip_policy": True,
                     "evidence": {
                         "citation_status": "attribution_without_link",
+                        "salient_sentences": salient[:5],
                     },
                     "missing_evidence": ["正文包含转载或来源提示，但未发现指向原文的可追溯 URL 链接"],
                     "recommendations": ["补充原文链接并确认已取得原权利人转载授权"],

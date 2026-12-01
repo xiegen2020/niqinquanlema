@@ -1,0 +1,2156 @@
+from __future__ import annotations
+
+from copy import deepcopy
+import html
+import json
+from pathlib import Path
+import re
+from typing import TYPE_CHECKING, Any
+import xml.etree.ElementTree as ET
+
+from .. import __version__
+from ..ledger import RightsLedger, ledger_covers_usage, summarize_ledger_record
+from ..models import ComponentRecord, UsageContext
+from .base import AvailabilityResult, Detector, RunContext, WorkspaceDetectorResult
+from .policy import (
+    classify_license_expression,
+    evaluate_conjunctive_usage_restrictions,
+    evaluate_expression_usage_restrictions,
+    expression_requires_no_derivatives,
+)
+
+if TYPE_CHECKING:
+    from ..inventory import InventoryItem
+
+MAX_ICON_SCAN_BYTES = 1024 * 1024  # 1 MiB safety bound per source/SVG file
+
+CODE_SCAN_EXTENSIONS = {
+    ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts",
+    ".vue", ".svelte", ".html", ".htm", ".xhtml",
+    ".css", ".scss", ".sass", ".less",
+    ".ets", ".dart", ".py", ".xml",
+}
+
+MANIFEST_FILENAMES = {
+    "package.json",
+    "oh-package.json5",
+    "pubspec.yaml",
+    "build.gradle",
+    "build.gradle.kts",
+    "pyproject.toml",
+}
+
+# Built-in zero-cost offline registry of icon libraries
+# tier: "permissive" | "attribution_or_mixed" | "brand_trademark" | "commercial_paid" | "aggregator"
+ICON_PACKAGE_REGISTRY: dict[str, dict[str, Any]] = {
+    "lucide": {"label": "Lucide Icons", "license": "ISC", "tier": "permissive"},
+    "lucide-react": {"label": "Lucide React", "license": "ISC", "tier": "permissive"},
+    "lucide-vue-next": {"label": "Lucide Vue", "license": "ISC", "tier": "permissive"},
+    "lucide-svelte": {"label": "Lucide Svelte", "license": "ISC", "tier": "permissive"},
+    "lucide-solid": {"label": "Lucide Solid", "license": "ISC", "tier": "permissive"},
+    "@heroicons/react": {"label": "Heroicons React", "license": "MIT", "tier": "permissive"},
+    "@heroicons/vue": {"label": "Heroicons Vue", "license": "MIT", "tier": "permissive"},
+    "@tabler/icons": {"label": "Tabler Icons", "license": "MIT", "tier": "permissive"},
+    "@tabler/icons-react": {"label": "Tabler Icons React", "license": "MIT", "tier": "permissive"},
+    "@tabler/icons-vue": {"label": "Tabler Icons Vue", "license": "MIT", "tier": "permissive"},
+    "@phosphor-icons/react": {"label": "Phosphor Icons React", "license": "MIT", "tier": "permissive"},
+    "@phosphor-icons/vue": {"label": "Phosphor Icons Vue", "license": "MIT", "tier": "permissive"},
+    "phosphor-react": {"label": "Phosphor Icons React", "license": "MIT", "tier": "permissive"},
+    "remixicon": {"label": "Remix Icon", "license": "Apache-2.0", "tier": "permissive"},
+    "@icon-park/react": {"label": "ByteDance IconPark React", "license": "Apache-2.0", "tier": "permissive"},
+    "@icon-park/vue": {"label": "ByteDance IconPark Vue", "license": "Apache-2.0", "tier": "permissive"},
+    "@icon-park/vue-next": {"label": "ByteDance IconPark Vue3", "license": "Apache-2.0", "tier": "permissive"},
+    "@icon-park/svg": {"label": "ByteDance IconPark SVG", "license": "Apache-2.0", "tier": "permissive"},
+    "@ant-design/icons": {"label": "Ant Design Icons", "license": "MIT", "tier": "permissive"},
+    "@ant-design/icons-vue": {"label": "Ant Design Icons Vue", "license": "MIT", "tier": "permissive"},
+    "@element-plus/icons-vue": {"label": "Element Plus Icons", "license": "MIT", "tier": "permissive"},
+    "bootstrap-icons": {"label": "Bootstrap Icons", "license": "MIT", "tier": "permissive"},
+    "@mui/icons-material": {"label": "MUI Material Icons", "license": "Apache-2.0", "tier": "permissive"},
+    "@mdi/js": {"label": "Material Design Icons (@mdi/js)", "license": "Apache-2.0", "tier": "permissive"},
+    "@mdi/font": {"label": "Material Design Icons Font", "license": "Pictogrammers-Free / Apache-2.0", "tier": "attribution_or_mixed"},
+    "feather-icons": {"label": "Feather Icons", "license": "MIT", "tier": "permissive"},
+    "ionicons": {"label": "Ionicons", "license": "MIT", "tier": "permissive"},
+    "boxicons": {"label": "Boxicons", "license": "MIT / CC-BY-4.0 (Icons)", "tier": "attribution_or_mixed"},
+    "react-icons": {
+        "label": "react-icons (多套图标库聚合包)",
+        "license": "MIT (wrapper) + per-collection licenses",
+        "tier": "aggregator",
+        "note": "react-icons 包装器为 MIT，但不同子路径图标集各自独立许可（如 fa=CC-BY-4.0，si=CC0+商标权），须按实际 import 子路径核对",
+    },
+    "@iconify/react": {"label": "Iconify React (多集合加载器)", "license": "MIT (runtime) + per-collection licenses", "tier": "aggregator"},
+    "@iconify/vue": {"label": "Iconify Vue (多集合加载器)", "license": "MIT (runtime) + per-collection licenses", "tier": "aggregator"},
+    "@iconify/svelte": {"label": "Iconify Svelte (多集合加载器)", "license": "MIT (runtime) + per-collection licenses", "tier": "aggregator"},
+    "@iconify/json": {"label": "Iconify JSON Collections", "license": "Mixed per collection", "tier": "aggregator"},
+    "@fortawesome/fontawesome-free": {
+        "label": "Font Awesome Free",
+        "license": "CC-BY-4.0 (Icons) AND OFL-1.1 (Fonts) AND MIT (Code)",
+        "tier": "attribution_or_mixed",
+        "note": "Font Awesome Free 图标采用 CC-BY-4.0，商用须保留署名与许可声明",
+    },
+    "@fortawesome/free-solid-svg-icons": {
+        "label": "Font Awesome Free Solid",
+        "license": "CC-BY-4.0 (Icons) AND MIT (Code)",
+        "tier": "attribution_or_mixed",
+        "note": "图标采用 CC-BY-4.0，商业使用须保留版权署名",
+    },
+    "@fortawesome/free-regular-svg-icons": {
+        "label": "Font Awesome Free Regular",
+        "license": "CC-BY-4.0 (Icons) AND MIT (Code)",
+        "tier": "attribution_or_mixed",
+        "note": "图标采用 CC-BY-4.0，商业使用须保留版权署名",
+    },
+    "@fortawesome/free-brands-svg-icons": {
+        "label": "Font Awesome Free Brands",
+        "license": "CC-BY-4.0 (Icons) + Third-Party Trademarks",
+        "tier": "brand_trademark",
+        "note": "包含第三方品牌 Logo，除 CC-BY-4.0 署名外，还须遵守各品牌商标使用规范",
+    },
+    "simple-icons": {
+        "label": "Simple Icons (第三方品牌 SVG 集合)",
+        "license": "CC0-1.0 (SVG) + Third-Party Trademarks",
+        "tier": "brand_trademark",
+        "note": "图形虽为 CC0-1.0，但所有品牌标志均受各自权利人注册商标专用权保护，不得产生官方背书或混淆性商业使用",
+    },
+    "fontawesome-pro": {
+        "label": "Font Awesome Pro (商业付费库)",
+        "license": "Font Awesome Pro Commercial License",
+        "tier": "commercial_paid",
+        "note": "商业付费图标库，须持有有效商业席位订阅并在授权台账归档凭证",
+    },
+    "@fortawesome/fontawesome-pro": {
+        "label": "Font Awesome Pro (商业付费库)",
+        "license": "Font Awesome Pro Commercial License",
+        "tier": "commercial_paid",
+        "note": "商业付费图标库，须持有有效商业席位订阅并在授权台账归档凭证",
+    },
+}
+
+COMMERCIAL_PACKAGE_PREFIXES: tuple[tuple[str, dict[str, Any]], ...] = (
+    (
+        "@fortawesome/pro-",
+        {
+            "label": "Font Awesome Pro SVG Pack (商业付费库)",
+            "license": "Font Awesome Pro Commercial License",
+            "tier": "commercial_paid",
+            "note": "Font Awesome Pro 付费包，无有效商业席位授权严禁用于商业发布或对外分发",
+        },
+    ),
+    (
+        "@fortawesome/sharp-",
+        {
+            "label": "Font Awesome Sharp Pro Pack (商业付费库)",
+            "license": "Font Awesome Pro Commercial License",
+            "tier": "commercial_paid",
+            "note": "Font Awesome Sharp 属于 Pro 商业付费图标集，须核验商业席位凭证",
+        },
+    ),
+)
+
+REACT_ICONS_SUBPACKS: dict[str, dict[str, Any]] = {
+    "lu": {"label": "react-icons/lu (Lucide)", "license": "ISC", "tier": "permissive"},
+    "hi": {"label": "react-icons/hi (Heroicons)", "license": "MIT", "tier": "permissive"},
+    "hi2": {"label": "react-icons/hi2 (Heroicons v2)", "license": "MIT", "tier": "permissive"},
+    "tb": {"label": "react-icons/tb (Tabler)", "license": "MIT", "tier": "permissive"},
+    "ri": {"label": "react-icons/ri (Remix Icon)", "license": "Apache-2.0", "tier": "permissive"},
+    "md": {"label": "react-icons/md (Material Design)", "license": "Apache-2.0", "tier": "permissive"},
+    "bs": {"label": "react-icons/bs (Bootstrap Icons)", "license": "MIT", "tier": "permissive"},
+    "fi": {"label": "react-icons/fi (Feather)", "license": "MIT", "tier": "permissive"},
+    "ai": {"label": "react-icons/ai (Ant Design)", "license": "MIT", "tier": "permissive"},
+    "pi": {"label": "react-icons/pi (Phosphor)", "license": "MIT", "tier": "permissive"},
+    "io": {"label": "react-icons/io (Ionicons)", "license": "MIT", "tier": "permissive"},
+    "io5": {"label": "react-icons/io5 (Ionicons v5)", "license": "MIT", "tier": "permissive"},
+    "fa": {"label": "react-icons/fa (Font Awesome 5 Free)", "license": "CC-BY-4.0", "tier": "attribution_or_mixed"},
+    "fa6": {"label": "react-icons/fa6 (Font Awesome 6 Free)", "license": "CC-BY-4.0", "tier": "attribution_or_mixed"},
+    "bi": {"label": "react-icons/bi (Boxicons)", "license": "CC-BY-4.0", "tier": "attribution_or_mixed"},
+    "si": {"label": "react-icons/si (Simple Icons 品牌图标)", "license": "CC0-1.0 + Third-Party Trademarks", "tier": "brand_trademark"},
+}
+
+ICONIFY_COLLECTION_REGISTRY: dict[str, dict[str, Any]] = {
+    "lucide": {"label": "Iconify lucide", "license": "ISC", "tier": "permissive"},
+    "heroicons": {"label": "Iconify heroicons", "license": "MIT", "tier": "permissive"},
+    "tabler": {"label": "Iconify tabler", "license": "MIT", "tier": "permissive"},
+    "ri": {"label": "Iconify remix-icon", "license": "Apache-2.0", "tier": "permissive"},
+    "ph": {"label": "Iconify phosphor", "license": "MIT", "tier": "permissive"},
+    "ep": {"label": "Iconify element-plus", "license": "MIT", "tier": "permissive"},
+    "ant-design": {"label": "Iconify ant-design", "license": "MIT", "tier": "permissive"},
+    "mdi": {"label": "Iconify Material Design Icons", "license": "Apache-2.0", "tier": "permissive"},
+    "material-symbols": {"label": "Iconify Material Symbols", "license": "Apache-2.0", "tier": "permissive"},
+    "ic": {"label": "Iconify Google Material Icons", "license": "Apache-2.0", "tier": "permissive"},
+    "bi": {"label": "Iconify Bootstrap Icons", "license": "MIT", "tier": "permissive"},
+    "icon-park": {"label": "Iconify IconPark", "license": "Apache-2.0", "tier": "permissive"},
+    "icon-park-outline": {"label": "Iconify IconPark Outline", "license": "Apache-2.0", "tier": "permissive"},
+    "fa6-solid": {"label": "Iconify Font Awesome 6 Solid", "license": "CC-BY-4.0", "tier": "attribution_or_mixed"},
+    "fa6-regular": {"label": "Iconify Font Awesome 6 Regular", "license": "CC-BY-4.0", "tier": "attribution_or_mixed"},
+    "fa-solid": {"label": "Iconify Font Awesome 5 Solid", "license": "CC-BY-4.0", "tier": "attribution_or_mixed"},
+    "fa6-brands": {"label": "Iconify Font Awesome 6 Brands", "license": "CC-BY-4.0 + Trademarks", "tier": "brand_trademark"},
+    "fa-brands": {"label": "Iconify Font Awesome 5 Brands", "license": "CC-BY-4.0 + Trademarks", "tier": "brand_trademark"},
+    "simple-icons": {"label": "Iconify Simple Icons", "license": "CC0-1.0 + Trademarks", "tier": "brand_trademark"},
+    "logos": {"label": "Iconify SVG Logos", "license": "CC0-1.0 + Trademarks", "tier": "brand_trademark"},
+    "cib": {"label": "Iconify CoreUI Brands", "license": "CC0-1.0 + Trademarks", "tier": "brand_trademark"},
+    "bxl": {"label": "Iconify Boxicons Logos", "license": "CC-BY-4.0 + Trademarks", "tier": "brand_trademark"},
+}
+
+BRAND_TRADEMARK_KEYWORDS: frozenset[str] = frozenset({
+    "wechat", "weixin", "alipay", "taobao", "tmall", "douyin", "tiktok",
+    "weibo", "bilibili", "xiaohongshu", "baidu", "jd", "qq", "dingtalk", "feishu",
+    "apple", "google", "github", "gitlab", "microsoft", "windows", "android",
+    "openai", "chatgpt", "claude", "anthropic", "meta", "facebook", "instagram",
+    "twitter", "youtube", "linkedin", "whatsapp", "telegram", "discord", "slack",
+    "figma", "adobe", "visa", "mastercard", "paypal", "stripe", "amazon", "aws",
+    "huawei", "harmonyos", "xiaomi", "bytedance", "tencent", "alibaba",
+})
+
+# Regexes for static icon references in code / HTML / CSS
+ALICDN_ICONFONT_RE = re.compile(
+    r"(?:https?:)?//at\.alicdn\.com/t/(?:c/)?font_[A-Za-z0-9_]+\.[A-Za-z0-9]+|iconfont\.cn",
+    re.IGNORECASE,
+)
+FA_KIT_CDN_RE = re.compile(
+    r"(?:https?:)?//(?:kit|use)\.fontawesome\.com/[^\s\"'<>)]+",
+    re.IGNORECASE,
+)
+FLATICON_CDN_RE = re.compile(
+    r"(?:https?:)?//(?:cdn-icons-png\.|www\.)?flaticon\.com/[^\s\"'<>)]+",
+    re.IGNORECASE,
+)
+NOUN_PROJECT_RE = re.compile(
+    r"(?:https?:)?//(?:static\.|www\.)?thenounproject\.com/[^\s\"'<>)]+",
+    re.IGNORECASE,
+)
+GOOGLE_MATERIAL_CDN_RE = re.compile(
+    r"(?:https?:)?//fonts\.googleapis\.com/(?:icon|css2?\?[^\s\"'<>)]*Material\+(?:Icons|Symbols))[^\s\"'<>)]*",
+    re.IGNORECASE,
+)
+IMPORT_FROM_RE = re.compile(
+    r"""(?:import\s+(?:[\s\S]{0,160}?\s+from\s+)?|require\s*\(\s*)["']([^"'\n]+)["']""",
+)
+# Match ONLY complete static Iconify attributes (single/multiline braced JSX strings, static template literals, or quoted props).
+# Rejects dynamic expressions like icon={"custom:foo" + suffix}, multiline JS concat, or template interpolations `${...}`.
+ICONIFY_BRACED_RE = re.compile(
+    r"""\bicon\s*=\s*\{\s*(?:(["'])([a-z0-9][a-z0-9-]{0,24}):([a-z0-9][a-z0-9_-]{0,60})\1|`([a-z0-9][a-z0-9-]{0,24}):([a-z0-9][a-z0-9_-]{0,60})`)\s*\}""",
+    re.IGNORECASE,
+)
+ICONIFY_QUOTED_RE = re.compile(
+    r"""(?:\bicon\s*([:=])\s*|Icon\s+icon(=))(?:(["'])([a-z0-9][a-z0-9-]{0,24}):([a-z0-9][a-z0-9_-]{0,60})\3|`([a-z0-9][a-z0-9-]{0,24}):([a-z0-9][a-z0-9_-]{0,60})`)""",
+    re.IGNORECASE,
+)
+_URI_SCHEME_EXCLUSIONS: frozenset[str] = frozenset({
+    # Standard IANA web, network, messaging, media, and document URI schemes
+    "http", "https", "ftp", "ftps", "sftp", "tftp", "file", "data", "blob",
+    "mailto", "tel", "sms", "smsto", "mms", "mmsto", "fax", "callto",
+    "geo", "maps", "webcal", "webcals", "caldav", "carddav", "dav",
+    "ws", "wss", "rtsp", "rtsps", "rtspu", "rtmp", "rtmps", "rtp",
+    "sip", "sips", "xmpp", "irc", "ircs", "irc6", "news", "nntp",
+    "imap", "imaps", "pop", "pops", "smtp", "smtps", "ldap", "ldaps",
+    "dns", "dhcp", "snmp", "stun", "stuns", "turn", "turns",
+    "ssh", "telnet", "vnc", "rdp", "smb", "nfs", "afp", "rsync",
+    "git", "svn", "hg", "cvs", "ed2k", "magnet", "torrent", "ipfs", "ipns",
+    "urn", "uri", "url", "uuid", "oid", "doi", "isbn", "issn", "tag", "cid", "mid",
+    "about", "javascript", "vbscript", "view-source", "chrome", "chrome-extension",
+    "edge", "moz-extension", "safari-extension", "vscode", "vscode-insiders",
+    "feed", "finger", "gopher", "dict", "whois", "ipp", "ipps", "h323", "aaa", "aaas",
+    # Payment & cryptocurrency URI schemes
+    "bitcoin", "bitcoincash", "ethereum", "litecoin", "dogecoin", "monero",
+    "solana", "lightning", "payto", "upi",
+    # Cloud, storage, database, and message broker URI schemes
+    "s3", "gs", "gcs", "az", "abfs", "abfss", "wasb", "wasbs", "hdfs", "dbfs",
+    "jdbc", "odbc", "mongodb", "postgres", "postgresql",
+    "mysql", "mariadb", "sqlite", "redis", "rediss", "memcached",
+    "amqp", "amqps", "mqtt", "mqtts", "kafka", "nats", "pulsar",
+    # App deep-link schemes
+    "weixin", "wechat", "alipays", "alipay", "taobao", "tmall", "snssdk",
+    "intent", "android-app", "market", "itms", "itms-apps", "itms-services",
+    "facetime", "facetime-audio", "skype", "zoommtg", "zoomus", "msteams",
+    "slack", "discord", "tg", "telegram", "whatsapp", "signal", "viber", "line",
+    "matrix", "nostr", "acct", "coap", "coaps",
+    "spotify", "steam", "epic", "figma", "notion", "obsidian", "raycast",
+})
+
+
+_JS_LINE_TERMINATORS: frozenset[str] = frozenset("\r\n\u2028\u2029")
+_JS_WHITESPACE: frozenset[str] = frozenset(" \t\v\f\r\n\u00a0\u2028\u2029\ufeff")
+_JS_EXPR_START_KEYWORDS: frozenset[str] = frozenset({
+    "return", "yield", "await", "throw", "case", "default", "else", "do",
+    "of", "in", "typeof", "void", "delete", "new", "export",
+})
+_HTML_VOID_TAGS: frozenset[str] = frozenset({
+    "area", "base", "br", "col", "embed", "hr", "img", "input", "link",
+    "meta", "param", "source", "track", "wbr",
+})
+_HTML_RAW_TEXT_TAGS: frozenset[str] = frozenset({"style", "textarea", "title", "xmp"})
+_JS_CONTROL_PAREN_KEYWORDS: frozenset[str] = frozenset({"if", "while", "for", "with"})
+# HTML5 tokenizer closes </script> on whitespace, '/', or '>' immediately after '</script'
+_SCRIPT_END_RE = re.compile(r"</script(?=$|[\t\n\f\r />])[^>]*>", re.IGNORECASE)
+_TAG_OPEN_RE = re.compile(r"<([A-Za-z][A-Za-z0-9_.:-]*)(?=[\s/>]|$)")
+_TS_GENERIC_EXTENDS_RE = re.compile(r"<\s*[A-Za-z_][A-Za-z0-9_]*\s+extends\b")
+_ATTR_NAME_RE = re.compile(r"[A-Za-z_@:$][A-Za-z0-9_.:-]*")
+# HTML5 tokenizer §13.2.5.38: unquoted attribute values run until whitespace or '>' (stop before '/>' for self-closing tags)
+_HTML_UNQUOTED_ATTR_RE = re.compile(r"(?:[^\s>/]|/(?!>))+")
+_JS_IDENT_RE = re.compile(r"[A-Za-z_$][A-Za-z0-9_$]*")
+_STATIC_ICONIFY_BODY_RE = re.compile(r"^([a-z0-9][a-z0-9-]{0,24}):([a-z0-9][a-z0-9_-]{0,60})$", re.IGNORECASE)
+
+
+def _skip_ws_and_comments(text: str, i: int, *, allow_html_comments: bool = True) -> tuple[int, bool]:
+    """Advance past JS/JSX whitespace and comments (//, /*...*/, and Annex B classic-script <!-- / -->)."""
+    n = len(text)
+    crossed_newline = False
+    at_line_start = i == 0 or text[i - 1] in _JS_LINE_TERMINATORS
+    while i < n:
+        ch = text[i]
+        if ch in _JS_WHITESPACE:
+            if ch in _JS_LINE_TERMINATORS:
+                crossed_newline = True
+                at_line_start = True
+            i += 1
+            continue
+        if (
+            text.startswith("//", i)
+            or (allow_html_comments and text.startswith("<!--", i))
+            or (allow_html_comments and at_line_start and text.startswith("-->", i))
+        ):
+            step = 4 if text.startswith("<!--", i) else (3 if text.startswith("-->", i) else 2)
+            j = i + step
+            while j < n and text[j] not in _JS_LINE_TERMINATORS:
+                j += 1
+            if j >= n:
+                return n, crossed_newline
+            crossed_newline = True
+            at_line_start = True
+            if text[j] == "\r" and j + 1 < n and text[j + 1] == "\n":
+                i = j + 2
+            else:
+                i = j + 1
+            continue
+        if text.startswith("/*", i):
+            close = text.find("*/", i + 2)
+            if close == -1:
+                return n, crossed_newline
+            if any(lt in text[i:close] for lt in _JS_LINE_TERMINATORS):
+                crossed_newline = True
+                at_line_start = True
+            i = close + 2
+            continue
+        break
+    return i, crossed_newline
+
+
+def _skip_regex_literal(text: str, i: int) -> int:
+    """Skip a JS regular-expression literal /pattern/flags starting at i."""
+    n = len(text)
+    j = i + 1
+    in_class = False
+    while j < n:
+        ch = text[j]
+        if ch == "\\" and j + 1 < n:
+            if text[j + 1] in _JS_LINE_TERMINATORS:
+                return i + 1
+            j += 2
+            continue
+        if ch in _JS_LINE_TERMINATORS:
+            return i + 1
+        if ch == "[":
+            in_class = True
+        elif ch == "]" and in_class:
+            in_class = False
+        elif ch == "/" and not in_class:
+            j += 1
+            while j < n and text[j].isalpha():
+                j += 1
+            return j
+        j += 1
+    return i + 1
+
+
+def _read_quoted_literal(text: str, i: int, *, allow_multiline: bool = False) -> tuple[str | None, int]:
+    """Read a single/double-quoted string (multiline-capable for HTML/JSX attributes) or static template literal."""
+    n = len(text)
+    if i >= n or text[i] not in ('"', "'", "`"):
+        return None, i
+    quote = text[i]
+    j = i + 1
+    chars: list[str] = []
+    while j < n:
+        ch = text[j]
+        if not allow_multiline and ch == "\\" and j + 1 < n:
+            chars.append(text[j + 1])
+            j += 2
+            continue
+        if quote == "`" and text.startswith("${", j):
+            # Dynamic template interpolation: NOT a static literal!
+            return None, i
+        if ch == quote:
+            return "".join(chars), j + 1
+        if quote != "`" and not allow_multiline and ch in _JS_LINE_TERMINATORS:
+            return None, j
+        chars.append(ch)
+        j += 1
+    return None, n
+
+
+def _parse_static_iconify_literal(text: str, i: int, *, allow_multiline: bool = False) -> tuple[str, str, int] | None:
+    """Parse a static quoted/backtick Iconify ID literal at i -> (prefix, icon_name, end_pos) or None."""
+    val, end_pos = _read_quoted_literal(text, i, allow_multiline=allow_multiline)
+    if val is None:
+        return None
+    m = _STATIC_ICONIFY_BODY_RE.fullmatch(val)
+    if not m:
+        return None
+    return m.group(1).lower(), m.group(2).lower(), end_pos
+
+
+def _is_static_js_terminator(text: str, end_pos: int) -> bool:
+    """Pure JS/TS expression terminator check: rejects +, ., ?, <, >, ==, ||, &&, ??, /, [, (, etc."""
+    j, crossed_nl = _skip_ws_and_comments(text, end_pos, allow_html_comments=True)
+    if j >= len(text):
+        return True
+    rest = text[j:]
+    if rest.startswith((
+        "+", ".", "?", "||", "&&", "??", "===", "!==", "==", "!=",
+        "<=", ">=", "<", ">", "[", "(", "`", "*", "/", "%", "^", "~", "|", "&", "-",
+    )):
+        return False
+    if re.match(r"^(?:in|instanceof)\b", rest):
+        return False
+    if rest[0] in ",;})]":
+        return True
+    if crossed_nl and re.match(r"^(?:[A-Za-z_$]|</?)", rest):
+        return True
+    return False
+
+
+def _is_static_iconify_terminator(
+    raw_text: str,
+    end_pos: int,
+    op: str,
+    *,
+    is_backtick: bool,
+    match_start: int | None = None,
+) -> bool:
+    """Compatibility helper delegating JS expression boundary checks to _is_static_js_terminator."""
+    _ = (op, is_backtick, match_start)
+    return _is_static_js_terminator(raw_text, end_pos)
+
+
+def _collect_static_iconify_references(raw_text: str, *, is_markup_root: bool = False) -> list[tuple[int, str, str, str]]:
+    """Forward lexical JS/JSX/HTML scanner handling comments (incl. Annex B), regexes (incl. after if/while/for), raw-text <style>/<script>, multiline attrs, and template ${...}."""
+    results: list[tuple[int, str, str, str]] = []
+    n = len(raw_text)
+    i = 0
+
+    def _new_js_frame(mode_name: str, **extra: Any) -> dict[str, Any]:
+        return {
+            "mode": mode_name,
+            "prev": "expr_start",
+            "last_ident": "",
+            "after_dot": False,
+            "paren_stack": [],
+            **extra,
+        }
+
+    stack: list[dict[str, Any]] = [
+        {"mode": "jsx_children", "root": True} if is_markup_root else _new_js_frame("js")
+    ]
+    js_modes = {"js", "js_brace", "tpl_brace"}
+
+    def _skip_tag_ws(pos: int) -> int:
+        # In HTML markup, tags NEVER have JS // or /* comments (unquoted href=//cdn... or data=/* are valid HTML5 values!)
+        if is_markup_root:
+            while pos < n and raw_text[pos] in _JS_WHITESPACE:
+                pos += 1
+            return pos
+        next_pos, _ = _skip_ws_and_comments(raw_text, pos, allow_html_comments=False)
+        return next_pos
+
+    while i < n:
+        frame = stack[-1]
+        mode = frame["mode"]
+
+        if mode == "raw_text":
+            end_re = frame["end_re"]
+            m_end = end_re.search(raw_text, i)
+            stack.pop()
+            i = m_end.end() if m_end else n
+            continue
+
+        if mode == "template_body":
+            ch = raw_text[i]
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == "`":
+                stack.pop()
+                i += 1
+                if stack and stack[-1]["mode"] in js_modes:
+                    stack[-1]["prev"] = "value"
+                    stack[-1]["last_ident"] = ""
+                continue
+            if raw_text.startswith("${", i):
+                stack.append(_new_js_frame("tpl_brace", depth=1))
+                i += 2
+                continue
+            i += 1
+            continue
+
+        if mode == "open_tag":
+            i = _skip_tag_ws(i)
+            if i >= n:
+                break
+            if raw_text.startswith("/>", i):
+                stack.pop()
+                i += 2
+                if stack and stack[-1]["mode"] in js_modes:
+                    stack[-1]["prev"] = "value"
+                    stack[-1]["last_ident"] = ""
+                continue
+            if raw_text[i] == ">":
+                tag_name = str(frame.get("tag") or "").lower()
+                stack.pop()
+                i += 1
+                if tag_name == "script":
+                    # Establish HTML5 </script> boundary BEFORE scanning JS contents (handles // comment </script>!)
+                    m_end = _SCRIPT_END_RE.search(raw_text, i)
+                    script_end = m_end.start() if m_end else n
+                    if script_end > i:
+                        for sub_pos, sub_p, sub_n, sub_sn in _collect_static_iconify_references(
+                            raw_text[i:script_end], is_markup_root=False
+                        ):
+                            results.append((i + sub_pos, sub_p, sub_n, sub_sn))
+                    i = m_end.end() if m_end else n
+                elif tag_name in _HTML_RAW_TEXT_TAGS:
+                    stack.append({
+                        "mode": "raw_text",
+                        "end_re": re.compile(rf"</{re.escape(tag_name)}(?=$|[\t\n\f\r />])[^>]*>", re.IGNORECASE),
+                    })
+                elif tag_name not in _HTML_VOID_TAGS:
+                    stack.append({"mode": "jsx_children", "tag": tag_name, "root": False})
+                elif stack and stack[-1]["mode"] in js_modes:
+                    stack[-1]["prev"] = "value"
+                    stack[-1]["last_ident"] = ""
+                continue
+            if raw_text[i] == "{":
+                stack.append(_new_js_frame("js_brace", depth=1))
+                i += 1
+                continue
+            m_attr = _ATTR_NAME_RE.match(raw_text, i)
+            if m_attr:
+                attr_start = i
+                attr_name = m_attr.group(0).lower()
+                i = m_attr.end()
+                j = _skip_tag_ws(i)
+                if j < n and raw_text[j] == "=":
+                    v_pos = _skip_tag_ws(j + 1)
+                    if v_pos >= n:
+                        i = n
+                        break
+                    if attr_name == "icon":
+                        if raw_text[v_pos] in ('"', "'"):
+                            parsed = _parse_static_iconify_literal(raw_text, v_pos, allow_multiline=True)
+                            if parsed is not None:
+                                p, name, lit_end = parsed
+                                results.append((attr_start, p, name, raw_text[attr_start:lit_end]))
+                                i = lit_end
+                            else:
+                                _, i = _read_quoted_literal(raw_text, v_pos, allow_multiline=True)
+                            continue
+                        if raw_text[v_pos] == "{":
+                            inner_pos, _ = _skip_ws_and_comments(raw_text, v_pos + 1, allow_html_comments=True)
+                            parsed = _parse_static_iconify_literal(raw_text, inner_pos)
+                            if parsed is not None:
+                                p, name, lit_end = parsed
+                                after_lit, _ = _skip_ws_and_comments(raw_text, lit_end, allow_html_comments=True)
+                                if after_lit < n and raw_text[after_lit] == "}":
+                                    results.append((attr_start, p, name, raw_text[attr_start : after_lit + 1]))
+                                    i = after_lit + 1
+                                    continue
+                            stack.append(_new_js_frame("js_brace", depth=1))
+                            i = v_pos + 1
+                            continue
+                        # Valid HTML5 unquoted attribute value (e.g. <iconify-icon icon=mdi:home>)
+                        m_unq = _HTML_UNQUOTED_ATTR_RE.match(raw_text, v_pos)
+                        if m_unq:
+                            m_body = _STATIC_ICONIFY_BODY_RE.fullmatch(m_unq.group(0))
+                            if m_body:
+                                results.append((
+                                    attr_start,
+                                    m_body.group(1).lower(),
+                                    m_body.group(2).lower(),
+                                    raw_text[attr_start : m_unq.end()],
+                                ))
+                            i = m_unq.end()
+                            continue
+                    # Non-icon attribute value (multiline-safe for HTML/JSX quotes and HTML5 unquoted values!)
+                    if raw_text[v_pos] in ('"', "'"):
+                        _, i = _read_quoted_literal(raw_text, v_pos, allow_multiline=True)
+                        continue
+                    if raw_text[v_pos] == "{":
+                        stack.append(_new_js_frame("js_brace", depth=1))
+                        i = v_pos + 1
+                        continue
+                    m_unq_other = _HTML_UNQUOTED_ATTR_RE.match(raw_text, v_pos)
+                    if m_unq_other:
+                        i = m_unq_other.end()
+                        continue
+                    i = v_pos
+                else:
+                    i = j
+                continue
+            i += 1
+            continue
+
+        if mode == "jsx_children":
+            if raw_text.startswith("<!--", i):
+                end_c = raw_text.find("-->", i + 4)
+                i = n if end_c == -1 else end_c + 3
+                continue
+            if raw_text.startswith("</>", i):
+                i += 3
+                if not frame.get("root") and len(stack) > 1:
+                    stack.pop()
+                    if stack[-1]["mode"] in js_modes:
+                        stack[-1]["prev"] = "value"
+                        stack[-1]["last_ident"] = ""
+                continue
+            if raw_text.startswith("</", i):
+                gt = raw_text.find(">", i + 2)
+                i = n if gt == -1 else gt + 1
+                if not frame.get("root") and len(stack) > 1:
+                    stack.pop()
+                    if stack[-1]["mode"] in js_modes:
+                        stack[-1]["prev"] = "value"
+                        stack[-1]["last_ident"] = ""
+                continue
+            if raw_text.startswith("<>", i):
+                stack.append({"mode": "jsx_children", "tag": "", "root": False})
+                i += 2
+                continue
+            if raw_text[i] == "<":
+                m_tag = _TAG_OPEN_RE.match(raw_text, i)
+                if m_tag:
+                    stack.append({"mode": "open_tag", "tag": m_tag.group(1)})
+                    i = m_tag.end()
+                    continue
+                i += 1
+                continue
+            if raw_text[i] == "{" and not is_markup_root:
+                stack.append(_new_js_frame("js_brace", depth=1))
+                i += 1
+                continue
+            i += 1
+            continue
+
+        # JS / TS / js_brace / tpl_brace mode
+        new_i, _ = _skip_ws_and_comments(raw_text, i, allow_html_comments=True)
+        if new_i != i:
+            i = new_i
+            continue
+
+        ch = raw_text[i]
+        if ch in ('"', "'"):
+            _, i = _read_quoted_literal(raw_text, i)
+            frame["prev"] = "value"
+            frame["last_ident"] = ""
+            frame["after_dot"] = False
+            continue
+        if ch == "`":
+            stack.append({"mode": "template_body"})
+            frame["last_ident"] = ""
+            frame["after_dot"] = False
+            i += 1
+            continue
+        if ch == "/" and frame.get("prev") == "expr_start" and not raw_text.startswith(("//", "/*"), i):
+            next_re = _skip_regex_literal(raw_text, i)
+            if next_re > i + 1:
+                i = next_re
+                frame["prev"] = "value"
+                frame["last_ident"] = ""
+                frame["after_dot"] = False
+                continue
+        if ch == "{":
+            if mode in {"js_brace", "tpl_brace"}:
+                frame["depth"] += 1
+            frame["prev"] = "expr_start"
+            frame["last_ident"] = ""
+            frame["after_dot"] = False
+            i += 1
+            continue
+        if ch == "}":
+            if mode in {"js_brace", "tpl_brace"}:
+                frame["depth"] -= 1
+                if frame["depth"] == 0:
+                    stack.pop()
+                    i += 1
+                    continue
+            frame["prev"] = "expr_start"
+            frame["last_ident"] = ""
+            frame["after_dot"] = False
+            i += 1
+            continue
+
+        if ch == "<" and frame.get("prev") == "expr_start":
+            if raw_text.startswith("<>", i):
+                stack.append({"mode": "jsx_children", "tag": "", "root": False})
+                frame["last_ident"] = ""
+                frame["after_dot"] = False
+                i += 2
+                continue
+            m_tag = _TAG_OPEN_RE.match(raw_text, i)
+            if m_tag and not _TS_GENERIC_EXTENDS_RE.match(raw_text, i):
+                stack.append({"mode": "open_tag", "tag": m_tag.group(1)})
+                frame["last_ident"] = ""
+                frame["after_dot"] = False
+                i = m_tag.end()
+                continue
+
+        m_id = _JS_IDENT_RE.match(raw_text, i)
+        if m_id:
+            ident_start = i
+            ident = m_id.group(0)
+            i = m_id.end()
+            was_after_dot = bool(frame.get("after_dot"))
+            frame["after_dot"] = False
+            if ident.lower() == "icon":
+                op_pos, _ = _skip_ws_and_comments(raw_text, i, allow_html_comments=True)
+                if op_pos < n and (
+                    raw_text[op_pos] == ":"
+                    or (raw_text[op_pos] == "=" and not raw_text.startswith(("==", "=>"), op_pos))
+                ):
+                    val_pos, _ = _skip_ws_and_comments(raw_text, op_pos + 1, allow_html_comments=True)
+                    parsed = _parse_static_iconify_literal(raw_text, val_pos)
+                    if parsed is not None:
+                        p, name, lit_end = parsed
+                        if _is_static_js_terminator(raw_text, lit_end):
+                            results.append((ident_start, p, name, raw_text[ident_start:lit_end]))
+                        i = lit_end
+                        frame["prev"] = "value"
+                        frame["last_ident"] = ""
+                        continue
+            # Member names after '.' or '?.' (e.g. obj.if(1)) are property identifiers, NEVER control keywords!
+            frame["last_ident"] = "" if was_after_dot else ident
+            frame["prev"] = (
+                "value"
+                if was_after_dot
+                else ("expr_start" if ident in _JS_EXPR_START_KEYWORDS else "value")
+            )
+            continue
+
+        if raw_text.startswith("...", i):
+            frame["prev"] = "expr_start"
+            frame["last_ident"] = ""
+            frame["after_dot"] = False
+            i += 3
+            continue
+        if raw_text.startswith("?.", i):
+            frame["prev"] = "value"
+            frame["last_ident"] = ""
+            frame["after_dot"] = True
+            i += 2
+            continue
+        if ch == ".":
+            if i + 1 < n and raw_text[i + 1].isdigit():
+                i += 1
+                while i < n and (raw_text[i].isalnum() or raw_text[i] == "_"):
+                    i += 1
+                frame["prev"] = "value"
+                frame["last_ident"] = ""
+                frame["after_dot"] = False
+            else:
+                frame["prev"] = "value"
+                frame["last_ident"] = ""
+                frame["after_dot"] = True
+                i += 1
+            continue
+        if raw_text.startswith(("===", "!==", "=>", "&&", "||", "??", "==", "!=", "<=", ">="), i):
+            step = 3 if raw_text.startswith(("===", "!=="), i) else 2
+            frame["prev"] = "expr_start"
+            frame["last_ident"] = ""
+            frame["after_dot"] = False
+            i += step
+            continue
+        if raw_text.startswith(("++", "--"), i):
+            frame["last_ident"] = ""
+            frame["after_dot"] = False
+            i += 2
+            continue
+        if ch == "(":
+            frame["paren_stack"].append(frame.get("last_ident") in _JS_CONTROL_PAREN_KEYWORDS)
+            frame["prev"] = "expr_start"
+            frame["last_ident"] = ""
+            frame["after_dot"] = False
+            i += 1
+            continue
+        if ch == ")":
+            was_ctrl = frame["paren_stack"].pop() if frame["paren_stack"] else False
+            frame["prev"] = "expr_start" if was_ctrl else "value"
+            frame["last_ident"] = ""
+            frame["after_dot"] = False
+            i += 1
+            continue
+        if ch == "]":
+            frame["prev"] = "value"
+            frame["last_ident"] = ""
+            frame["after_dot"] = False
+            i += 1
+            continue
+        if ch in "[,;:?=+-*/%&|^~<>!":
+            frame["prev"] = "expr_start"
+            frame["last_ident"] = ""
+            frame["after_dot"] = False
+            i += 1
+            continue
+        if ch == "#":
+            # ES2022 PrivateIdentifier (e.g. this.#if(1) / ...): following identifier is a private member name, NEVER a control keyword!
+            frame["prev"] = "value"
+            frame["last_ident"] = ""
+            frame["after_dot"] = True
+            i += 1
+            continue
+        if ch.isdigit():
+            while i < n and (raw_text[i].isalnum() or raw_text[i] in "._"):
+                i += 1
+            frame["prev"] = "value"
+            frame["last_ident"] = ""
+            frame["after_dot"] = False
+            continue
+        frame["last_ident"] = ""
+        frame["after_dot"] = False
+        i += 1
+
+    return results
+ICONFONT_CLASS_RE = re.compile(r"""class(?:Name)?\s*=\s*["'][^"']*\biconfont\b[^"']*\bicon-([A-Za-z0-9_-]+)""", re.IGNORECASE)
+FA_PRO_CLASS_RE = re.compile(r"""\bfa-(?:duotone|thin|light|sharp)\b|\bfad\s+fa-|\bfal\s+fa-|\bfat\s+fa-""", re.IGNORECASE)
+FA_BRANDS_CLASS_RE = re.compile(r"""\bfa-brands\s+fa-([a-z0-9-]+)|\bfab\s+fa-([a-z0-9-]+)""", re.IGNORECASE)
+FA_FREE_CLASS_RE = re.compile(r"""\bfa-(?:solid|regular)\s+fa-([a-z0-9-]+)|\bfas\s+fa-([a-z0-9-]+)|\bfar\s+fa-([a-z0-9-]+)""", re.IGNORECASE)
+STATIC_ICON_PATH_RE = re.compile(
+    r"""(?:src|href|url)\s*[=(]\s*["']?([^"'\s)>]*?(?:icons?/|ic_|icon[-_])[^"'\s)>]*\.(?:svg|ico|png|webp))["']?""",
+    re.IGNORECASE,
+)
+ARKTS_ICON_RES_RE = re.compile(r"""\$r\(\s*["'](app\.media\.(?:ic_|icon_)[A-Za-z0-9_]+)["']\s*\)""")
+SVG_FA_PRO_RE = re.compile(r"font\s*awesome\s*pro|fontawesome\.com/license/commercial", re.IGNORECASE)
+SVG_FA_FREE_RE = re.compile(r"font\s*awesome\s*free|fontawesome\.com/license/free", re.IGNORECASE)
+SVG_PLATFORM_RE = re.compile(r"(flaticon|thenounproject|iconfont\.cn|iconfinder|shutterstock|istockphoto|vcg\.com|nipic)", re.IGNORECASE)
+SVG_LICENSE_COMMENT_RE = re.compile(
+    r"(?:SPDX-License-Identifier|License)\s*[:=]\s*(.+?)(?=(?:\s*[;|]\s*(?:SPDX-License-Identifier|License)\s*[:=])|\s*(?:-->|\*/|[;|]|[\r\n<>\"'])|$)",
+    re.IGNORECASE,
+)
+_SVG_CDATA_RE = re.compile(r"<!\[CDATA\[.*?\]\]>", re.DOTALL)
+_SVG_COMMENT_OR_CDATA_RE = re.compile(r"(<!\[CDATA\[.*?\]\]>)|<!--(.*?)-->", re.DOTALL)
+_SVG_STYLE_BLOCK_RE = re.compile(r"<style\b[^>]*>(.*?)</style>", re.IGNORECASE | re.DOTALL)
+_SVG_CSS_COMMENT_RE = re.compile(r"/\*(.*?)\*/", re.DOTALL)
+_SVG_COMMENT_URL_TOKEN_RE = re.compile(r"https?://(?:\[[0-9A-Fa-f:.%]+\][^\s<>\"'\[\]]*|[^\s<>\"'\[\]]+)", re.IGNORECASE)
+SVG_FULL_CC_URI_RE = re.compile(
+    r"^https?://(?:www\.)?creativecommons\.org/(?:licenses/(by(?:-nc)?(?:-sa|-nd)?)|publicdomain/(zero))/([0-9]+\.[0-9]+)"
+    r"(?:/[a-z]{2,10})?(?:/(?:(?:legalcode|deed)(?:\.[a-z0-9-]+)?))?/?$",
+    re.IGNORECASE,
+)
+SVG_XML_COMMENT_RE = re.compile(r"<!--(.*?)-->", re.DOTALL)
+# XML 1.0 §2.8: XML declaration MUST start at byte offset 0 (optionally right after UTF-8 BOM), NEVER inside comments!
+SVG_XML_ENCODING_RE = re.compile(
+    rb'^(?:\xef\xbb\xbf)?<\?xml\s[^>]{0,200}?encoding\s*=\s*["\']([A-Za-z0-9._-]+)["\'][^>]{0,200}?\?>',
+    re.IGNORECASE,
+)
+SVG_CC_PROHIBITS_COMMERCIAL_RE = re.compile(
+    r"<[A-Za-z0-9_-]*:prohibits\b[^>]*CommercialUse[^>]*>",
+    re.IGNORECASE,
+)
+SVG_CC_PROHIBITS_DERIVATIVES_RE = re.compile(
+    r"<[A-Za-z0-9_-]*:prohibits\b[^>]*DerivativeWorks[^>]*>",
+    re.IGNORECASE,
+)
+SVG_RDF_LICENSE_TEXT_RE = re.compile(
+    r"<(?:dc|dcterms|cc|xmpRights):(?:license|rights|UsageTerms|WebStatement)\b[^>]*>([^<]{2,200})</(?:dc|dcterms|cc|xmpRights):(?:license|rights|UsageTerms|WebStatement)>",
+    re.IGNORECASE,
+)
+SVG_RDF_RESOURCE_ATTR_RE = re.compile(
+    r"<(?:dc|dcterms|cc|xmpRights):(?:license|rights|UsageTerms|WebStatement)\b[^>]*\brdf:resource\s*=\s*[\"']([^\"']+)[\"']",
+    re.IGNORECASE,
+)
+SVG_RDF_PROP_ATTR_RE = re.compile(
+    r"\b(?:dc|dcterms|cc|xmpRights):(?:license|rights|UsageTerms|WebStatement)\s*=\s*[\"']([^\"']+)[\"']",
+    re.IGNORECASE,
+)
+SVG_RDF_LICENSE_CLASS_ABOUT_RE = re.compile(
+    r"<(?:dc|dcterms|cc):License\b[^>]*\b(?:rdf:)?about\s*=\s*[\"']([^\"']+)[\"']",
+    re.IGNORECASE,
+)
+SVG_TITLE_RE = re.compile(r"<(?:title|desc)\b[^>]*>(.*?)</(?:title|desc)>", re.IGNORECASE | re.DOTALL)
+
+_RDF_NS = "http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+_XMP_RIGHTS_NS = "http://ns.adobe.com/xap/1.0/rights/"
+_RDF_LICENSE_NS = frozenset({
+    "http://creativecommons.org/ns#",
+    "http://web.resource.org/cc/",
+    "http://purl.org/dc/elements/1.1/",
+    "http://purl.org/dc/terms/",
+})
+_CC_PROHIBITS_NS = frozenset({
+    "http://creativecommons.org/ns#",
+    "http://web.resource.org/cc/",
+})
+_RDF_RESOURCE_ATTR = f"{{{_RDF_NS}}}resource"
+_RDF_ABOUT_ATTR = f"{{{_RDF_NS}}}about"
+_RDF_CONTAINER_TAGS = frozenset({f"{{{_RDF_NS}}}Alt", f"{{{_RDF_NS}}}Bag", f"{{{_RDF_NS}}}Seq"})
+_RDF_LI_TAG = f"{{{_RDF_NS}}}li"
+_XMP_RIGHTS_PROPS = frozenset({"UsageTerms", "WebStatement"})
+
+
+def _trim_comment_url_token(raw_tok: str) -> str:
+    """Trim trailing prose punctuation and unmatched ')' while preserving balanced parens in vendor URLs."""
+    tok = raw_tok.rstrip(".,;:")
+    while tok.endswith(")") and tok.count(")") > tok.count("("):
+        tok = tok[:-1].rstrip(".,;:")
+    return tok
+
+
+def _normalize_cc_uri_exact(value: str, *, unescape_html: bool = False) -> str:
+    """Normalize ONLY complete recognized Creative Commons URIs (incl. legalcode/deed); preserve other URLs verbatim."""
+    cleaned = html.unescape(value) if unescape_html else value
+    cleaned = cleaned.strip()
+    if not cleaned:
+        return ""
+    m = SVG_FULL_CC_URI_RE.fullmatch(cleaned)
+    if m:
+        lic_slug = m.group(1)
+        pd_slug = m.group(2)
+        ver = m.group(3)
+        if lic_slug:
+            return f"CC-{lic_slug.upper()}-{ver}"
+        if pd_slug and pd_slug.lower() == "zero":
+            return f"CC0-{ver}"
+    if cleaned.lower().startswith(("http://", "https://")):
+        return cleaned
+    return cleaned.rstrip(".;,/ ")
+
+
+def _is_no_derivatives_license(expr: str | None) -> bool:
+    return expression_requires_no_derivatives(expr)
+
+
+def _extract_svg_embedded_licenses_with_status(svg_text: str) -> tuple[list[str], bool]:
+    """Extract embedded SVG license declarations; returns (licenses, xml_parse_failed)."""
+    if not svg_text:
+        return [], False
+    found: list[str] = []
+    seen_lower: set[str] = set()
+
+    def _add(expr: str) -> None:
+        cleaned = expr.strip()
+        if not cleaned or cleaned.lower() in seen_lower:
+            return
+        seen_lower.add(cleaned.lower())
+        found.append(cleaned)
+
+    # 1. Single-pass left-to-right XML comment vs CDATA lexer:
+    #    - skips <![CDATA[...]]> so comment-like text inside CDATA is never mistaken for XML comments
+    #    - keeps <!-- ... --> intact even if comment text mentions "<![CDATA[" or "]]>"!
+    for tok in _SVG_COMMENT_OR_CDATA_RE.finditer(svg_text):
+        comment_body = tok.group(2)
+        if comment_body is None:
+            continue
+        for m in SVG_LICENSE_COMMENT_RE.finditer(comment_body):
+            raw = m.group(1).split("-->", 1)[0].split("*/", 1)[0]
+            raw = re.sub(r"\s*--+\s*$", "", raw)
+            norm = _normalize_cc_uri_exact(raw, unescape_html=True)
+            if norm:
+                _add(norm)
+        # Tokenize whole URLs first so CC URLs nested inside parenthesized/delimited vendor URL query params NEVER match!
+        for um in _SVG_COMMENT_URL_TOKEN_RE.finditer(comment_body):
+            cand_url = _trim_comment_url_token(um.group(0))
+            if SVG_FULL_CC_URI_RE.fullmatch(cand_url):
+                _add(_normalize_cc_uri_exact(cand_url, unescape_html=False))
+
+    no_cdata = _SVG_COMMENT_OR_CDATA_RE.sub(lambda m: "" if m.group(1) is not None else m.group(0), svg_text)
+    for sm in _SVG_STYLE_BLOCK_RE.finditer(no_cdata):
+        for css_cm in _SVG_CSS_COMMENT_RE.finditer(sm.group(1)):
+            for m in SVG_LICENSE_COMMENT_RE.finditer(css_cm.group(1)):
+                raw = m.group(1).split("*/", 1)[0]
+                norm = _normalize_cc_uri_exact(raw, unescape_html=True)
+                if norm:
+                    _add(norm)
+
+    # 2. Strict namespace-aware XML/RDF/XMP metadata parsing
+    xml_parsed = False
+    try:
+        root = ET.fromstring(svg_text)
+        xml_parsed = True
+        for elem in root.iter():
+            # 2a. Namespace-qualified RDF/XML & XMP property attributes (e.g. <rdf:Description dcterms:license="..." xmpRights:UsageTerms="...">)
+            for attr_k, attr_v in elem.attrib.items():
+                if not isinstance(attr_k, str) or not isinstance(attr_v, str) or not attr_v.strip():
+                    continue
+                if attr_k.startswith("{") and "}" in attr_k:
+                    a_ns, a_local = attr_k[1:].split("}", 1)
+                    if (
+                        (a_ns in _RDF_LICENSE_NS and a_local in {"license", "rights"})
+                        or (a_ns == _XMP_RIGHTS_NS and a_local in _XMP_RIGHTS_PROPS)
+                    ):
+                        _add(_normalize_cc_uri_exact(attr_v, unescape_html=False))
+
+            tag = elem.tag
+            if not isinstance(tag, str) or not (tag.startswith("{") and "}" in tag):
+                continue
+            ns, local = tag[1:].split("}", 1)
+            local_low = local.lower()
+            if ns in _RDF_LICENSE_NS and local == "License":
+                # RDF Class <cc:License rdf:about="...">: read ONLY its own rdf:about URI
+                about_uri = elem.attrib.get(_RDF_ABOUT_ATTR)
+                if isinstance(about_uri, str) and about_uri.strip():
+                    _add(_normalize_cc_uri_exact(about_uri, unescape_html=False))
+            elif (
+                (ns in _RDF_LICENSE_NS and local in {"license", "rights"})
+                or (ns == _XMP_RIGHTS_NS and local in _XMP_RIGHTS_PROPS)
+            ):
+                direct_res = elem.attrib.get(_RDF_RESOURCE_ATTR)
+                if isinstance(direct_res, str) and direct_res.strip():
+                    _add(_normalize_cc_uri_exact(direct_res, unescape_html=False))
+                # Read direct child RDF object URIs and standard XMP/RDF Alt/Bag/Seq -> li (both rdf:resource/about AND text!)
+                # (never walk itertext() into <cc:License><cc:requires>...</cc:requires></cc:License>!)
+                for child in list(elem):
+                    for attr_k in (_RDF_ABOUT_ATTR, _RDF_RESOURCE_ATTR):
+                        nested_uri = child.attrib.get(attr_k)
+                        if isinstance(nested_uri, str) and nested_uri.strip():
+                            _add(_normalize_cc_uri_exact(nested_uri, unescape_html=False))
+                    if child.tag in _RDF_CONTAINER_TAGS:
+                        for li in list(child):
+                            if li.tag == _RDF_LI_TAG:
+                                for attr_k in (_RDF_RESOURCE_ATTR, _RDF_ABOUT_ATTR):
+                                    li_uri = li.attrib.get(attr_k)
+                                    if isinstance(li_uri, str) and li_uri.strip():
+                                        _add(_normalize_cc_uri_exact(li_uri, unescape_html=False))
+                                for li_child in list(li):
+                                    for attr_k in (_RDF_ABOUT_ATTR, _RDF_RESOURCE_ATTR):
+                                        lc_uri = li_child.attrib.get(attr_k)
+                                        if isinstance(lc_uri, str) and lc_uri.strip():
+                                            _add(_normalize_cc_uri_exact(lc_uri, unescape_html=False))
+                                li_text = (li.text or "").strip()
+                                if li_text:
+                                    _add(_normalize_cc_uri_exact(li_text, unescape_html=False))
+                direct_text = (elem.text or "").strip()
+                if direct_text:
+                    _add(_normalize_cc_uri_exact(direct_text, unescape_html=False))
+            elif ns in _CC_PROHIBITS_NS and local_low == "prohibits":
+                prohibit_uris: list[str] = []
+                direct_res = elem.attrib.get(_RDF_RESOURCE_ATTR)
+                if isinstance(direct_res, str) and direct_res.strip():
+                    prohibit_uris.append(direct_res)
+                for child in elem.iter():
+                    if child is elem:
+                        continue
+                    for attr_k in (_RDF_ABOUT_ATTR, _RDF_RESOURCE_ATTR):
+                        nested_uri = child.attrib.get(attr_k)
+                        if isinstance(nested_uri, str) and nested_uri.strip():
+                            prohibit_uris.append(nested_uri)
+                for p_uri in prohibit_uris:
+                    low_p = p_uri.lower()
+                    if low_p.endswith("#commercialuse"):
+                        _add("Non-Commercial (cc:prohibits CommercialUse)")
+                    if low_p.endswith("#derivativeworks"):
+                        _add("No-Derivatives (cc:prohibits DerivativeWorks)")
+    except ET.ParseError:
+        xml_parsed = False
+
+    # 3. Regex fallback ONLY when XML failed to parse (malformed SVG / undeclared prefixes)
+    if not xml_parsed:
+        for m in SVG_RDF_LICENSE_CLASS_ABOUT_RE.finditer(no_cdata):
+            _add(_normalize_cc_uri_exact(m.group(1), unescape_html=True))
+        for m in SVG_RDF_RESOURCE_ATTR_RE.finditer(no_cdata):
+            _add(_normalize_cc_uri_exact(m.group(1), unescape_html=True))
+        for m in SVG_RDF_PROP_ATTR_RE.finditer(no_cdata):
+            _add(_normalize_cc_uri_exact(m.group(1), unescape_html=True))
+        for m in SVG_RDF_LICENSE_TEXT_RE.finditer(no_cdata):
+            _add(_normalize_cc_uri_exact(m.group(1), unescape_html=True))
+        if SVG_CC_PROHIBITS_COMMERCIAL_RE.search(no_cdata):
+            _add("Non-Commercial (cc:prohibits CommercialUse)")
+        if SVG_CC_PROHIBITS_DERIVATIVES_RE.search(no_cdata):
+            _add("No-Derivatives (cc:prohibits DerivativeWorks)")
+
+    return found, (not xml_parsed)
+
+
+def _extract_svg_embedded_licenses(svg_text: str) -> list[str]:
+    """Extract and normalize ALL embedded SVG license declarations via comments + strict namespace-aware XML/RDF parsing."""
+    found, _parse_failed = _extract_svg_embedded_licenses_with_status(svg_text)
+    return found
+
+
+def _read_bounded_svg_text(path: Path, max_bytes: int = MAX_ICON_SCAN_BYTES) -> tuple[str, bool, bool]:
+    """XML/BOM encoding-aware bounded reader for SVG files (supports UTF-8, UTF-16, UTF-32, byte-0 XML encoding decl)."""
+    try:
+        with path.open("rb") as fh:
+            chunk = fh.read(max_bytes + 1)
+    except OSError:
+        return "", False, True
+    truncated = len(chunk) > max_bytes
+    if truncated:
+        chunk = chunk[:max_bytes]
+    if not chunk:
+        return "", truncated, False
+
+    encoding: str | None = None
+    if chunk.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
+        encoding = "utf-32"
+    elif chunk.startswith((b"\xff\xfe", b"\xfe\xff")):
+        encoding = "utf-16"
+    elif chunk.startswith(b"\xef\xbb\xbf"):
+        encoding = "utf-8-sig"
+    elif chunk.startswith(b"\x00<"):
+        encoding = "utf-16-be"
+    elif chunk.startswith(b"<\x00"):
+        encoding = "utf-16-le"
+    else:
+        # Strictly anchored to byte offset 0 so <?xml encoding="..."?> inside comments NEVER overrides UTF-8!
+        m_enc = SVG_XML_ENCODING_RE.match(chunk[:300])
+        if m_enc:
+            encoding = m_enc.group(1).decode("ascii", errors="ignore").strip() or "utf-8"
+        else:
+            encoding = "utf-8"
+
+    try:
+        return chunk.decode(encoding, errors="strict"), truncated, False
+    except (UnicodeDecodeError, LookupError):
+        fallback_enc = encoding if encoding in {"utf-8", "utf-8-sig", "utf-16", "utf-16-le", "utf-16-be", "utf-32"} else "utf-8"
+        return chunk.decode(fallback_enc, errors="replace"), truncated, True
+
+
+def _lookup_package_info(pkg_name: str) -> dict[str, Any] | None:
+    lower = pkg_name.strip().lower()
+    if lower in ICON_PACKAGE_REGISTRY:
+        return ICON_PACKAGE_REGISTRY[lower]
+    for prefix, info in COMMERCIAL_PACKAGE_PREFIXES:
+        if lower.startswith(prefix):
+            return info
+    if lower.startswith("react-icons/"):
+        sub = lower.split("/", 1)[1].split("/", 1)[0]
+        if sub in REACT_ICONS_SUBPACKS:
+            return REACT_ICONS_SUBPACKS[sub]
+        return ICON_PACKAGE_REGISTRY["react-icons"]
+    return None
+
+
+def _extract_brand_hits(text: str) -> list[str]:
+    tokens = {tok.lower() for tok in re.findall(r"[A-Za-z][A-Za-z0-9]{1,30}", text)}
+    hits = sorted(tokens & BRAND_TRADEMARK_KEYWORDS)
+    return hits
+
+
+def _read_bounded_text(path: Path, max_bytes: int = MAX_ICON_SCAN_BYTES) -> tuple[str, bool]:
+    """Stream-read at most max_bytes + 1 bytes without loading oversized files into memory."""
+    try:
+        with path.open("rb") as fh:
+            chunk = fh.read(max_bytes + 1)
+    except OSError:
+        return "", False
+    truncated = len(chunk) > max_bytes
+    if truncated:
+        chunk = chunk[:max_bytes]
+    return chunk.decode("utf-8", errors="replace"), truncated
+
+
+def _parse_manifest_dependencies(path: Path) -> tuple[list[tuple[str, str | None, int | None]], bool]:
+    """Extract (package_name, version_spec, line_no) from common frontend/mobile/Python manifests."""
+    name = path.name.lower()
+    raw, truncated = _read_bounded_text(path, MAX_ICON_SCAN_BYTES)
+    if not raw:
+        return [], truncated
+
+    deps: list[tuple[str, str | None, int | None]] = []
+    lines = raw.splitlines()
+
+    def _find_line(needle: str) -> int | None:
+        low = needle.lower()
+        for idx, line in enumerate(lines, start=1):
+            if low in line.lower():
+                return idx
+        return None
+
+    if name == "package.json":
+        try:
+            payload = json.loads(raw)
+        except json.JSONDecodeError:
+            payload = None
+        if isinstance(payload, dict):
+            for section in ("dependencies", "devDependencies", "peerDependencies", "optionalDependencies"):
+                bag = payload.get(section)
+                if isinstance(bag, dict):
+                    for pkg, ver in bag.items():
+                        if isinstance(pkg, str):
+                            deps.append((pkg, str(ver) if ver is not None else None, _find_line(pkg)))
+            return deps, truncated
+
+    # JSON5 / YAML / Gradle / TOML lightweight line extraction
+    for idx, line in enumerate(lines, start=1):
+        stripped = line.strip()
+        if not stripped or stripped.startswith(("#", "//", "/*")):
+            continue
+        m_json5 = re.match(r"""["']?(@?[A-Za-z0-9._/-]+)["']?\s*:\s*["']([^"']+)["']""", stripped)
+        if m_json5:
+            deps.append((m_json5.group(1), m_json5.group(2), idx))
+            continue
+        m_gradle = re.search(r"""["']([A-Za-z0-9._-]+:[A-Za-z0-9._-]+(?::[A-Za-z0-9._+-]+)?)["']""", stripped)
+        if m_gradle:
+            deps.append((m_gradle.group(1), None, idx))
+    return deps, truncated
+
+
+class IconInspectionDetector(Detector):
+    """Offline zero-cost icon dependency, code static reference, SVG metadata, and third-party brand trademark precheck."""
+
+    def __init__(self, *, rights_ledger: RightsLedger | None = None) -> None:
+        self.rights_ledger = rights_ledger or RightsLedger()
+        super().__init__(
+            detector_id="icon_inspect",
+            version=__version__,
+            supported_kinds={"code", "webpage", "image"},
+            scope="workspace",
+            requires_network=False,
+            context_sensitive=False,
+            config={
+                "ledger_fingerprint": self.rights_ledger.fingerprint(),
+            },
+            rules_version="icon-rules-2026-12-v13",
+        )
+
+    def check_available(self) -> AvailabilityResult:
+        return AvailabilityResult(
+            available=True,
+            reason="Built-in zero-dependency offline icon reference & brand trademark precheck ready",
+            detected_version=__version__,
+        )
+
+    def components(self) -> list[ComponentRecord]:
+        return [
+            ComponentRecord(
+                name="rights-precheck-icon-inspector",
+                version=__version__,
+                role="detector",
+                code_license="project-internal",
+                commercial_status="verified",
+                notes="纯离线零成本扫描包清单图标依赖、代码静态引用（阿里 iconfont/FontAwesome/Iconify/CDN/CSS/SVG）、SVG 元数据与第三方品牌商标权风险",
+            )
+        ]
+
+    def _template_for_tier(
+        self,
+        *,
+        method: str,
+        icon_source: str,
+        label: str,
+        declared_license: str | None,
+        tier: str,
+        line_no: int | None,
+        snippet: str,
+        extra_evidence: dict[str, Any] | None = None,
+        note: str | None = None,
+        asset_ledger_entry: dict[str, Any] | None = None,
+        asset_ledger_basis: str = "none",
+        allow_resource_ledger: bool = True,
+    ) -> dict[str, Any]:
+        # Standalone .svg/.ico files NEVER fall back to generic detection labels via lookup_icon_source;
+        # they strictly require exact SHA-256 file ledger entries.
+        # Code/manifest references resolve independent resource-specific icon_package/icon_source grants!
+        extra_dict = extra_evidence if isinstance(extra_evidence, dict) else {}
+        if not allow_resource_ledger:
+            resource_ledger = asset_ledger_entry
+            if resource_ledger is None:
+                match_basis = "none"
+            else:
+                match_basis = "sha256_verified" if asset_ledger_basis == "sha256" else "path_candidate_only"
+        elif asset_ledger_entry is not None:
+            resource_ledger = asset_ledger_entry
+            match_basis = "sha256_verified" if asset_ledger_basis == "sha256" else "path_candidate_only"
+        else:
+            resource_ledger = self.rights_ledger.lookup_icon_source(
+                icon_source,
+                extra_dict.get("package"),
+                extra_dict.get("import_specifier"),
+                extra_dict.get("iconify_id"),
+                extra_dict.get("collection_prefix"),
+                extra_dict.get("url"),
+            )
+            match_basis = "resource_verified" if resource_ledger is not None else "none"
+        ev: dict[str, Any] = {
+            "raw_score": None,
+            "calibrated_confidence": None,
+            "icon_source": icon_source,
+            "icon_tier": tier,
+            "snippet": snippet[:200],
+            "ledger_record": summarize_ledger_record(resource_ledger),
+            "ledger_match_basis": match_basis,
+        }
+        if extra_evidence:
+            ev.update(extra_evidence)
+        if note:
+            ev["note"] = note
+        if tier == "commercial_paid":
+            ev["commercial_seat_required"] = True
+        if tier == "brand_trademark":
+            ev["trademark_brand_detected"] = True
+
+        return {
+            "method": method,
+            "location": {"line_start": line_no, "line_end": line_no} if isinstance(line_no, int) else None,
+            "candidate": {
+                "title": label,
+                "author": None,
+                "version": extra_evidence.get("version") if isinstance(extra_evidence, dict) else None,
+                "source_url": extra_evidence.get("url") if isinstance(extra_evidence, dict) else None,
+                "landing_page": None,
+            },
+            "license": {
+                "declared": declared_license,
+                "detected": declared_license,
+                "concluded": None,
+                "license_url": None,
+                "conditions": [],
+                "scope_checked": False,
+            },
+            "evidence": ev,
+            "coverage": {
+                "database": "builtin-offline-icon-and-brand-registry",
+                "limitations": [
+                    "图标静态引用检测基于本地包清单、代码引用模式与 SVG 头部元数据，无法对未经命名的自定义矢量路径做视觉查重",
+                    "第三方品牌图标的开源 SVG 许可不等于商标使用许可",
+                ],
+            },
+        }
+
+    def detect_workspace(
+        self,
+        items: list["InventoryItem"],
+        run_ctx: RunContext,
+    ) -> WorkspaceDetectorResult:
+        findings_by_asset: dict[str, list[dict[str, Any]]] = {}
+        raw_hits: list[dict[str, Any]] = []
+        icon_warnings: list[dict[str, Any]] = []
+
+        for item in items:
+            asset = item.asset
+            path = item.absolute_path
+            ext = path.suffix.lower()
+            fname = path.name.lower()
+            asset_findings: list[dict[str, Any]] = []
+            seen_keys: set[tuple[str, str]] = set()
+            # File-level ledger ONLY applies to standalone local icon files (.svg/.ico), NEVER to containing code/manifest files!
+            if asset.kind == "image" and ext in {".svg", ".ico"}:
+                icon_file_ledger, icon_file_ledger_basis = self.rights_ledger.lookup_with_basis(
+                    asset.content_id, asset.path
+                )
+            else:
+                icon_file_ledger, icon_file_ledger_basis = None, "none"
+
+            def _add_unique(dedup_key: tuple[str, str], template: dict[str, Any]) -> None:
+                if dedup_key in seen_keys:
+                    return
+                seen_keys.add(dedup_key)
+                asset_findings.append(template)
+                raw_hits.append({
+                    "asset_id": asset.asset_id,
+                    "path": asset.path,
+                    "method": template["method"],
+                    "icon_source": template["evidence"].get("icon_source"),
+                    "tier": template["evidence"].get("icon_tier"),
+                    "line_start": (template.get("location") or {}).get("line_start"),
+                })
+
+            # 1. Package manifest icon dependency detection
+            if fname in MANIFEST_FILENAMES:
+                manifest_deps, manifest_truncated = _parse_manifest_dependencies(path)
+                if manifest_truncated:
+                    icon_warnings.append({
+                        "code": "icon_file_truncated",
+                        "detector": self.detector_id,
+                        "path": asset.path,
+                        "message": f"清单文件超过 {MAX_ICON_SCAN_BYTES} 字节安全读取上限，已截断扫描，末尾依赖可能未覆盖",
+                    })
+                for pkg_name, ver, line_no in manifest_deps:
+                    info = _lookup_package_info(pkg_name)
+                    if info is None:
+                        continue
+                    _add_unique(
+                        ("manifest", pkg_name.lower()),
+                        self._template_for_tier(
+                            method="icon_package_dependency",
+                            icon_source=pkg_name,
+                            label=info["label"],
+                            declared_license=info["license"],
+                            tier=info["tier"],
+                            line_no=line_no,
+                            snippet=f"{pkg_name}: {ver or '*'}",
+                            extra_evidence={"package": pkg_name, "version": ver},
+                            note=info.get("note"),
+                        ),
+                    )
+
+            # 2. Code / HTML / CSS static reference scanning
+            if asset.kind in {"code", "webpage"} and ext in CODE_SCAN_EXTENSIONS and fname not in MANIFEST_FILENAMES:
+                raw_text, code_truncated = _read_bounded_text(path, MAX_ICON_SCAN_BYTES)
+                if code_truncated:
+                    icon_warnings.append({
+                        "code": "icon_file_truncated",
+                        "detector": self.detector_id,
+                        "path": asset.path,
+                        "message": f"代码/网页文件超过 {MAX_ICON_SCAN_BYTES} 字节安全读取上限，仅扫描前 1 MiB 内容",
+                    })
+                if raw_text:
+                    # Forward lexical JS/JSX/HTML scanner (distinguishes comments, strings, JSX open tags, children, and JS expressions)
+                    is_markup_root = ext in {".html", ".htm", ".xhtml", ".vue", ".svelte", ".xml"}
+                    iconify_matches = _collect_static_iconify_references(raw_text, is_markup_root=is_markup_root)
+                    for start_pos, prefix, icon_name, raw_snip in iconify_matches:
+                        if not prefix or not icon_name or prefix in _URI_SCHEME_EXCLUSIONS:
+                            continue
+                        match_line = raw_text.count("\n", 0, start_pos) + 1
+                        col_info = ICONIFY_COLLECTION_REGISTRY.get(prefix)
+                        brands = _extract_brand_hits(icon_name)
+                        if col_info is not None:
+                            tier = "brand_trademark" if (col_info["tier"] == "brand_trademark" or brands) else col_info["tier"]
+                            label = f"{col_info['label']} ({prefix}:{icon_name})"
+                            declared_lic = col_info["license"]
+                            brand_list = brands or ([icon_name] if col_info["tier"] == "brand_trademark" else [])
+                            col_note = None
+                        else:
+                            tier = "brand_trademark" if brands else "unverified_custom"
+                            label = f"未收录 Iconify 图标集合引用（{prefix}:{icon_name}）"
+                            declared_lic = None
+                            brand_list = brands
+                            col_note = f"Iconify 图标集合 '{prefix}' 未在内置目录收录，须核验该集合实际开源/商业许可并在 --rights-ledger 登记"
+                        _add_unique(
+                            ("iconify", f"{prefix}:{icon_name}"),
+                            self._template_for_tier(
+                                method="icon_iconify_reference",
+                                icon_source=f"iconify:{prefix}:{icon_name}",
+                                label=label,
+                                declared_license=declared_lic,
+                                tier=tier,
+                                line_no=match_line,
+                                snippet=re.sub(r"\s+", " ", raw_snip).strip()[:160],
+                                extra_evidence={
+                                    "collection_prefix": prefix,
+                                    "icon_name": icon_name,
+                                    "iconify_id": f"{prefix}:{icon_name}",
+                                    "brand_names": brand_list,
+                                },
+                                note=col_note,
+                            ),
+                        )
+
+                    for lineno, line in enumerate(raw_text.splitlines(), start=1):
+                        if not line.strip():
+                            continue
+
+                        # 2a. Alibaba iconfont CDN / URL (high-frequency real-world risk in CN projects)
+                        m_ali = ALICDN_ICONFONT_RE.search(line)
+                        if m_ali:
+                            _add_unique(
+                                ("cdn", "alibaba_iconfont"),
+                                self._template_for_tier(
+                                    method="icon_cdn_reference",
+                                    icon_source="alibaba-iconfont",
+                                    label="阿里 Iconfont 平台外链字体/图标",
+                                    declared_license="Per-Icon Author License (No Platform Commercial Grant)",
+                                    tier="per_icon_author_risk",
+                                    line_no=lineno,
+                                    snippet=m_ali.group(0),
+                                    extra_evidence={
+                                        "url": m_ali.group(0),
+                                        "per_icon_author_check_required": True,
+                                    },
+                                    note="阿里 iconfont 平台本身不提供统一商业授权，每个图标版权归各自上传作者所有，商业项目须逐一核对项目内每个图标的来源与商用授权",
+                                ),
+                            )
+
+                        # 2b. FontAwesome Kit / Flaticon / Noun Project / Google Material CDN
+                        m_fa_kit = FA_KIT_CDN_RE.search(line)
+                        if m_fa_kit:
+                            _add_unique(
+                                ("cdn", "fontawesome_kit"),
+                                self._template_for_tier(
+                                    method="icon_cdn_reference",
+                                    icon_source="fontawesome-kit-cdn",
+                                    label="Font Awesome Kit / CDN 外链",
+                                    declared_license="Font Awesome Free (CC-BY-4.0) or Pro Commercial",
+                                    tier="commercial_paid",
+                                    line_no=lineno,
+                                    snippet=m_fa_kit.group(0),
+                                    extra_evidence={"url": m_fa_kit.group(0)},
+                                    note="Font Awesome Kit 可能包含 Pro 付费图标且存在页面浏览量额度条款，须核对所属账号订阅状态与授权凭证",
+                                ),
+                            )
+
+                        m_flat = FLATICON_CDN_RE.search(line)
+                        if m_flat:
+                            _add_unique(
+                                ("cdn", "flaticon"),
+                                self._template_for_tier(
+                                    method="icon_cdn_reference",
+                                    icon_source="flaticon-cdn",
+                                    label="Flaticon 图标外链",
+                                    declared_license="Flaticon License (Attribution or Paid Commercial)",
+                                    tier="commercial_paid",
+                                    line_no=lineno,
+                                    snippet=m_flat.group(0),
+                                    extra_evidence={"url": m_flat.group(0)},
+                                    note="Flaticon 免费版强制要求显著署名，去署名商用须持有 Flaticon 付费商业订阅凭证",
+                                ),
+                            )
+
+                        m_noun = NOUN_PROJECT_RE.search(line)
+                        if m_noun:
+                            _add_unique(
+                                ("cdn", "noun_project"),
+                                self._template_for_tier(
+                                    method="icon_cdn_reference",
+                                    icon_source="thenounproject-cdn",
+                                    label="The Noun Project 图标外链",
+                                    declared_license="CC-BY-3.0 (Free) or NounPro Commercial",
+                                    tier="attribution_or_mixed",
+                                    line_no=lineno,
+                                    snippet=m_noun.group(0),
+                                    extra_evidence={"url": m_noun.group(0)},
+                                    note="Noun Project 免费图标须按 CC-BY 署名，免署名商用须提供 NounPro 购买凭证",
+                                ),
+                            )
+
+                        m_mat = GOOGLE_MATERIAL_CDN_RE.search(line)
+                        if m_mat:
+                            _add_unique(
+                                ("cdn", "google_material_icons"),
+                                self._template_for_tier(
+                                    method="icon_cdn_reference",
+                                    icon_source="google-material-icons-cdn",
+                                    label="Google Material Icons / Symbols CDN",
+                                    declared_license="Apache-2.0",
+                                    tier="permissive",
+                                    line_no=lineno,
+                                    snippet=m_mat.group(0),
+                                    extra_evidence={"url": m_mat.group(0)},
+                                    note="Google Material Icons/Symbols 采用 Apache-2.0；对外发布建议自托管并保留 LICENSE 声明",
+                                ),
+                            )
+
+                        # 2c. Code import / require of icon libraries
+                        for m_imp in IMPORT_FROM_RE.finditer(line):
+                            mod = m_imp.group(1).strip()
+                            info = _lookup_package_info(mod)
+                            if info is None:
+                                continue
+                            _add_unique(
+                                ("import", mod.lower()),
+                                self._template_for_tier(
+                                    method="icon_code_import",
+                                    icon_source=mod,
+                                    label=info["label"],
+                                    declared_license=info["license"],
+                                    tier=info["tier"],
+                                    line_no=lineno,
+                                    snippet=line.strip()[:160],
+                                    extra_evidence={"import_specifier": mod},
+                                    note=info.get("note"),
+                                ),
+                            )
+
+                        # (Iconify static references are scanned across multiline source above)
+
+                        # 2e. CSS iconfont / FontAwesome classes
+                        m_icf = ICONFONT_CLASS_RE.search(line)
+                        if m_icf:
+                            _add_unique(
+                                ("css", "iconfont_class"),
+                                self._template_for_tier(
+                                    method="icon_css_class_reference",
+                                    icon_source=f"iconfont:icon-{m_icf.group(1)}",
+                                    label="CSS iconfont 字体图标引用",
+                                    declared_license="Per-Icon Author License (Verify Source)",
+                                    tier="per_icon_author_risk",
+                                    line_no=lineno,
+                                    snippet=m_icf.group(0),
+                                    extra_evidence={
+                                        "css_icon": f"icon-{m_icf.group(1)}",
+                                        "per_icon_author_check_required": True,
+                                    },
+                                    note="检测到 iconfont 字体图标类引用，请逐一核实对应图标字体的来源（尤其是阿里 iconfont 各上传作者商用授权）",
+                                ),
+                            )
+
+                        m_fapro = FA_PRO_CLASS_RE.search(line)
+                        if m_fapro:
+                            _add_unique(
+                                ("css", "fa_pro_style"),
+                                self._template_for_tier(
+                                    method="icon_css_class_reference",
+                                    icon_source="fontawesome-pro-css-style",
+                                    label="Font Awesome Pro 专属样式类（duotone/thin/light/sharp）",
+                                    declared_license="Font Awesome Pro Commercial License",
+                                    tier="commercial_paid",
+                                    line_no=lineno,
+                                    snippet=line.strip()[:160],
+                                    extra_evidence={"matched_class": m_fapro.group(0)},
+                                    note="fa-duotone / fa-thin / fa-light / fa-sharp 属于 Font Awesome Pro 商业付费样式，须提供有效商业席位凭证",
+                                ),
+                            )
+
+                        m_fab = FA_BRANDS_CLASS_RE.search(line)
+                        if m_fab:
+                            bname = (m_fab.group(1) or m_fab.group(2) or "").lower()
+                            _add_unique(
+                                ("css", f"fa_brand:{bname}"),
+                                self._template_for_tier(
+                                    method="icon_css_class_reference",
+                                    icon_source=f"fa-brands:{bname}",
+                                    label=f"Font Awesome Brands 品牌图标（{bname}）",
+                                    declared_license="CC-BY-4.0 (Icon) + Third-Party Trademark",
+                                    tier="brand_trademark",
+                                    line_no=lineno,
+                                    snippet=m_fab.group(0),
+                                    extra_evidence={"brand_names": [bname] if bname else []},
+                                ),
+                            )
+                        elif FA_FREE_CLASS_RE.search(line):
+                            m_faf = FA_FREE_CLASS_RE.search(line)
+                            assert m_faf is not None
+                            _add_unique(
+                                ("css", "fa_free_style"),
+                                self._template_for_tier(
+                                    method="icon_css_class_reference",
+                                    icon_source="fontawesome-free-css",
+                                    label="Font Awesome CSS 图标引用",
+                                    declared_license="CC-BY-4.0 (Icons) AND OFL-1.1 (Fonts)",
+                                    tier="attribution_or_mixed",
+                                    line_no=lineno,
+                                    snippet=m_faf.group(0),
+                                    note="若使用 Font Awesome Free 须保留 CC-BY-4.0 署名与字体许可声明；若实际图标来自 Pro 集须商业授权",
+                                ),
+                            )
+
+                        # 2f. Local icon asset references in HTML/JS/CSS/ArkTS
+                        m_sp = STATIC_ICON_PATH_RE.search(line)
+                        if m_sp:
+                            ref_path = m_sp.group(1)
+                            brands = _extract_brand_hits(ref_path)
+                            _add_unique(
+                                ("static_ref", ref_path.lower()),
+                                self._template_for_tier(
+                                    method="icon_static_asset_reference",
+                                    icon_source=ref_path,
+                                    label=f"代码引用本地图标文件：{ref_path}",
+                                    declared_license=None,
+                                    tier="brand_trademark" if brands else "unverified_custom",
+                                    line_no=lineno,
+                                    snippet=m_sp.group(0),
+                                    extra_evidence={"referenced_path": ref_path, "brand_names": brands},
+                                    note="代码直接引用了静态图标文件，请核实该图标文件的原创/设计稿来源或开源图标库归属",
+                                ),
+                            )
+
+                        m_ets = ARKTS_ICON_RES_RE.search(line)
+                        if m_ets:
+                            res_id = m_ets.group(1)
+                            brands = _extract_brand_hits(res_id)
+                            _add_unique(
+                                ("arkts_res", res_id.lower()),
+                                self._template_for_tier(
+                                    method="icon_static_asset_reference",
+                                    icon_source=res_id,
+                                    label=f"ArkTS 图标资源引用：{res_id}",
+                                    declared_license=None,
+                                    tier="brand_trademark" if brands else "unverified_custom",
+                                    line_no=lineno,
+                                    snippet=m_ets.group(0),
+                                    extra_evidence={"resource_ref": res_id, "brand_names": brands},
+                                    note="检测到鸿蒙 ArkTS 媒体图标引用，请确认对应 resources/base/media 图标源文件授权",
+                                ),
+                            )
+
+            # 3. Local .svg / .ico icon files
+            if asset.kind == "image" and ext in {".svg", ".ico"}:
+                svg_text = ""
+                svg_incomplete = False
+                if ext == ".svg":
+                    svg_text, svg_truncated, svg_decode_err = _read_bounded_svg_text(path, MAX_ICON_SCAN_BYTES)
+                    svg_incomplete = bool(svg_truncated or svg_decode_err)
+                    if svg_truncated:
+                        icon_warnings.append({
+                            "code": "icon_file_truncated",
+                            "detector": self.detector_id,
+                            "path": asset.path,
+                            "message": f"SVG 文件超过 {MAX_ICON_SCAN_BYTES} 字节安全读取上限，仅检查前 1 MiB 头部元数据",
+                        })
+                    if svg_decode_err:
+                        icon_warnings.append({
+                            "code": "icon_svg_decode_error",
+                            "detector": self.detector_id,
+                            "path": asset.path,
+                            "message": "SVG 文件编码解析异常，可能存在未完整读取的内嵌许可或 RDF 元数据",
+                        })
+
+                titles = [re.sub(r"\s+", " ", m.group(1)).strip() for m in SVG_TITLE_RE.finditer(svg_text)] if svg_text else []
+                brand_probe = " ".join([asset.path, *titles])
+                brand_hits = _extract_brand_hits(brand_probe)
+                embedded_licenses, svg_xml_parse_err = (
+                    _extract_svg_embedded_licenses_with_status(svg_text) if svg_text else ([], False)
+                )
+                if svg_xml_parse_err:
+                    svg_incomplete = True
+                    icon_warnings.append({
+                        "code": "icon_svg_xml_parse_error",
+                        "detector": self.detector_id,
+                        "path": asset.path,
+                        "message": "SVG 文件 XML 解析失败，可能存在未完整读取的内嵌许可或 RDF 元数据",
+                    })
+                declared_lic = " AND ".join(embedded_licenses) if embedded_licenses else None
+
+                if svg_text and SVG_FA_PRO_RE.search(svg_text):
+                    _add_unique(
+                        ("svg", "fa_pro"),
+                        self._template_for_tier(
+                            method="icon_svg_header_inspection",
+                            icon_source="svg-fontawesome-pro",
+                            label="本地 SVG 文件包含 Font Awesome Pro 商业头注释",
+                            declared_license="Font Awesome Pro Commercial License",
+                            tier="commercial_paid",
+                            line_no=1,
+                            snippet=svg_text[:160].replace("\n", " "),
+                            extra_evidence={
+                                "svg_titles": titles[:3],
+                                "embedded_declared_license": declared_lic,
+                                "embedded_declared_licenses": embedded_licenses,
+                                "svg_metadata_incomplete": svg_incomplete,
+                            },
+                            note="该 SVG 文件头部包含 Font Awesome Pro 标识，商用前须核验有效商业授权凭证",
+                            asset_ledger_entry=icon_file_ledger,
+                            asset_ledger_basis=icon_file_ledger_basis,
+                            allow_resource_ledger=False,
+                        ),
+                    )
+                elif svg_text and SVG_PLATFORM_RE.search(svg_text):
+                    m_plat = SVG_PLATFORM_RE.search(svg_text)
+                    assert m_plat is not None
+                    plat_name = m_plat.group(1)
+                    _add_unique(
+                        ("svg", f"platform:{plat_name.lower()}"),
+                        self._template_for_tier(
+                            method="icon_svg_header_inspection",
+                            icon_source=f"svg-{plat_name.lower()}",
+                            label=f"本地 SVG 文件包含外部图标/素材平台标识（{plat_name}）",
+                            declared_license=declared_lic or f"{plat_name} Platform License",
+                            tier="per_icon_author_risk",
+                            line_no=1,
+                            snippet=m_plat.group(0),
+                            extra_evidence={
+                                "platform": plat_name,
+                                "per_icon_author_check_required": True,
+                                "embedded_declared_license": declared_lic,
+                                "embedded_declared_licenses": embedded_licenses,
+                                "svg_metadata_incomplete": svg_incomplete,
+                            },
+                            note=f"SVG 注释/元数据包含 {plat_name} 来源标识，须保留原始单图标商业授权或署名凭证",
+                            asset_ledger_entry=icon_file_ledger,
+                            asset_ledger_basis=icon_file_ledger_basis,
+                            allow_resource_ledger=False,
+                        ),
+                    )
+                elif svg_text and SVG_FA_FREE_RE.search(svg_text):
+                    _add_unique(
+                        ("svg", "fa_free"),
+                        self._template_for_tier(
+                            method="icon_svg_header_inspection",
+                            icon_source="svg-fontawesome-free",
+                            label="本地 SVG 文件来自 Font Awesome Free",
+                            declared_license="CC-BY-4.0",
+                            tier="attribution_or_mixed",
+                            line_no=1,
+                            snippet=svg_text[:160].replace("\n", " "),
+                            extra_evidence={
+                                "embedded_declared_license": declared_lic,
+                                "embedded_declared_licenses": embedded_licenses,
+                                "svg_metadata_incomplete": svg_incomplete,
+                            },
+                            note="Font Awesome Free SVG 采用 CC-BY-4.0，请按协议保留版权与来源署名",
+                            asset_ledger_entry=icon_file_ledger,
+                            asset_ledger_basis=icon_file_ledger_basis,
+                            allow_resource_ledger=False,
+                        ),
+                    )
+                elif embedded_licenses:
+                    all_permissive = all(
+                        classify_license_expression(expr) == "permissive" for expr in embedded_licenses
+                    )
+                    _add_unique(
+                        ("svg", "declared_license"),
+                        self._template_for_tier(
+                            method="icon_svg_header_inspection",
+                            icon_source="svg-embedded-license",
+                            label=f"本地 SVG 声明许可：{declared_lic}",
+                            declared_license=declared_lic,
+                            tier="permissive" if all_permissive else "attribution_or_mixed",
+                            line_no=1,
+                            snippet="; ".join(embedded_licenses)[:160],
+                            extra_evidence={
+                                "embedded_declared_license": declared_lic,
+                                "embedded_declared_licenses": embedded_licenses,
+                                "svg_metadata_incomplete": svg_incomplete,
+                            },
+                            asset_ledger_entry=icon_file_ledger,
+                            asset_ledger_basis=icon_file_ledger_basis,
+                            allow_resource_ledger=False,
+                        ),
+                    )
+                elif icon_file_ledger is not None or svg_incomplete:
+                    _add_unique(
+                        ("svg", "ledger_bound_icon"),
+                        self._template_for_tier(
+                            method="icon_svg_header_inspection",
+                            icon_source=f"local-icon:{asset.path}",
+                            label=f"本地独立图标文件台账核验（{asset.path}）",
+                            declared_license=(icon_file_ledger.get("license") if icon_file_ledger else None),
+                            tier="unverified_custom",
+                            line_no=1 if ext == ".svg" else None,
+                            snippet=asset.path,
+                            extra_evidence={
+                                "embedded_declared_license": declared_lic,
+                                "embedded_declared_licenses": embedded_licenses,
+                                "svg_metadata_incomplete": svg_incomplete,
+                            },
+                            asset_ledger_entry=icon_file_ledger,
+                            asset_ledger_basis=icon_file_ledger_basis,
+                            allow_resource_ledger=False,
+                        ),
+                    )
+
+                if brand_hits:
+                    _add_unique(
+                        ("svg_brand", ",".join(brand_hits)),
+                        self._template_for_tier(
+                            method="icon_brand_trademark_notice",
+                            icon_source=f"brand-logo:{','.join(brand_hits)}",
+                            label=f"疑似第三方品牌 Logo 图标文件（{', '.join(brand_hits)}）",
+                            declared_license=declared_lic,
+                            tier="brand_trademark",
+                            line_no=1 if ext == ".svg" else None,
+                            snippet=f"{asset.path} (brands: {', '.join(brand_hits)})",
+                            extra_evidence={
+                                "brand_names": brand_hits,
+                                "trademark_brand_detected": True,
+                                "embedded_declared_license": declared_lic,
+                                "embedded_declared_licenses": embedded_licenses,
+                                "svg_metadata_incomplete": svg_incomplete,
+                            },
+                            note="文件名或 SVG 标题命中第三方知名品牌商标关键词；即使图形来自开源 SVG 库，仍受《商标法》保护，商业展示不得造成官方背书或商标混淆",
+                            asset_ledger_entry=icon_file_ledger,
+                            asset_ledger_basis=icon_file_ledger_basis,
+                            allow_resource_ledger=False,
+                        ),
+                    )
+
+            if asset_findings:
+                findings_by_asset[asset.asset_id] = asset_findings
+
+        return WorkspaceDetectorResult(
+            raw={"icon_references": raw_hits, "total_hits": len(raw_hits)},
+            findings_by_asset=findings_by_asset,
+            warnings=icon_warnings,
+        )
+
+    def evaluate_with_context(
+        self,
+        result: WorkspaceDetectorResult,
+        usage: UsageContext,
+    ) -> WorkspaceDetectorResult:
+        evaluated_map: dict[str, list[dict[str, Any]]] = {}
+        for asset_key, templates in result.findings_by_asset.items():
+            out_list: list[dict[str, Any]] = []
+            for raw_template in templates:
+                template = deepcopy(raw_template)
+                ev = template.get("evidence", {})
+                tier = str(ev.get("icon_tier") or "unverified_custom")
+                ledger = ev.get("ledger_record")
+                note = str(ev.get("note") or "")
+                icon_source = str(ev.get("icon_source") or "icon")
+
+                # Check if explicitly cleared in resource-specific or exact-SHA256 standalone-icon rights ledger
+                match_basis = str(ev.get("ledger_match_basis") or "none")
+                declared_lic = template["license"].get("declared")
+                declared_lic_cat = classify_license_expression(declared_lic)
+                embedded_lic_list: list[str] = []
+                raw_emb_list = ev.get("embedded_declared_licenses")
+                if isinstance(raw_emb_list, list):
+                    embedded_lic_list = [str(x) for x in raw_emb_list if isinstance(x, str) and x.strip()]
+                elif isinstance(ev.get("embedded_declared_license"), str) and ev["embedded_declared_license"].strip():
+                    embedded_lic_list = [ev["embedded_declared_license"].strip()]
+                emb_state, emb_reasons, emb_triggers = evaluate_conjunctive_usage_restrictions(
+                    embedded_lic_list, usage
+                )
+                all_icon_dims_known = (
+                    usage.distribution != "unknown" and usage.modifications != "unknown"
+                )
+
+                # Independent embedded NC / ND / joint-OR restrictions inside the SVG file ALWAYS take precedence
+                # (evaluated BEFORE catalog inference, path-only handling, or exact-hash ledger clearance!)
+                if emb_state == "conflict":
+                    extra_invalid: list[str] = []
+                    if isinstance(ledger, dict):
+                        _ok_tmp, tmp_gaps = ledger_covers_usage(ledger, usage)
+                        extra_invalid = [g for g in tmp_gaps if "类型无效" in g or "cleared == false" in g]
+                    conds = list(emb_reasons)
+                    if tier == "brand_trademark":
+                        conds.append("third_party_trademark_guidelines_apply")
+                    template["status"] = "confirmed_conflict"
+                    template["risk"] = "high"
+                    template["license"]["concluded"] = None
+                    template["license"]["conditions"] = conds
+                    template["license"]["scope_checked"] = bool(
+                        (usage.commercial_use != "unknown" or "non_commercial_restriction" in emb_reasons)
+                        and all_icon_dims_known
+                        and not extra_invalid
+                        and match_basis != "path_candidate_only"
+                    )
+                    template["missing_evidence"] = [
+                        f"本地图标文件内嵌许可声明与当前使用场景冲突（{'；'.join(emb_triggers)}）；不得由外部台账或目录推断直接覆盖",
+                        *extra_invalid,
+                    ]
+                    template["recommendations"] = [
+                        "替换为允许当前商业/修改分发场景的开源或商业授权图标，或另行获取权利人书面授权并替换不含限制声明的正式授权文件"
+                    ]
+                    out_list.append(template)
+                    continue
+
+                if emb_state == "needs_info":
+                    extra_invalid = []
+                    if isinstance(ledger, dict):
+                        _ok_tmp, tmp_gaps = ledger_covers_usage(ledger, usage)
+                        extra_invalid = [g for g in tmp_gaps if "类型无效" in g or "cleared == false" in g]
+                    conds = list(emb_reasons)
+                    if tier == "brand_trademark":
+                        conds.append("third_party_trademark_guidelines_apply")
+                    template["status"] = "needs_information"
+                    template["risk"] = "medium"
+                    template["license"]["concluded"] = None
+                    template["license"]["conditions"] = conds
+                    template["license"]["scope_checked"] = False
+                    template["missing_evidence"] = [
+                        f"本地图标文件内嵌受限条款（{'；'.join(emb_triggers)}），但尚未明确修改或分发场景（modifications/distribution=unknown）",
+                        *extra_invalid,
+                    ]
+                    template["recommendations"] = ["明确修改与分发范围；若涉及修改并公开/分发须替换或另行取得书面授权"]
+                    out_list.append(template)
+                    continue
+
+                if isinstance(ledger, dict):
+                    ok_l, gaps_l = ledger_covers_usage(ledger, usage)
+                    ledger_lic = ledger.get("license")
+                    effective_lic_expr = ledger_lic if ledger_lic else declared_lic
+                    led_state, led_reasons = evaluate_expression_usage_restrictions(effective_lic_expr, usage)
+                    if match_basis == "path_candidate_only":
+                        path_conflict = led_state == "conflict"
+                        template["status"] = "candidate_match"
+                        template["risk"] = (
+                            "high"
+                            if path_conflict
+                            else ("medium" if (gaps_l or usage.commercial_use == "yes" or led_state == "needs_info") else "needs_evidence")
+                        )
+                        template["license"]["concluded"] = None
+                        template["license"]["scope_checked"] = False
+                        if path_conflict:
+                            template["license"]["conditions"] = [f"{r}_candidate" for r in led_reasons]
+                        template["missing_evidence"] = [
+                            (
+                                "本地图标文件仅按相对路径匹配到标明限制条款（NC/ND）的候选台账（未绑定 SHA-256），请核验当前文件真实来源与适用授权"
+                                if path_conflict
+                                else "本地图标文件仅按相对路径匹配到未绑定 SHA-256 的授权台账，无法防止替换文件误用旧授权"
+                            ),
+                            *gaps_l,
+                        ]
+                        template["recommendations"] = [
+                            "核实图标文件真实内容并将其精确 SHA-256 写入 --rights-ledger 后完成清权"
+                        ]
+                        out_list.append(template)
+                        continue
+                    # Joint NC / ND / OR-alternative conflict in exact-hash / resource ledger overrides commercial_ok / modification_ok!
+                    if match_basis in {"sha256_verified", "resource_verified"} and led_state == "conflict":
+                        extra_invalid = [g for g in gaps_l if "类型无效" in g or "cleared == false" in g]
+                        conds = list(led_reasons)
+                        if tier == "brand_trademark":
+                            conds.append("third_party_trademark_guidelines_apply")
+                        template["status"] = "confirmed_conflict"
+                        template["risk"] = "high"
+                        template["license"]["concluded"] = None
+                        template["license"]["conditions"] = conds
+                        template["license"]["scope_checked"] = bool(
+                            (usage.commercial_use != "unknown" or "non_commercial_restriction" in led_reasons)
+                            and all_icon_dims_known
+                            and not extra_invalid
+                        )
+                        template["missing_evidence"] = [
+                            f"图标授权台账或文件声明许可（{effective_lic_expr}）的所有可选分支均与当前使用场景冲突；不得仅凭布尔标记覆盖 NC/ND 限制",
+                            *extra_invalid,
+                        ]
+                        template["recommendations"] = [
+                            "替换为允许当前商业与修改分发场景的开源或商业授权图标，或另行取得权利人书面授权协议"
+                        ]
+                        out_list.append(template)
+                        continue
+                    if match_basis in {"sha256_verified", "resource_verified"} and led_state == "needs_info":
+                        extra_invalid = [g for g in gaps_l if "类型无效" in g or "cleared == false" in g]
+                        conds = list(led_reasons)
+                        if tier == "brand_trademark":
+                            conds.append("third_party_trademark_guidelines_apply")
+                        template["status"] = "needs_information"
+                        template["risk"] = "medium"
+                        template["license"]["concluded"] = None
+                        template["license"]["conditions"] = conds
+                        template["license"]["scope_checked"] = False
+                        template["missing_evidence"] = [
+                            f"图标授权台账声明许可（{effective_lic_expr}）包含限制条款，需补充修改/分发场景信息后方可确认清权",
+                            *extra_invalid,
+                        ]
+                        template["recommendations"] = ["补充修改与分发范围；若涉及冲突用途须替换或另行取得书面授权"]
+                        out_list.append(template)
+                        continue
+                    if ok_l and usage.commercial_use != "unknown" and all_icon_dims_known and match_basis in {"sha256_verified", "resource_verified"}:
+                        if ev.get("svg_metadata_incomplete"):
+                            template["status"] = "needs_information"
+                            template["risk"] = "medium" if usage.commercial_use == "yes" else "needs_evidence"
+                            template["license"]["concluded"] = None
+                            template["license"]["scope_checked"] = False
+                            template["missing_evidence"] = [
+                                "SVG 文件超出读取上限或编码解析异常，未能完整读取内嵌许可与 RDF 元数据，暂不自动授予 verified_license"
+                            ]
+                            template["recommendations"] = [
+                                "人工核查该 SVG 文件完整编码与尾部 RDF 元数据，确认无隐藏非商用或禁止演绎限制后再完成清权"
+                            ]
+                            out_list.append(template)
+                            continue
+                        if tier == "brand_trademark":
+                            template["status"] = "candidate_match"
+                            template["risk"] = "low"
+                            template["license"]["concluded"] = ledger.get("license") or declared_lic
+                            template["license"]["scope_checked"] = True
+                            template["license"]["conditions"] = ["third_party_trademark_guidelines_apply"]
+                            template["missing_evidence"] = [
+                                "图标图形授权已在台账核验，但涉及第三方品牌标识，仍须遵守对应品牌商标使用规范（Brand Guidelines）"
+                            ]
+                            template["recommendations"] = [
+                                "请确保仅在规范指示性场景下使用该品牌标识，避免产生官方背书或商标混淆"
+                            ]
+                        else:
+                            template["status"] = "verified_license"
+                            template["risk"] = "low"
+                            template["license"]["concluded"] = ledger.get("license") or declared_lic
+                            template["license"]["scope_checked"] = True
+                            template["missing_evidence"] = []
+                            template["recommendations"] = [
+                                "图标资产已在 --rights-ledger 授权台账按精确资源/哈希核验通过；请保留必要版权声明"
+                            ]
+                        out_list.append(template)
+                        continue
+                    elif gaps_l:
+                        template["missing_evidence"] = list(gaps_l)
+                else:
+                    dec_state, dec_reasons = evaluate_expression_usage_restrictions(declared_lic, usage)
+                    if dec_state == "conflict":
+                        conds = list(dec_reasons)
+                        if tier == "brand_trademark":
+                            conds.append("third_party_trademark_guidelines_apply")
+                        template["status"] = "confirmed_conflict"
+                        template["risk"] = "high"
+                        template["license"]["concluded"] = None
+                        template["license"]["conditions"] = conds
+                        template["license"]["scope_checked"] = bool(
+                            (usage.commercial_use != "unknown" or "non_commercial_restriction" in dec_reasons)
+                            and all_icon_dims_known
+                        )
+                        template["missing_evidence"] = [
+                            f"图标声明许可（{declared_lic}）的所有可选分支均与当前使用场景冲突"
+                        ]
+                        template["recommendations"] = [
+                            "替换为允许当前商业/修改分发场景的开源或商业授权图标，或另行取得权利人书面授权并写入 --rights-ledger"
+                        ]
+                        out_list.append(template)
+                        continue
+
+                if tier == "commercial_paid":
+                    template["status"] = "candidate_match"
+                    template["risk"] = "high" if usage.commercial_use == "yes" else "medium"
+                    template["license"]["conditions"] = ["commercial_license_required"]
+                    template["missing_evidence"] = [
+                        note or f"检测到商业付费图标资源（{icon_source}），授权台账中未查到有效商业席位或订阅凭证"
+                    ]
+                    template["recommendations"] = [
+                        "在 --rights-ledger 中补充商业图标库订阅/席位凭证，或替换为 Lucide（ISC）/ Heroicons（MIT）/ Tabler（MIT）/ Remix Icon（Apache-2.0）等开源商用图标库"
+                    ]
+                elif tier == "per_icon_author_risk":
+                    template["status"] = "needs_information"
+                    template["risk"] = "high" if usage.commercial_use == "yes" else "medium"
+                    template["license"]["conditions"] = ["per_icon_author_verification_required"]
+                    template["missing_evidence"] = [
+                        note or f"检测到多作者混杂图标平台引用（{icon_source}），平台不提供统一商用授权"
+                    ]
+                    template["recommendations"] = [
+                        "逐一核对所用每枚图标的原始上传作者与商用授权并留存截图，或统一迁移至明确宽松开源图标库（如 Lucide / IconPark / Remix Icon）"
+                    ]
+                elif tier == "brand_trademark":
+                    template["status"] = "candidate_match"
+                    template["risk"] = "medium" if usage.commercial_use in {"yes", "unknown"} else "low"
+                    template["license"]["conditions"] = ["third_party_trademark_guidelines_apply"]
+                    template["missing_evidence"] = [
+                        note or f"图标涉及第三方品牌标识（{icon_source}），开源图标库许可不授予商标使用权"
+                    ]
+                    template["recommendations"] = [
+                        "核对对应品牌官方 Brand Guidelines，仅在合理指示性说明场景下规范使用，避免误导为官方合作或背书"
+                    ]
+                elif tier == "attribution_or_mixed":
+                    template["status"] = "candidate_match"
+                    template["risk"] = "medium" if usage.commercial_use == "yes" else "low"
+                    template["license"]["conditions"] = ["retain_attribution_and_license"]
+                    template["missing_evidence"] = [
+                        note or f"图标库（{icon_source}）包含 CC-BY 或混合许可条款，须确认署名与许可文本随附"
+                    ]
+                    template["recommendations"] = [
+                        "核对对应图标集具体 LICENSE（如 Font Awesome Free 需保留 CC-BY-4.0 署名与 OFL 字体声明）"
+                    ]
+                elif tier == "aggregator":
+                    template["status"] = "needs_information"
+                    template["risk"] = "needs_evidence"
+                    template["license"]["conditions"] = ["check_sub_collection_licenses"]
+                    template["missing_evidence"] = [
+                        note or f"图标聚合包（{icon_source}）包含多套不同许可的子图标集，须核查代码实际导入的子集前缀"
+                    ]
+                    template["recommendations"] = [
+                        "结合下方代码具体 import/icon 前缀发现，逐套确认所选子图标集的许可与商标边界"
+                    ]
+                elif tier == "permissive":
+                    template["status"] = "candidate_match"
+                    template["risk"] = "low"
+                    template["license"]["concluded"] = None
+                    template["license"]["scope_checked"] = False
+                    template["license"]["conditions"] = ["retain_copyright_notice"]
+                    template["missing_evidence"] = (
+                        ["命中已知宽松开源图标库参考目录；仍请以实际安装版本包内 LICENSE 文件或 lockfile 核验为准"]
+                        if usage.commercial_use != "unknown"
+                        else [
+                            "命中已知宽松开源图标库参考目录，但尚未提供商业/分发使用场景（commercial_use=unknown）",
+                            "仍请以实际安装版本包内 LICENSE 文件为准",
+                        ]
+                    )
+                    template["recommendations"] = [
+                        f"已识别常见宽松开源图标库（参考许可：{template['license'].get('declared')}）；对外分发时请在第三方致谢/NOTICE 中保留实际版本版权声明与许可文本"
+                    ]
+                else:
+                    template["status"] = "needs_information"
+                    template["risk"] = "needs_evidence"
+                    template["missing_evidence"] = [
+                        note or f"代码引用了自定义/本地图标文件（{icon_source}），缺少原创设计稿或第三方图库授权凭证"
+                    ]
+                    template["recommendations"] = [
+                        "确认该本地图标是团队原创（保留设计源文件）或补充第三方来源与商用授权至 --rights-ledger"
+                    ]
+
+                out_list.append(template)
+            evaluated_map[asset_key] = out_list
+
+        return WorkspaceDetectorResult(
+            raw=result.raw,
+            findings_by_asset=evaluated_map,
+            derived_assets=result.derived_assets,
+            failed_asset_ids=result.failed_asset_ids,
+            errors=result.errors,
+            warnings=result.warnings,
+        )
