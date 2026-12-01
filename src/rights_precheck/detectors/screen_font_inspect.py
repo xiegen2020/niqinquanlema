@@ -14,9 +14,22 @@ import threading
 from typing import TYPE_CHECKING, Any, Callable, Protocol
 import unicodedata
 
-import cv2
-import numpy as np
-from PIL import Image, ImageDraw, ImageFont
+try:
+    import cv2
+except ModuleNotFoundError:
+    cv2 = None  # type: ignore[assignment]
+
+try:
+    import numpy as np
+except ModuleNotFoundError:
+    np = None  # type: ignore[assignment]
+
+try:
+    from PIL import Image, ImageDraw, ImageFont
+except ModuleNotFoundError:
+    Image = None  # type: ignore[assignment]
+    ImageDraw = None  # type: ignore[assignment]
+    ImageFont = None  # type: ignore[assignment]
 
 from rights_precheck import __version__
 from rights_precheck.detectors.base import (
@@ -153,6 +166,8 @@ def _composite_alpha_to_bgr(img: np.ndarray) -> np.ndarray:
     if img.ndim == 2:
         return cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
     channels = img.shape[2]
+    if channels == 1:
+        return cv2.cvtColor(img[:, :, 0], cv2.COLOR_GRAY2BGR)
     if channels == 3:
         return img
     if channels == 4:
@@ -2444,20 +2459,24 @@ def _extract_frame_pts_ms(item: "InventoryItem") -> int | None:
     return None
 
 
-def _find_proxy_frame_dimensions(work_root: Path, pts_ms: int) -> tuple[int, int] | None:
-    """Locate proxy_<pts_ms>ms.png under work/video_pipeline to recover proxy coordinate dimensions."""
-    vp_work = work_root / "video_pipeline"
-    if not vp_work.is_dir():
+def _find_proxy_frame_dimensions(
+    work_root: Path,
+    pts_ms: int,
+    *,
+    video_subdir_key: str | None = None,
+) -> tuple[int, int] | None:
+    """Locate the owning video's proxy_<pts_ms>ms.png under work/video_pipeline/<hash16>/."""
+    if not video_subdir_key:
         return None
-    target_name = f"proxy_{int(pts_ms)}ms.png"
-    for cand in vp_work.rglob(target_name):
-        if cand.is_file():
-            try:
-                with Image.open(cand) as im:
-                    return int(im.width), int(im.height)
-            except Exception:
-                continue
-    return None
+    vp_work = work_root / "video_pipeline" / video_subdir_key
+    cand = vp_work / f"proxy_{int(pts_ms)}ms.png"
+    if not cand.is_file():
+        return None
+    try:
+        with Image.open(cand) as im:
+            return int(im.width), int(im.height)
+    except Exception:
+        return None
 
 
 def _extract_ocr_events_from_payload(
@@ -2469,6 +2488,7 @@ def _extract_ocr_events_from_payload(
     parent_asset_id: str | None,
     frame_pts_ms: int | None,
     work_root: Path,
+    video_subdir_key: str | None = None,
 ) -> tuple[list[dict[str, Any]], int | None]:
     """Parse precomputed OCR events from either `video_timeline.json` or `video_pipeline/workspace.json`."""
     if not isinstance(payload, dict):
@@ -2500,12 +2520,15 @@ def _extract_ocr_events_from_payload(
 
     # Schema 1: video_pipeline.py `videos` -> `timeline_events`
     if videos_list is not None:
-        target_videos = [
-            v for v in videos_list
-            if isinstance(v, dict) and parent_asset_id and v.get("asset_id") == parent_asset_id
-        ]
-        if not target_videos and len(videos_list) == 1 and isinstance(videos_list[0], dict):
+        if parent_asset_id:
+            target_videos = [
+                v for v in videos_list
+                if isinstance(v, dict) and v.get("asset_id") == parent_asset_id
+            ]
+        elif len(videos_list) == 1 and isinstance(videos_list[0], dict):
             target_videos = [videos_list[0]]
+        else:
+            target_videos = []
         for vid in target_videos:
             t_events = vid.get("timeline_events")
             if not isinstance(t_events, list):
@@ -2533,15 +2556,31 @@ def _extract_ocr_events_from_payload(
                 )
                 if _entry_matches_frame(ev) or pts_match:
                     ev_copy = deepcopy(ev)
-                    if (
-                        "bbox" in ev_copy
-                        and "frame_width" not in ev_copy
-                        and "frame_height" not in ev_copy
-                        and ev_pts is not None
-                    ):
-                        proxy_dims = _find_proxy_frame_dimensions(work_root, int(round(float(ev_pts))))
-                        if proxy_dims is not None:
-                            ev_copy["frame_width"], ev_copy["frame_height"] = proxy_dims
+                    has_bbox_norm = (
+                        isinstance(ev_copy.get("bbox_norm"), (list, tuple))
+                        and len(ev_copy["bbox_norm"]) == 4
+                    )
+                    has_frame_dims = (
+                        isinstance(ev_copy.get("frame_width"), (int, float))
+                        and ev_copy["frame_width"] > 0
+                        and isinstance(ev_copy.get("frame_height"), (int, float))
+                        and ev_copy["frame_height"] > 0
+                    )
+                    if not has_bbox_norm and not has_frame_dims:
+                        proxy_dims = (
+                            _find_proxy_frame_dimensions(
+                                work_root,
+                                int(round(float(ev_pts))),
+                                video_subdir_key=video_subdir_key,
+                            )
+                            if ev_pts is not None
+                            else None
+                        )
+                        if proxy_dims is None:
+                            # Cannot verify 480px proxy dimensions (e.g. cache-hit video_pipeline);
+                            # do NOT misapply proxy coords 1:1 to full-res frame — let Scale 1 OCR run.
+                            continue
+                        ev_copy["frame_width"], ev_copy["frame_height"] = proxy_dims
                     matched_events.append(ev_copy)
         if matched_events:
             return matched_events, resolved_pts
@@ -2699,7 +2738,14 @@ class ScreenFontInspectionDetector(Detector):
 
     def check_available(self) -> AvailabilityResult:
         missing_mods: list[str] = []
-        for mod_name in ("PIL.Image", "PIL.ImageFont", "cv2", "numpy", "skimage.metrics"):
+        for mod_name in (
+            "PIL.Image",
+            "PIL.ImageFont",
+            "cv2",
+            "numpy",
+            "skimage.metrics",
+            "fontTools.ttLib",
+        ):
             try:
                 importlib.import_module(mod_name)
             except Exception:
@@ -2813,6 +2859,9 @@ class ScreenFontInspectionDetector(Detector):
             work_parent / "raw" / "video_pipeline" / "workspace.json",
         ]
 
+        parent_dir_name = item.absolute_path.parent.name
+        video_subdir_key = parent_dir_name[:16] if parent_dir_name else None
+
         resolved_pts = frame_pts
         for cand_path in candidates:
             if cand_path not in json_cache:
@@ -2834,12 +2883,296 @@ class ScreenFontInspectionDetector(Detector):
                 parent_asset_id=asset.parent_asset_id,
                 frame_pts_ms=resolved_pts,
                 work_root=work_parent,
+                video_subdir_key=video_subdir_key,
             )
             if pts is not None:
                 resolved_pts = pts
             if events:
                 return events, resolved_pts
         return [], resolved_pts
+
+    def _inspect_single_image(
+        self,
+        item: "InventoryItem",
+        run_ctx: RunContext,
+        *,
+        crops_dir: Path,
+        has_local_corpus: bool,
+        timeline_json_cache: dict[Path, Any],
+    ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        asset = item.asset
+        image_bgr, scale_to_orig = load_image_bounded(item.absolute_path, max_dim=2400)
+
+        img_h, img_w = image_bgr.shape[:2]
+        precomputed_ocr: list[dict[str, Any]] | None = None
+        video_pts_ms: int | None = None
+        if asset.parent_asset_id:
+            loaded_events, video_pts_ms = self._load_video_timeline_for_item(
+                item, run_ctx, timeline_json_cache
+            )
+            if loaded_events:
+                precomputed_ocr = loaded_events
+
+        regions = detect_text_regions_multiscale(
+            image_bgr,
+            ocr_engine_factory=self._ocr_engine_factory,
+            precomputed_ocr=precomputed_ocr,
+        )
+
+        asset_stem = asset.asset_id[6:] if asset.asset_id.startswith("asset_") else asset.asset_id
+        asset_short = re.sub(r"[^A-Za-z0-9_-]", "_", asset_stem)[:16] or "img"
+
+        region_crops_map: dict[int, list[ExtractedCharCrop]] = {}
+        raw_region_records: list[dict[str, Any]] = []
+
+        for r_idx, region in enumerate(regions):
+            crop_bgr, crop_box = expand_and_crop_region(image_bgr, region.poly)
+            crop_file = crops_dir / f"{asset_short}_r{r_idx}.png"
+            if _save_png_unicode(crop_file, crop_bgr):
+                region.crop_path = crop_file.relative_to(run_ctx.work_dir).as_posix()
+
+            art_flag, art_reasons, _cleaned_mask = analyze_artistic_effects(
+                crop_bgr,
+                rec_failed=region.rec_failed,
+                ocr_conf=region.ocr_conf,
+            )
+            if art_flag:
+                region.artistic_text_detected = True
+            for rsn in art_reasons:
+                if rsn not in region.artistic_reasons:
+                    region.artistic_reasons.append(rsn)
+
+            extracted_chars: list[ExtractedCharCrop] = []
+            if (not region.rec_failed) and region.text.strip():
+                if region.scale == "single_char_direct":
+                    line_bgr = crop_bgr
+                else:
+                    padded_poly = _pad_quad_for_rectification(region.poly, img_w, img_h)
+                    line_bgr = rectify_text_line(image_bgr, padded_poly)
+                if art_flag:
+                    base_line_mask, _ = extract_dual_polarity_mask(line_bgr)
+                    core_line_mask = _maybe_strip_mild_outline_lab(line_bgr, base_line_mask)
+                    if (
+                        cv2.countNonZero(core_line_mask) >= 30
+                        and not np.array_equal(core_line_mask, base_line_mask)
+                    ):
+                        core_gray = np.where(core_line_mask > 0, 20, 250).astype(np.uint8)
+                        line_bgr = cv2.cvtColor(core_gray, cv2.COLOR_GRAY2BGR)
+                extracted_chars = segment_line_into_chars(
+                    line_bgr,
+                    region.text,
+                    word_boxes=region.word_boxes,
+                    region_index=r_idx,
+                )
+            region_crops_map[r_idx] = extracted_chars
+            raw_region_records.append(
+                {
+                    "region_index": r_idx,
+                    "bbox": [round(float(v), 1) for v in region.bbox],
+                    "crop_box": crop_box,
+                    "text": region.text,
+                    "ocr_conf": round(float(region.ocr_conf), 4),
+                    "scale": region.scale,
+                    "crop_path": region.crop_path,
+                    "artistic_text_detected": region.artistic_text_detected,
+                    "artistic_reasons": list(region.artistic_reasons),
+                    "rec_failed": region.rec_failed,
+                    "char_crop_count": len(extracted_chars),
+                }
+            )
+
+        # Cluster recognized regions and rec_failed artistic regions separately so
+        # unrecognized artistic text is never silently swallowed by normal text.
+        region_to_idx = {id(r): idx for idx, r in enumerate(regions)}
+        rec_regions = [r for r in regions if not r.rec_failed]
+        failed_regions = [r for r in regions if r.rec_failed]
+
+        all_clusters: list[tuple[str, list[DetectedTextRegion]]] = []
+        for cid, members in cluster_regions_by_style(rec_regions).items():
+            all_clusters.append((cid, members))
+        for idx_f, (_cid, members) in enumerate(cluster_regions_by_style(failed_regions).items()):
+            all_clusters.append((f"artistic_{idx_f}", members))
+
+        cluster_summaries: list[dict[str, Any]] = []
+        asset_findings: list[dict[str, Any]] = []
+        for c_idx, (cluster_id, members) in enumerate(all_clusters):
+            cluster_crops: list[ExtractedCharCrop] = []
+            for reg in members:
+                r_idx = region_to_idx[id(reg)]
+                cluster_crops.extend(region_crops_map.get(r_idx, []))
+
+            selected_crops = select_discriminative_chars(cluster_crops, max_chars=10)
+            char_crop_paths: list[str] = []
+            for k, ch_crop in enumerate(selected_crops[:3]):
+                char_img = cv2.copyMakeBorder(
+                    255 - ch_crop.glyph_mask,
+                    4,
+                    4,
+                    4,
+                    4,
+                    cv2.BORDER_CONSTANT,
+                    value=255,
+                )
+                ch_file = crops_dir / f"{asset_short}_c{c_idx}_ch{k}.png"
+                if _save_png_unicode(ch_file, char_img):
+                    rel_ch = ch_file.relative_to(run_ctx.work_dir).as_posix()
+                    ch_crop.crop_path = rel_ch
+                    char_crop_paths.append(rel_ch)
+
+            cluster_artistic = any(r.artistic_text_detected for r in members)
+            cluster_rec_failed = all(r.rec_failed for r in members)
+            cluster_artistic_reasons: list[str] = []
+            for r in members:
+                for rsn in r.artistic_reasons:
+                    if rsn not in cluster_artistic_reasons:
+                        cluster_artistic_reasons.append(rsn)
+
+            if selected_crops and has_local_corpus and not cluster_rec_failed:
+                match_result = self.matcher.match_crops(selected_crops, top_k=5)
+            else:
+                match_result = {
+                    "matched_chars": 0,
+                    "total_chars_attempted": len(selected_crops),
+                    "distinct_fonts_compared": 0,
+                    "top1_score": None,
+                    "top2_score": None,
+                    "margin": None,
+                    "consensus_ratio": 0.0,
+                    "top_candidates": [],
+                }
+
+            method = (
+                "screen_artistic_text_detected"
+                if (cluster_artistic and (cluster_rec_failed or not selected_crops))
+                else "screen_font_glyph_match"
+            )
+
+            crop_paths: list[str] = []
+            for r in members:
+                if r.crop_path and r.crop_path not in crop_paths:
+                    crop_paths.append(r.crop_path)
+            for cp in char_crop_paths:
+                if cp not in crop_paths:
+                    crop_paths.append(cp)
+
+            ocr_text_sample = " | ".join(
+                r.text.strip() for r in members if r.text.strip()
+            )[:160]
+
+            cluster_pts_ms = video_pts_ms
+            for r in members:
+                meta_pts = r.source_meta.get("pts_ms")
+                if isinstance(meta_pts, (int, float)):
+                    cluster_pts_ms = int(round(meta_pts))
+                    break
+
+            bx1 = round(min(r.bbox[0] for r in members), 1)
+            by1 = round(min(r.bbox[1] for r in members), 1)
+            bx2 = round(max(r.bbox[2] for r in members), 1)
+            by2 = round(max(r.bbox[3] for r in members), 1)
+            location: dict[str, Any] = {"bbox": [bx1, by1, bx2, by2]}
+            if cluster_pts_ms is not None:
+                location["pts_ms"] = cluster_pts_ms
+
+            top_candidates = list(match_result.get("top_candidates") or [])
+            top1 = top_candidates[0] if top_candidates else None
+            candidate: dict[str, Any] = (
+                {
+                    "title": top1.get("display_name") or top1.get("family"),
+                    "font_id": top1.get("font_id"),
+                    "source_url": top1.get("source_url") or None,
+                    "license_category": top1.get("license_category"),
+                }
+                if isinstance(top1, dict)
+                else {
+                    "title": None,
+                    "author": None,
+                    "version": None,
+                    "source_url": None,
+                    "landing_page": None,
+                }
+            )
+            license_info: dict[str, Any] = {
+                "declared": None,
+                "detected": top1.get("license_spdx") if isinstance(top1, dict) else None,
+                "concluded": None,
+                "license_url": (top1.get("source_url") or None) if isinstance(top1, dict) else None,
+                "conditions": [],
+                "scope_checked": False,
+            }
+            evidence: dict[str, Any] = {
+                "raw_score": match_result.get("top1_score"),
+                "calibrated_confidence": None,
+                "style_cluster_id": cluster_id,
+                "region_count": len(members),
+                "ocr_text_sample": ocr_text_sample,
+                "selected_chars": [c.char for c in selected_crops],
+                "matched_chars": match_result.get("matched_chars", 0),
+                "total_chars_attempted": match_result.get("total_chars_attempted", 0),
+                "distinct_fonts_compared": match_result.get("distinct_fonts_compared", 0),
+                "top1_score": match_result.get("top1_score"),
+                "top2_score": match_result.get("top2_score"),
+                "margin": match_result.get("margin"),
+                "consensus_ratio": match_result.get("consensus_ratio", 0.0),
+                "top_candidates": top_candidates,
+                "artistic_text_detected": cluster_artistic,
+                "artistic_reasons": cluster_artistic_reasons,
+                "rec_failed": cluster_rec_failed,
+                "has_local_corpus": has_local_corpus,
+                "crop_paths": crop_paths,
+                "reused_video_timeline": bool(precomputed_ocr),
+            }
+            if cluster_pts_ms is not None:
+                evidence["video_pts_ms"] = cluster_pts_ms
+
+            asset_findings.append(
+                {
+                    "method": method,
+                    "status": "needs_information",
+                    "risk": "medium",
+                    "location": location,
+                    "candidate": candidate,
+                    "license": license_info,
+                    "evidence": evidence,
+                    "coverage": {
+                        "database": (
+                            "local-free-font-glyph-matcher"
+                            if has_local_corpus
+                            else "screen-ocr-crop-only"
+                        ),
+                        "limitations": [
+                            "画面字形比对仅基于本地已同步/挂载的免费商用字体动态渲染候选，不替代原始字库文件 SHA-256 核验",
+                            "重度艺术字、单字或极少字符样本、低分或低分差匹配一律默认存疑并保留完整截图供人工复核",
+                        ],
+                    },
+                }
+            )
+            cluster_summaries.append(
+                {
+                    "cluster_id": cluster_id,
+                    "method": method,
+                    "region_count": len(members),
+                    "selected_chars": [c.char for c in selected_crops],
+                    "top1_score": match_result.get("top1_score"),
+                    "margin": match_result.get("margin"),
+                    "consensus_ratio": match_result.get("consensus_ratio"),
+                    "artistic_text_detected": cluster_artistic,
+                    "crop_paths": crop_paths,
+                }
+            )
+
+        raw_record = {
+            "asset_id": asset.asset_id,
+            "path": asset.path,
+            "image_size": [img_w, img_h],
+            "scale_to_orig": round(float(scale_to_orig), 4),
+            "reused_video_timeline": bool(precomputed_ocr),
+            "video_pts_ms": video_pts_ms,
+            "region_count": len(regions),
+            "regions": raw_region_records,
+            "clusters": cluster_summaries,
+        }
+        return raw_record, asset_findings
 
     def detect_workspace(
         self,
@@ -2870,284 +3203,46 @@ class ScreenFontInspectionDetector(Detector):
                 continue
 
             try:
-                image_bgr, scale_to_orig = load_image_bounded(item.absolute_path, max_dim=2400)
+                raw_record, asset_findings = self._inspect_single_image(
+                    item,
+                    run_ctx,
+                    crops_dir=crops_dir,
+                    has_local_corpus=has_local_corpus,
+                    timeline_json_cache=timeline_json_cache,
+                )
             except Exception as exc:
                 failed_asset_ids.append(asset.asset_id)
+                err_code = (
+                    "screen_font_image_load_failed"
+                    if isinstance(exc, (FileNotFoundError, ValueError, OSError))
+                    else "screen_font_inspect_failed"
+                )
                 errors.append(
                     {
-                        "code": "screen_font_image_load_failed",
+                        "code": err_code,
                         "path": asset.path,
-                        "message": f"无法解码待检测图像: {exc}",
+                        "message": f"画面字体检测失败: {exc}",
                         "retryable": True,
+                    }
+                )
+                findings_by_asset.setdefault(asset.asset_id, []).append(
+                    {
+                        "method": "screen_font_inspect_error",
+                        "status": "not_detectable",
+                        "risk": "not_assessable",
+                        "_skip_policy": True,
+                        "evidence": {"failure_reason": str(exc)},
+                        "missing_evidence": [f"画面字体检测失败: {exc}"],
+                        "recommendations": [
+                            "请检查图像文件完整性或人工核验画面文字及商业字库授权"
+                        ],
                     }
                 )
                 continue
 
-            img_h, img_w = image_bgr.shape[:2]
-            precomputed_ocr: list[dict[str, Any]] | None = None
-            video_pts_ms: int | None = None
-            if asset.parent_asset_id:
-                loaded_events, video_pts_ms = self._load_video_timeline_for_item(
-                    item, run_ctx, timeline_json_cache
-                )
-                if loaded_events:
-                    precomputed_ocr = loaded_events
-
-            regions = detect_text_regions_multiscale(
-                image_bgr,
-                ocr_engine_factory=self._ocr_engine_factory,
-                precomputed_ocr=precomputed_ocr,
-            )
-
-            asset_stem = asset.asset_id[6:] if asset.asset_id.startswith("asset_") else asset.asset_id
-            asset_short = re.sub(r"[^A-Za-z0-9_-]", "_", asset_stem)[:16] or "img"
-
-            region_crops_map: dict[int, list[ExtractedCharCrop]] = {}
-            raw_region_records: list[dict[str, Any]] = []
-
-            for r_idx, region in enumerate(regions):
-                crop_bgr, crop_box = expand_and_crop_region(image_bgr, region.poly)
-                crop_file = crops_dir / f"{asset_short}_r{r_idx}.png"
-                if _save_png_unicode(crop_file, crop_bgr):
-                    region.crop_path = crop_file.relative_to(run_ctx.work_dir).as_posix()
-
-                art_flag, art_reasons, _cleaned_mask = analyze_artistic_effects(
-                    crop_bgr,
-                    rec_failed=region.rec_failed,
-                    ocr_conf=region.ocr_conf,
-                )
-                if art_flag:
-                    region.artistic_text_detected = True
-                for rsn in art_reasons:
-                    if rsn not in region.artistic_reasons:
-                        region.artistic_reasons.append(rsn)
-
-                extracted_chars: list[ExtractedCharCrop] = []
-                if (not region.rec_failed) and region.text.strip():
-                    if region.scale == "single_char_direct":
-                        line_bgr = crop_bgr
-                    else:
-                        padded_poly = _pad_quad_for_rectification(region.poly, img_w, img_h)
-                        line_bgr = rectify_text_line(image_bgr, padded_poly)
-                    if art_flag:
-                        base_line_mask, _ = extract_dual_polarity_mask(line_bgr)
-                        core_line_mask = _maybe_strip_mild_outline_lab(line_bgr, base_line_mask)
-                        if (
-                            cv2.countNonZero(core_line_mask) >= 30
-                            and not np.array_equal(core_line_mask, base_line_mask)
-                        ):
-                            line_bgr = np.where(
-                                core_line_mask[:, :, None] > 0, 20, 250
-                            ).astype(np.uint8)
-                    extracted_chars = segment_line_into_chars(
-                        line_bgr,
-                        region.text,
-                        word_boxes=region.word_boxes,
-                        region_index=r_idx,
-                    )
-                region_crops_map[r_idx] = extracted_chars
-                raw_region_records.append(
-                    {
-                        "region_index": r_idx,
-                        "bbox": [round(float(v), 1) for v in region.bbox],
-                        "crop_box": crop_box,
-                        "text": region.text,
-                        "ocr_conf": round(float(region.ocr_conf), 4),
-                        "scale": region.scale,
-                        "crop_path": region.crop_path,
-                        "artistic_text_detected": region.artistic_text_detected,
-                        "artistic_reasons": list(region.artistic_reasons),
-                        "rec_failed": region.rec_failed,
-                        "char_crop_count": len(extracted_chars),
-                    }
-                )
-
-            # Cluster recognized regions and rec_failed artistic regions separately so
-            # unrecognized artistic text is never silently swallowed by normal text.
-            region_to_idx = {id(r): idx for idx, r in enumerate(regions)}
-            rec_regions = [r for r in regions if not r.rec_failed]
-            failed_regions = [r for r in regions if r.rec_failed]
-
-            all_clusters: list[tuple[str, list[DetectedTextRegion]]] = []
-            for cid, members in cluster_regions_by_style(rec_regions).items():
-                all_clusters.append((cid, members))
-            for idx_f, (_cid, members) in enumerate(cluster_regions_by_style(failed_regions).items()):
-                all_clusters.append((f"artistic_{idx_f}", members))
-
-            cluster_summaries: list[dict[str, Any]] = []
-            for c_idx, (cluster_id, members) in enumerate(all_clusters):
-                cluster_crops: list[ExtractedCharCrop] = []
-                for reg in members:
-                    r_idx = region_to_idx[id(reg)]
-                    cluster_crops.extend(region_crops_map.get(r_idx, []))
-
-                selected_crops = select_discriminative_chars(cluster_crops, max_chars=10)
-                char_crop_paths: list[str] = []
-                for k, ch_crop in enumerate(selected_crops[:3]):
-                    char_img = cv2.copyMakeBorder(
-                        255 - ch_crop.glyph_mask,
-                        4,
-                        4,
-                        4,
-                        4,
-                        cv2.BORDER_CONSTANT,
-                        value=255,
-                    )
-                    ch_file = crops_dir / f"{asset_short}_c{c_idx}_ch{k}.png"
-                    if _save_png_unicode(ch_file, char_img):
-                        rel_ch = ch_file.relative_to(run_ctx.work_dir).as_posix()
-                        ch_crop.crop_path = rel_ch
-                        char_crop_paths.append(rel_ch)
-
-                cluster_artistic = any(r.artistic_text_detected for r in members)
-                cluster_rec_failed = all(r.rec_failed for r in members)
-                cluster_artistic_reasons: list[str] = []
-                for r in members:
-                    for rsn in r.artistic_reasons:
-                        if rsn not in cluster_artistic_reasons:
-                            cluster_artistic_reasons.append(rsn)
-
-                if selected_crops and has_local_corpus and not cluster_rec_failed:
-                    match_result = self.matcher.match_crops(selected_crops, top_k=5)
-                else:
-                    match_result = {
-                        "matched_chars": 0,
-                        "total_chars_attempted": len(selected_crops),
-                        "distinct_fonts_compared": 0,
-                        "top1_score": None,
-                        "top2_score": None,
-                        "margin": None,
-                        "consensus_ratio": 0.0,
-                        "top_candidates": [],
-                    }
-
-                method = (
-                    "screen_artistic_text_detected"
-                    if (cluster_artistic and (cluster_rec_failed or not selected_crops))
-                    else "screen_font_glyph_match"
-                )
-
-                crop_paths: list[str] = []
-                for r in members:
-                    if r.crop_path and r.crop_path not in crop_paths:
-                        crop_paths.append(r.crop_path)
-                for cp in char_crop_paths:
-                    if cp not in crop_paths:
-                        crop_paths.append(cp)
-
-                ocr_text_sample = " | ".join(
-                    r.text.strip() for r in members if r.text.strip()
-                )[:160]
-
-                cluster_pts_ms = video_pts_ms
-                for r in members:
-                    meta_pts = r.source_meta.get("pts_ms")
-                    if isinstance(meta_pts, (int, float)):
-                        cluster_pts_ms = int(round(meta_pts))
-                        break
-
-                bx1 = round(min(r.bbox[0] for r in members), 1)
-                by1 = round(min(r.bbox[1] for r in members), 1)
-                bx2 = round(max(r.bbox[2] for r in members), 1)
-                by2 = round(max(r.bbox[3] for r in members), 1)
-                location: dict[str, Any] = {"bbox": [bx1, by1, bx2, by2]}
-                if cluster_pts_ms is not None:
-                    location["pts_ms"] = cluster_pts_ms
-
-                top_candidates = list(match_result.get("top_candidates") or [])
-                top1 = top_candidates[0] if top_candidates else None
-                candidate: dict[str, Any] = (
-                    {
-                        "title": top1.get("display_name") or top1.get("family"),
-                        "font_id": top1.get("font_id"),
-                        "source_url": top1.get("source_url") or None,
-                        "license_category": top1.get("license_category"),
-                    }
-                    if isinstance(top1, dict)
-                    else {}
-                )
-                license_info: dict[str, Any] = {
-                    "declared": None,
-                    "detected": top1.get("license_spdx") if isinstance(top1, dict) else None,
-                    "concluded": None,
-                    "license_url": (top1.get("source_url") or None) if isinstance(top1, dict) else None,
-                    "conditions": [],
-                    "scope_checked": False,
-                }
-                evidence: dict[str, Any] = {
-                    "raw_score": match_result.get("top1_score"),
-                    "calibrated_confidence": None,
-                    "style_cluster_id": cluster_id,
-                    "region_count": len(members),
-                    "ocr_text_sample": ocr_text_sample,
-                    "selected_chars": [c.char for c in selected_crops],
-                    "matched_chars": match_result.get("matched_chars", 0),
-                    "total_chars_attempted": match_result.get("total_chars_attempted", 0),
-                    "distinct_fonts_compared": match_result.get("distinct_fonts_compared", 0),
-                    "top1_score": match_result.get("top1_score"),
-                    "top2_score": match_result.get("top2_score"),
-                    "margin": match_result.get("margin"),
-                    "consensus_ratio": match_result.get("consensus_ratio", 0.0),
-                    "top_candidates": top_candidates,
-                    "artistic_text_detected": cluster_artistic,
-                    "artistic_reasons": cluster_artistic_reasons,
-                    "rec_failed": cluster_rec_failed,
-                    "has_local_corpus": has_local_corpus,
-                    "crop_paths": crop_paths,
-                    "reused_video_timeline": bool(precomputed_ocr),
-                }
-                if cluster_pts_ms is not None:
-                    evidence["video_pts_ms"] = cluster_pts_ms
-
-                findings_by_asset.setdefault(asset.asset_id, []).append(
-                    {
-                        "method": method,
-                        "status": "needs_information",
-                        "risk": "medium",
-                        "location": location,
-                        "candidate": candidate,
-                        "license": license_info,
-                        "evidence": evidence,
-                        "coverage": {
-                            "database": (
-                                "local-free-font-glyph-matcher"
-                                if has_local_corpus
-                                else "screen-ocr-crop-only"
-                            ),
-                            "limitations": [
-                                "画面字形比对仅基于本地已同步/挂载的免费商用字体动态渲染候选，不替代原始字库文件 SHA-256 核验",
-                                "重度艺术字、单字或极少字符样本、低分或低分差匹配一律默认存疑并保留完整截图供人工复核",
-                            ],
-                        },
-                    }
-                )
-                cluster_summaries.append(
-                    {
-                        "cluster_id": cluster_id,
-                        "method": method,
-                        "region_count": len(members),
-                        "selected_chars": [c.char for c in selected_crops],
-                        "top1_score": match_result.get("top1_score"),
-                        "margin": match_result.get("margin"),
-                        "consensus_ratio": match_result.get("consensus_ratio"),
-                        "artistic_text_detected": cluster_artistic,
-                        "crop_paths": crop_paths,
-                    }
-                )
-
-            raw_images.append(
-                {
-                    "asset_id": asset.asset_id,
-                    "path": asset.path,
-                    "image_size": [img_w, img_h],
-                    "scale_to_orig": round(float(scale_to_orig), 4),
-                    "reused_video_timeline": bool(precomputed_ocr),
-                    "video_pts_ms": video_pts_ms,
-                    "region_count": len(regions),
-                    "regions": raw_region_records,
-                    "clusters": cluster_summaries,
-                }
-            )
+            raw_images.append(raw_record)
+            if asset_findings:
+                findings_by_asset.setdefault(asset.asset_id, []).extend(asset_findings)
 
         return WorkspaceDetectorResult(
             raw={
@@ -3170,6 +3265,11 @@ class ScreenFontInspectionDetector(Detector):
             out_list: list[dict[str, Any]] = []
             for raw_template in templates:
                 template = deepcopy(raw_template)
+                if template.get("_skip_policy"):
+                    template.pop("_skip_policy", None)
+                    out_list.append(template)
+                    continue
+
                 ev = template.get("evidence", {}) if isinstance(template.get("evidence"), dict) else {}
                 match_result = {
                     "matched_chars": ev.get("matched_chars", 0),
@@ -3203,6 +3303,16 @@ class ScreenFontInspectionDetector(Detector):
                         "scope_checked": False,
                     },
                 )
+                if status != "candidate_match":
+                    template["candidate"] = {
+                        "title": None,
+                        "author": None,
+                        "version": None,
+                        "source_url": None,
+                        "landing_page": None,
+                    }
+                    lic["detected"] = None
+                    lic["license_url"] = None
                 lic["conditions"] = conditions
                 template["missing_evidence"] = missing_evidence
                 template["recommendations"] = recommendations

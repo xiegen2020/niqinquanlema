@@ -1303,11 +1303,50 @@ def test_screen_font_detector_saves_crops_and_reuses_video_timeline(tmp_path: Pa
     for rel_crop in fb["evidence"]["crop_paths"]:
         assert (work_b / rel_crop).is_file()
 
-    # (c) Also verify real video_pipeline.py raw/video_pipeline/workspace.json schema lookup
-    work_c = tmp_path / "run_c" / "work" / "screen_font_inspect"
-    work_c.mkdir(parents=True, exist_ok=True)
-    raw_vp_dir = tmp_path / "run_c" / "raw" / "video_pipeline"
-    raw_vp_dir.mkdir(parents=True, exist_ok=True)
+    # (c) Verify real video_pipeline.py raw/video_pipeline/workspace.json 480px proxy scaling,
+    # cross-video proxy isolation, cache-hit fallback, and mismatched parent_asset_id isolation
+    full_w, full_h = 960, 540
+    proxy_w, proxy_h = 480, 270
+    full_frame = np.full((full_h, full_w, 3), 20, dtype=np.uint8)
+    sub_strip = _render_text_bgr(
+        "片头解说字幕",
+        font_path=font_path,
+        font_size=54,
+        bg_rgb=(20, 20, 20),
+        fg_rgb=(245, 245, 245),
+        padding=12,
+    )
+    sh, sw = sub_strip.shape[:2]
+    y_off, x_off = 380, max(20, (full_w - sw) // 2)
+    full_frame[y_off : min(full_h, y_off + sh), x_off : min(full_w, x_off + sw)] = sub_strip[
+        : min(sh, full_h - y_off), : min(sw, full_w - x_off)
+    ]
+
+    video1_hash = "1" * 64
+    video2_hash = "2" * 64
+    derived_v1 = tmp_path / "derived" / "video_pipeline" / video1_hash
+    derived_v1.mkdir(parents=True, exist_ok=True)
+    full_frame_path = derived_v1 / "frame_00_2500ms_deadbeef.png"
+    ok, buf = cv2.imencode(".png", full_frame)
+    assert ok
+    full_frame_path.write_bytes(buf.tobytes())
+
+    full_frame_asset = Asset(
+        asset_id="asset_frame_2500",
+        content_id="sha256:" + ("e" * 64),
+        kind="image",
+        path="demo.mp4#frame:pts_2500ms",
+        mime="image/png",
+        size=full_frame_path.stat().st_size,
+        source_path="demo.mp4",
+        container_path="frame:pts_2500ms",
+        parent_asset_id="asset_video_1",
+        location={"start_ms": 2500, "end_ms": 2500},
+        metadata={"local_extracted_path": str(full_frame_path), "pts_ms": 2500},
+    )
+
+    # Proxy-space bbox (480x270) corresponding to 2x full-res [120, 360, 840, 480]
+    proxy_bbox = [60.0, 180.0, 420.0, 240.0]
     ws_payload = {
         "result": {
             "raw": {
@@ -1329,7 +1368,7 @@ def test_screen_font_detector_saves_crops_and_reuses_video_timeline(tmp_path: Pa
                                 "pts_ms": 2500,
                                 "text_raw": "片头解说字幕",
                                 "text_norm": "片头解说字幕",
-                                "bbox": [30.0, 30.0, float(frame_w - 30), float(frame_h - 30)],
+                                "bbox": proxy_bbox,
                                 "ocr_conf": 0.92,
                             },
                         ],
@@ -1338,28 +1377,103 @@ def test_screen_font_detector_saves_crops_and_reuses_video_timeline(tmp_path: Pa
             }
         }
     }
-    (raw_vp_dir / "workspace.json").write_text(
-        json.dumps(ws_payload, ensure_ascii=False), encoding="utf-8"
-    )
-    ocr_calls_c: list[dict[str, Any]] = []
 
-    class _TrackingOCRC:
+    # (c-i) Matching video's proxy PNG exists alongside ANOTHER video's vertical proxy (480x640)
+    work_c1 = tmp_path / "run_c1" / "work" / "screen_font_inspect"
+    work_c1.mkdir(parents=True, exist_ok=True)
+    raw_vp_c1 = tmp_path / "run_c1" / "raw" / "video_pipeline"
+    raw_vp_c1.mkdir(parents=True, exist_ok=True)
+    (raw_vp_c1 / "workspace.json").write_text(json.dumps(ws_payload, ensure_ascii=False), encoding="utf-8")
+
+    # Conflicting decoy proxy from another video (480x640 vertical!) placed in video2_hash[:16]
+    vp_work_v2 = tmp_path / "run_c1" / "work" / "video_pipeline" / video2_hash[:16]
+    vp_work_v2.mkdir(parents=True, exist_ok=True)
+    ok, buf = cv2.imencode(".png", np.zeros((640, 480, 3), dtype=np.uint8))
+    assert ok
+    (vp_work_v2 / "proxy_2500ms.png").write_bytes(buf.tobytes())
+
+    # True owning video's proxy (480x270) placed in video1_hash[:16]
+    vp_work_v1 = tmp_path / "run_c1" / "work" / "video_pipeline" / video1_hash[:16]
+    vp_work_v1.mkdir(parents=True, exist_ok=True)
+    ok, buf = cv2.imencode(".png", np.zeros((proxy_h, proxy_w, 3), dtype=np.uint8))
+    assert ok
+    (vp_work_v1 / "proxy_2500ms.png").write_bytes(buf.tobytes())
+
+    ocr_calls_c1: list[dict[str, Any]] = []
+
+    class _TrackingOCRC1:
         def __call__(self, img: np.ndarray, use_det=None, use_cls=None, use_rec=None, **kwargs):
-            ocr_calls_c.append({"use_det": use_det, "use_rec": use_rec, **kwargs})
+            ocr_calls_c1.append({"use_det": use_det, "use_rec": use_rec, **kwargs})
             return None, [0.0]
 
-    detector_c = ScreenFontInspectionDetector(
-        font_db_dir=empty_db,
-        ocr_engine_factory=_TrackingOCRC,
+    det_c1 = ScreenFontInspectionDetector(font_db_dir=empty_db, ocr_engine_factory=_TrackingOCRC1)
+    ctx_c1 = RunContext(usage=usage, input_root=tmp_path, work_dir=work_c1, network_allowed=False)
+    raw_c1 = det_c1.detect_workspace([InventoryItem(asset=full_frame_asset, absolute_path=full_frame_path)], ctx_c1)
+    eval_c1 = det_c1.evaluate_with_context(raw_c1, usage)
+    assert not any(c.get("use_det") and c.get("use_rec") and c.get("box_thresh") == 0.45 for c in ocr_calls_c1)
+    findings_c1 = eval_c1.findings_by_asset.get(full_frame_asset.asset_id, [])
+    assert len(findings_c1) == 1
+    assert findings_c1[0]["evidence"]["video_pts_ms"] == 2500
+    assert "片头解说字幕" in findings_c1[0]["evidence"]["ocr_text_sample"]
+    # Must scale 2x from 480x270 -> 960x540 (NOT 1:1 and NOT corrupted by decoy 480x640!)
+    scaled_bbox = findings_c1[0]["location"]["bbox"]
+    assert scaled_bbox == pytest.approx([120.0, 360.0, 840.0, 480.0], abs=1.0)
+
+    # (c-ii) Cache-hit video_pipeline scenario: proxy PNG absent on disk -> do NOT misapply 480px bbox 1:1;
+    # preserve video_pts_ms and run full-res Scale 1 OCR instead!
+    work_c2 = tmp_path / "run_c2" / "work" / "screen_font_inspect"
+    work_c2.mkdir(parents=True, exist_ok=True)
+    raw_vp_c2 = tmp_path / "run_c2" / "raw" / "video_pipeline"
+    raw_vp_c2.mkdir(parents=True, exist_ok=True)
+    (raw_vp_c2 / "workspace.json").write_text(json.dumps(ws_payload, ensure_ascii=False), encoding="utf-8")
+
+    ocr_calls_c2: list[dict[str, Any]] = []
+
+    class _FullResScale1OCR:
+        def __call__(self, img: np.ndarray, use_det=None, use_cls=None, use_rec=None, **kwargs):
+            ocr_calls_c2.append({"shape": img.shape[:2], "use_det": use_det, "use_rec": use_rec, **kwargs})
+            if use_det and use_rec and kwargs.get("box_thresh") == 0.45:
+                box = [[120.0, 360.0], [840.0, 360.0], [840.0, 480.0], [120.0, 480.0]]
+                return [[box, "全分辨率补扫字幕", 0.95]], [0.01]
+            return None, [0.0]
+
+    det_c2 = ScreenFontInspectionDetector(font_db_dir=empty_db, ocr_engine_factory=_FullResScale1OCR)
+    ctx_c2 = RunContext(usage=usage, input_root=tmp_path, work_dir=work_c2, network_allowed=False)
+    raw_c2 = det_c2.detect_workspace([InventoryItem(asset=full_frame_asset, absolute_path=full_frame_path)], ctx_c2)
+    eval_c2 = det_c2.evaluate_with_context(raw_c2, usage)
+    assert any(c.get("use_det") and c.get("use_rec") and c.get("box_thresh") == 0.45 for c in ocr_calls_c2)
+    findings_c2 = eval_c2.findings_by_asset.get(full_frame_asset.asset_id, [])
+    assert len(findings_c2) == 1
+    assert findings_c2[0]["evidence"]["video_pts_ms"] == 2500
+    assert "全分辨率补扫字幕" in findings_c2[0]["evidence"]["ocr_text_sample"]
+    assert findings_c2[0]["location"]["bbox"] == pytest.approx([120.0, 360.0, 840.0, 480.0], abs=1.0)
+
+    # (c-iii) Mismatched parent_asset_id MUST NOT borrow another video's OCR events from videos_list[0]
+    other_video_frame_asset = Asset(
+        asset_id="asset_frame_other",
+        content_id="sha256:" + ("f" * 64),
+        kind="image",
+        path="other.mp4#frame:pts_2500ms",
+        mime="image/png",
+        size=full_frame_path.stat().st_size,
+        source_path="other.mp4",
+        container_path="frame:pts_2500ms",
+        parent_asset_id="asset_video_999_mismatch",
+        location={"start_ms": 2500, "end_ms": 2500},
+        metadata={"local_extracted_path": str(full_frame_path), "pts_ms": 2500},
     )
-    ctx_c = RunContext(usage=usage, input_root=tmp_path, work_dir=work_c, network_allowed=False)
-    raw_c = detector_c.detect_workspace([InventoryItem(asset=frame_asset, absolute_path=frame_path)], ctx_c)
-    eval_c = detector_c.evaluate_with_context(raw_c, usage)
-    assert not any(c.get("use_det") and c.get("use_rec") and c.get("box_thresh") == 0.45 for c in ocr_calls_c)
-    findings_c = eval_c.findings_by_asset.get(frame_asset.asset_id, [])
-    assert len(findings_c) == 1
-    assert findings_c[0]["evidence"]["video_pts_ms"] == 2500
-    assert "片头解说字幕" in findings_c[0]["evidence"]["ocr_text_sample"]
+    ocr_calls_c3: list[dict[str, Any]] = []
+
+    class _MismatchCheckOCR:
+        def __call__(self, img: np.ndarray, use_det=None, use_cls=None, use_rec=None, **kwargs):
+            ocr_calls_c3.append({"use_det": use_det, "use_rec": use_rec, **kwargs})
+            return None, [0.0]
+
+    det_c3 = ScreenFontInspectionDetector(font_db_dir=empty_db, ocr_engine_factory=_MismatchCheckOCR)
+    raw_c3 = det_c3.detect_workspace([InventoryItem(asset=other_video_frame_asset, absolute_path=full_frame_path)], ctx_c1)
+    # Must NOT have borrowed asset_video_1's OCR events -> Scale 1 ran and findings stayed empty
+    assert any(c.get("use_det") and c.get("use_rec") and c.get("box_thresh") == 0.45 for c in ocr_calls_c3)
+    assert other_video_frame_asset.asset_id not in raw_c3.findings_by_asset
 
 
 def test_screen_font_detector_end_to_end_match_artistic_svg_and_cache_roundtrip(tmp_path: Path) -> None:
@@ -1552,6 +1666,275 @@ def test_screen_font_detector_end_to_end_match_artistic_svg_and_cache_roundtrip(
     assert art_f["evidence"]["artistic_text_detected"] is True
     assert art_f["evidence"]["crop_paths"]
     assert (work_art / art_f["evidence"]["crop_paths"][0]).is_file()
+
+
+def test_outlined_artistic_text_strips_outline_without_crash_and_isolates_corrupt_asset(
+    tmp_path: Path,
+) -> None:
+    from rights_precheck.detectors.base import RunContext
+    from rights_precheck.detectors.screen_font_inspect import (
+        ScreenFontInspectionDetector,
+        _composite_alpha_to_bgr,
+        _maybe_strip_mild_outline_lab,
+    )
+    from rights_precheck.inventory import InventoryItem
+    from rights_precheck.models import Asset, UsageContext
+
+    # 1. Verify _composite_alpha_to_bgr safely promotes (H, W, 1) -> (H, W, 3)
+    single_ch = np.full((24, 32, 1), 180, dtype=np.uint8)
+    promoted = _composite_alpha_to_bgr(single_ch)
+    assert promoted.shape == (24, 32, 3) and promoted.dtype == np.uint8
+
+    # 2. Synthesize mildly outlined text that DEFINITELY triggers _maybe_strip_mild_outline_lab
+    h, w = 160, 480
+    canvas = np.full((h, w, 3), 250, dtype=np.uint8)
+    glyph_mask = np.zeros((h, w), dtype=np.uint8)
+    font_path = _find_local_cjk_font()
+    if font_path is not None:
+        pil_mask = Image.new("L", (w, h), 0)
+        font = ImageFont.truetype(str(font_path), 88)
+        ImageDraw.Draw(pil_mask).text((36, 32), "描边测试", font=font, fill=255)
+        glyph_mask = np.array(pil_mask)
+        sample_txt = "描边测试"
+    else:
+        cv2.putText(glyph_mask, "TEST", (30, 120), cv2.FONT_HERSHEY_SIMPLEX, 3.2, 255, 16, cv2.LINE_8)
+        sample_txt = "TEST"
+    _, glyph_bin = cv2.threshold(glyph_mask, 127, 255, cv2.THRESH_BINARY)
+    # 1px contrasting red outline around black core on white background -> triggers rim stripping cleanly
+    k_rim = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    rim_ring = cv2.subtract(cv2.dilate(glyph_bin, k_rim), glyph_bin)
+    canvas[rim_ring > 0] = (20, 20, 180)   # 1px dark red rim
+    canvas[glyph_bin > 0] = (10, 10, 10)   # black glyph core
+
+    base_m, _ = extract_dual_polarity_mask(canvas)
+    stripped_m = _maybe_strip_mild_outline_lab(canvas, base_m)
+    assert not np.array_equal(stripped_m, base_m), "Fixture must trigger mild-outline core stripping"
+
+    outlined_path = tmp_path / "outlined.png"
+    ok, buf = cv2.imencode(".png", canvas)
+    assert ok
+    outlined_path.write_bytes(buf.tobytes())
+
+    # Corrupt image in the same workspace batch to verify per-asset error isolation
+    corrupt_path = tmp_path / "corrupt.png"
+    corrupt_path.write_bytes(b"not a valid png file")
+
+    class _OutlinedOCR:
+        def __call__(self, img: np.ndarray, use_det=None, use_cls=None, use_rec=None, **kwargs):
+            ih, iw = img.shape[:2]
+            sx, sy = iw / float(w), ih / float(h)
+            box = [[20 * sx, 20 * sy], [(w - 20) * sx, 20 * sy], [(w - 20) * sx, (h - 20) * sy], [20 * sx, (h - 20) * sy]]
+            if use_det and use_rec:
+                # ocr_conf=0.50 guarantees art_flag=True so mild-outline stripping runs inside detect_workspace
+                return [[box, sample_txt, 0.50]], [0.01]
+            return None, [0.0]
+
+    empty_db = tmp_path / "empty_db"
+    empty_db.mkdir(parents=True, exist_ok=True)
+    detector = ScreenFontInspectionDetector(font_db_dir=empty_db, ocr_engine_factory=_OutlinedOCR)
+    work_dir = tmp_path / "work" / "screen_font_inspect"
+    work_dir.mkdir(parents=True, exist_ok=True)
+    usage = UsageContext(commercial_use="yes", distribution="public")
+    run_ctx = RunContext(usage=usage, input_root=tmp_path, work_dir=work_dir, network_allowed=False)
+
+    corrupt_asset = Asset(
+        asset_id="asset_corrupt",
+        content_id="sha256:" + ("0" * 64),
+        kind="image",
+        path="corrupt.png",
+        mime="image/png",
+        size=corrupt_path.stat().st_size,
+        source_path="corrupt.png",
+    )
+    outlined_asset = Asset(
+        asset_id="asset_outlined",
+        content_id="sha256:" + ("1" * 64),
+        kind="image",
+        path="outlined.png",
+        mime="image/png",
+        size=outlined_path.stat().st_size,
+        source_path="outlined.png",
+    )
+
+    raw_res = detector.detect_workspace(
+        [
+            InventoryItem(asset=corrupt_asset, absolute_path=corrupt_path),
+            InventoryItem(asset=outlined_asset, absolute_path=outlined_path),
+        ],
+        run_ctx,
+    )
+    eval_res = detector.evaluate_with_context(raw_res, usage)
+
+    # Corrupt image is isolated with not_detectable finding & error record, NOT crashing the batch
+    assert corrupt_asset.asset_id in eval_res.failed_asset_ids
+    assert eval_res.errors
+    corrupt_findings = eval_res.findings_by_asset.get(corrupt_asset.asset_id, [])
+    assert corrupt_findings and corrupt_findings[0]["status"] == "not_detectable"
+    assert corrupt_findings[0]["risk"] == "not_assessable"
+
+    # Outlined artistic text completes cleanly without cv2 channel crash and extracts chars!
+    outlined_findings = eval_res.findings_by_asset.get(outlined_asset.asset_id, [])
+    assert len(outlined_findings) == 1
+    assert outlined_findings[0]["evidence"]["artistic_text_detected"] is True
+    assert outlined_findings[0]["evidence"]["total_chars_attempted"] >= 1
+
+
+def test_screen_font_zero_dependency_import_and_check_available_missing_deps(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import importlib
+    import os
+    import subprocess
+    import sys
+
+    from rights_precheck.detectors.screen_font_inspect import ScreenFontInspectionDetector
+
+    # 1. Verify fresh import succeeds when cv2, numpy, PIL are blocked (zero-dependency safety)
+    probe_code = (
+        "import sys\n"
+        "for m in ('cv2', 'numpy', 'PIL', 'PIL.Image', 'PIL.ImageDraw', 'PIL.ImageFont', 'skimage', 'fontTools'):\n"
+        "    sys.modules[m] = None\n"
+        "from rights_precheck.detectors.screen_font_inspect import ScreenFontInspectionDetector\n"
+        "d = ScreenFontInspectionDetector()\n"
+        "avail = d.check_available()\n"
+        "assert avail.available is False, f'expected unavailable, got {avail}'\n"
+        "assert d.components()\n"
+        "print('ZERO_DEP_IMPORT_OK')\n"
+    )
+    env = dict(os.environ)
+    src_path = str(Path(__file__).resolve().parents[1] / "src")
+    env["PYTHONPATH"] = src_path + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+    proc = subprocess.run(
+        [sys.executable, "-c", probe_code],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert proc.returncode == 0, f"Zero-dep import failed:\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}"
+    assert "ZERO_DEP_IMPORT_OK" in proc.stdout
+
+    # 2. Verify check_available() reports available=False when fontTools.ttLib is missing
+    empty_db = tmp_path / "db"
+    empty_db.mkdir(parents=True, exist_ok=True)
+    detector = ScreenFontInspectionDetector(font_db_dir=empty_db)
+    real_import = importlib.import_module
+
+    def _block_fonttools(name: str, package: str | None = None):
+        if name == "fontTools.ttLib":
+            raise ModuleNotFoundError("simulated missing fontTools.ttLib")
+        return real_import(name, package)
+
+    monkeypatch.setattr(importlib, "import_module", _block_fonttools)
+    avail = detector.check_available()
+    assert avail.available is False
+    assert "fontTools.ttLib" in avail.reason
+
+
+def test_unmatched_low_score_cluster_clears_candidate_and_detected_license(tmp_path: Path) -> None:
+    from rights_precheck.detectors.base import RunContext
+    from rights_precheck.detectors.screen_font_inspect import ScreenFontInspectionDetector
+    from rights_precheck.inventory import InventoryItem
+    from rights_precheck.models import Asset, UsageContext
+
+    font_path = _find_local_cjk_font()
+    if font_path is None:
+        pytest.skip("No local CJK font available on host")
+
+    poster_bgr = _render_text_bgr(
+        "商业字库测试",
+        font_path=font_path,
+        font_size=56,
+        bg_rgb=(255, 255, 255),
+        fg_rgb=(20, 20, 20),
+        padding=36,
+    )
+    poster_path = tmp_path / "commercial_sample.png"
+    ok, buf = cv2.imencode(".png", poster_bgr)
+    assert ok
+    poster_path.write_bytes(buf.tobytes())
+
+    ph, pw = poster_bgr.shape[:2]
+
+    class _FixedOCR:
+        def __call__(self, img: np.ndarray, use_det=None, use_cls=None, use_rec=None, **kwargs):
+            h, w = img.shape[:2]
+            sx, sy = w / float(pw), h / float(ph)
+            box = [[16 * sx, 16 * sy], [(pw - 16) * sx, 16 * sy], [(pw - 16) * sx, (ph - 16) * sy], [16 * sx, (ph - 16) * sy]]
+            if use_det and use_rec:
+                return [[box, "商业字库测试", 0.96]], [0.01]
+            return None, [0.0]
+
+    class _LowScoreMatcher:
+        def match_crops(self, crops: list[ExtractedCharCrop], *, top_k: int = 5) -> dict[str, Any]:
+            return {
+                "matched_chars": len(crops),
+                "total_chars_attempted": len(crops),
+                "distinct_fonts_compared": 5,
+                "top1_score": 0.45,
+                "top2_score": 0.41,
+                "margin": 0.04,
+                "consensus_ratio": 0.60,
+                "top_candidates": [
+                    {
+                        "font_id": "source-han-sans-sc",
+                        "display_name": "思源黑体 (Source Han Sans SC)",
+                        "family": "Source Han Sans SC",
+                        "subfamily": "Regular",
+                        "license_category": "open_source",
+                        "license_spdx": "OFL-1.1",
+                        "attribution_required": False,
+                        "reserved_font_name": "Source Han",
+                        "source_url": "https://github.com/adobe-fonts/source-han-sans",
+                        "notes": "SIL OFL 1.1",
+                        "raw_score": 0.45,
+                        "char_matches": len(crops),
+                    }
+                ],
+            }
+
+    empty_db = tmp_path / "db"
+    empty_db.mkdir(parents=True, exist_ok=True)
+    detector = ScreenFontInspectionDetector(
+        font_db_dir=empty_db,
+        matcher=_LowScoreMatcher(),
+        ocr_engine_factory=_FixedOCR,
+    )
+    work_dir = tmp_path / "work" / "screen_font_inspect"
+    work_dir.mkdir(parents=True, exist_ok=True)
+    usage = UsageContext(commercial_use="yes", distribution="public")
+    run_ctx = RunContext(usage=usage, input_root=tmp_path, work_dir=work_dir, network_allowed=False)
+    asset = Asset(
+        asset_id="asset_unmatched_1",
+        content_id="sha256:" + ("7" * 64),
+        kind="image",
+        path="commercial_sample.png",
+        mime="image/png",
+        size=poster_path.stat().st_size,
+        source_path="commercial_sample.png",
+    )
+
+    raw_res = detector.detect_workspace([InventoryItem(asset=asset, absolute_path=poster_path)], run_ctx)
+    eval_res = detector.evaluate_with_context(raw_res, usage)
+    finding = eval_res.findings_by_asset[asset.asset_id][0]
+
+    assert finding["status"] == "needs_information"
+    assert finding["risk"] == "medium"
+    # Must NOT leak 0.45-score OFL-1.1 into candidate or license.detected!
+    assert finding["candidate"] == {
+        "title": None,
+        "author": None,
+        "version": None,
+        "source_url": None,
+        "landing_page": None,
+    }
+    assert finding["license"]["detected"] is None
+    assert finding["license"]["license_url"] is None
+    # Evidence still retains low-scoring top_candidates for human review
+    assert finding["evidence"]["top_candidates"][0]["font_id"] == "source-han-sans-sc"
+    assert finding["evidence"]["top_candidates"][0]["raw_score"] == 0.45
+
 
 
 
