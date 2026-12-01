@@ -2667,7 +2667,7 @@ python "$SKILL_DIR/scripts/rights_precheck.py" doctor
 
 ## 结论边界
 
-- 不声称检测命中就构成侵权，也不声称未命中就是安全。
+- 检测命中不构成侵权判定，未命中也不表示许可安全。
 - 不把 `out_of_scope` 或未检测素材写成许可已核验。
 - 不自行编造许可证、版权主体、授权来源或检测分数。
 - 建议用户通过 `review-queue.csv` 补充来源和授权证据。
