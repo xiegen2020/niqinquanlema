@@ -1,0 +1,513 @@
+from __future__ import annotations
+
+from copy import deepcopy
+import importlib
+from importlib import metadata as importlib_metadata
+import json
+import os
+from pathlib import Path
+import re
+import struct
+from typing import TYPE_CHECKING, Any
+import xml.etree.ElementTree as ET
+import zlib
+
+from .. import __version__
+from ..ledger import RightsLedger, ledger_covers_usage
+from ..models import ComponentRecord, UsageContext
+from .base import AvailabilityResult, Detector, RunContext, WorkspaceDetectorResult
+from .cli_tool import find_executable, run_cli
+from .policy import classify_license_expression
+
+if TYPE_CHECKING:
+    from ..inventory import InventoryItem
+
+FACE_NOTICE = "检测到人脸，可能涉及人像授权，请确认素材授权是否覆盖当前用途。"
+XMP_RE = re.compile(rb"<x:xmpmeta\b.*?</x:xmpmeta>", re.DOTALL | re.IGNORECASE)
+RIGHTS_XML_KEYS = ("rights", "usageterms", "webstatement", "license", "copyright", "creator", "author", "source")
+
+
+def _extract_xmp_fields(xml_bytes: bytes) -> dict[str, str]:
+    fields: dict[str, str] = {}
+    try:
+        root = ET.fromstring(xml_bytes.decode("utf-8", errors="replace"))
+    except ET.ParseError:
+        return fields
+    for elem in root.iter():
+        local = elem.tag.rsplit("}", 1)[-1].lower()
+        if local in RIGHTS_XML_KEYS:
+            text_parts = [t.strip() for t in elem.itertext() if t and t.strip()]
+            if text_parts:
+                fields[f"xmp:{local}"] = " ".join(text_parts)[:300]
+            for attr_k, attr_v in elem.attrib.items():
+                if attr_k.lower().endswith("resource") and attr_v.strip():
+                    fields[f"xmp:{local}:url"] = attr_v.strip()
+        for attr_k, attr_v in elem.attrib.items():
+            attr_local = attr_k.rsplit("}", 1)[-1].lower()
+            if attr_local in RIGHTS_XML_KEYS and attr_v.strip():
+                fields[f"xmp:{attr_local}"] = attr_v.strip()[:300]
+    return fields
+
+
+def _builtin_image_metadata(path: Path) -> dict[str, Any]:
+    raw = path.read_bytes()[: 8 * 1024 * 1024]
+    meta: dict[str, Any] = {
+        "tool": "builtin-image-parser",
+        "width": None,
+        "height": None,
+        "fields": {},
+    }
+    ext = path.suffix.lower()
+
+    # PNG chunks: IHDR + tEXt / iTXt / zTXt
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        pos = 8
+        while pos + 8 <= len(raw):
+            length, chunk_type = struct.unpack(">I4s", raw[pos : pos + 8])
+            data_start = pos + 8
+            data_end = data_start + length
+            if data_end > len(raw):
+                break
+            chunk = raw[data_start:data_end]
+            if chunk_type == b"IHDR" and len(chunk) >= 8:
+                meta["width"], meta["height"] = struct.unpack(">II", chunk[:8])
+            elif chunk_type == b"tEXt" and b"\x00" in chunk:
+                key_b, val_b = chunk.split(b"\x00", 1)
+                key = key_b.decode("latin-1", errors="replace").strip()
+                val = val_b.decode("latin-1", errors="replace").strip()
+                if key and val:
+                    meta["fields"][f"png:{key.lower()}"] = val[:400]
+            elif chunk_type == b"zTXt" and b"\x00" in chunk:
+                key_b, rest = chunk.split(b"\x00", 1)
+                if len(rest) >= 2 and rest[0] == 0:
+                    try:
+                        val = zlib.decompress(rest[1:]).decode("latin-1", errors="replace").strip()
+                        meta["fields"][f"png:{key_b.decode('latin-1', errors='replace').lower()}"] = val[:400]
+                    except zlib.error:
+                        pass
+            elif chunk_type == b"iTXt" and b"\x00" in chunk:
+                parts = chunk.split(b"\x00", 4)
+                if len(parts) == 5:
+                    key = parts[0].decode("utf-8", errors="replace").strip()
+                    comp_flag = parts[1][:1]
+                    text_bytes = parts[4]
+                    if comp_flag == b"\x01":
+                        try:
+                            text_bytes = zlib.decompress(text_bytes)
+                        except zlib.error:
+                            text_bytes = b""
+                    val = text_bytes.decode("utf-8", errors="replace").strip()
+                    if key and val:
+                        if "xmp" in key.lower():
+                            meta["fields"].update(_extract_xmp_fields(text_bytes))
+                        else:
+                            meta["fields"][f"png:{key.lower()}"] = val[:400]
+            pos = data_end + 4
+    elif ext == ".svg":
+        meta["fields"].update(_extract_xmp_fields(raw))
+
+    # Generic XMP scan (JPEG / WebP / TIFF / PNG fallback)
+    xmp_match = XMP_RE.search(raw)
+    if xmp_match:
+        meta["fields"].update(_extract_xmp_fields(xmp_match.group(0)))
+
+    # JPEG SOF0/SOF2 dimensions
+    if raw.startswith(b"\xff\xd8"):
+        pos = 2
+        while pos + 4 <= len(raw):
+            if raw[pos] != 0xFF:
+                break
+            marker = raw[pos + 1]
+            if marker in {0xD8, 0xD9, 0x01}:
+                pos += 2
+                continue
+            seg_len = struct.unpack(">H", raw[pos + 2 : pos + 4])[0]
+            if marker in {0xC0, 0xC1, 0xC2} and pos + 9 <= len(raw):
+                meta["height"], meta["width"] = struct.unpack(">HH", raw[pos + 5 : pos + 9])
+            elif marker == 0xFE and pos + 2 + seg_len <= len(raw):
+                comment = raw[pos + 4 : pos + 2 + seg_len].decode("utf-8", errors="replace").strip()
+                if comment:
+                    meta["fields"]["jpeg:comment"] = comment[:400]
+            pos += 2 + max(2, seg_len)
+
+    return meta
+
+
+def _extract_image_metadata(path: Path, exiftool_bin: str | None) -> dict[str, Any]:
+    if exiftool_bin:
+        res = run_cli([exiftool_bin, "-j", "-G1", "-a", "-u", str(path)], timeout_seconds=30.0)
+        if not res.timed_out and res.returncode == 0:
+            try:
+                parsed = json.loads(res.stdout)
+                if isinstance(parsed, list) and parsed and isinstance(parsed[0], dict):
+                    raw_tags = parsed[0]
+                    interesting: dict[str, Any] = {}
+                    for key, val in raw_tags.items():
+                        lower = key.lower()
+                        if any(tok in lower for tok in ("copyright", "rights", "license", "author", "artist", "creator", "credit", "source", "usageterms", "webstatement", "comment")):
+                            interesting[key] = str(val)[:400]
+                    return {
+                        "tool": "exiftool",
+                        "width": raw_tags.get("File:ImageWidth") or raw_tags.get("PNG:ImageWidth"),
+                        "height": raw_tags.get("File:ImageHeight") or raw_tags.get("PNG:ImageHeight"),
+                        "fields": interesting,
+                        "exiftool_raw": raw_tags,
+                    }
+            except json.JSONDecodeError:
+                pass
+    return _builtin_image_metadata(path)
+
+
+def _check_c2pa(path: Path, c2patool_bin: str | None) -> dict[str, Any] | None:
+    if not c2patool_bin:
+        return None
+    # Offline-safe invocation: do not fetch remote trust lists by default
+    res = run_cli([c2patool_bin, str(path), "--no_trust"], timeout_seconds=30.0)
+    if res.timed_out:
+        return {"tool": "c2patool", "present": False, "error": "timeout"}
+    if res.returncode != 0:
+        # c2patool exits non-zero when no manifest is present; capture cleanly
+        stderr = (res.stderr or res.stdout).strip()[:300]
+        return {"tool": "c2patool", "present": False, "note": stderr}
+    try:
+        payload = json.loads(res.stdout)
+        return {
+            "tool": "c2patool",
+            "present": True,
+            "network_trust_checked": False,
+            "active_manifest": payload.get("active_manifest") if isinstance(payload, dict) else None,
+            "raw": payload,
+        }
+    except json.JSONDecodeError:
+        return {"tool": "c2patool", "present": False, "note": "non-JSON output"}
+
+
+def _compute_perceptual_hashes(path: Path) -> dict[str, Any] | None:
+    try:
+        pil_image = importlib.import_module("PIL.Image")
+        imagehash = importlib.import_module("imagehash")
+        with pil_image.open(path) as img:
+            rgb = img.convert("RGB")
+            ph = imagehash.phash(rgb)
+            dh = imagehash.dhash(rgb)
+            return {
+                "engine": "imagehash",
+                "version": importlib_metadata.version("imagehash"),
+                "phash": str(ph),
+                "dhash": str(dh),
+                "_phash_obj": ph,
+                "_dhash_obj": dh,
+                "width": rgb.width,
+                "height": rgb.height,
+            }
+    except Exception:
+        return None
+
+
+def _detect_face_presence_yunet(path: Path) -> dict[str, Any] | None:
+    """Optional minimal face existence signal using OpenCV YuNet; never identifies or stores embeddings."""
+    model_path_str = os.environ.get("RIGHTS_PRECHECK_YUNET_MODEL", "").strip()
+    if not model_path_str:
+        return None
+    model_path = Path(model_path_str).expanduser()
+    if not model_path.is_file():
+        return None
+    try:
+        cv2 = importlib.import_module("cv2")
+        img = cv2.imread(str(path))
+        if img is None:
+            return None
+        h, w = img.shape[:2]
+        detector = cv2.FaceDetectorYN.create(str(model_path), "", (w, h), 0.7, 0.3, 50)
+        _, faces = detector.detect(img)
+        count = 0 if faces is None else int(len(faces))
+        return {"detected": count > 0, "face_count": count, "engine": "opencv-yunet"}
+    except Exception:
+        return None
+
+
+def _extract_declared_from_fields(fields: dict[str, Any]) -> tuple[str | None, str | None, str | None]:
+    license_val: str | None = None
+    author_val: str | None = None
+    source_val: str | None = None
+    for key, raw_val in fields.items():
+        val = str(raw_val).strip()
+        if not val:
+            continue
+        lk = key.lower()
+        if any(tok in lk for tok in ("license", "rights", "usageterms", "copyright")) and license_val is None:
+            license_val = val
+        elif any(tok in lk for tok in ("author", "artist", "creator", "credit")) and author_val is None:
+            author_val = val
+        elif any(tok in lk for tok in ("source", "webstatement")) and source_val is None:
+            source_val = val
+    return license_val, author_val, source_val
+
+
+class ImageInspectionDetector(Detector):
+    """Image metadata (ExifTool/builtin), C2PA provenance, perceptual near-duplicates, minimal face notice, and ledger checks."""
+
+    def __init__(self, *, rights_ledger: RightsLedger | None = None) -> None:
+        self.rights_ledger = rights_ledger or RightsLedger()
+        self._exiftool = find_executable(["exiftool"], env_var="RIGHTS_PRECHECK_EXIFTOOL")
+        self._c2patool = find_executable(["c2patool"], env_var="RIGHTS_PRECHECK_C2PATOOL")
+        super().__init__(
+            detector_id="image_inspect",
+            version=__version__,
+            supported_kinds={"image"},
+            scope="batch",
+            requires_network=False,
+            context_sensitive=False,
+            config={
+                "has_exiftool": bool(self._exiftool),
+                "has_c2patool": bool(self._c2patool),
+                "ledger_fingerprint": self.rights_ledger.fingerprint(),
+            },
+            rules_version="image-rules-2026-12",
+        )
+
+    def check_available(self) -> AvailabilityResult:
+        return AvailabilityResult(
+            available=True,
+            reason="Built-in image metadata & ledger inspection ready (optional ExifTool/c2patool/ImageHash/OpenCV)",
+            resolved_binary=self._exiftool or self._c2patool,
+            detected_version=__version__,
+        )
+
+    def components(self) -> list[ComponentRecord]:
+        records = [
+            ComponentRecord(
+                name="rights-precheck-image-inspector",
+                version=__version__,
+                role="detector",
+                code_license="project-internal",
+                commercial_status="verified",
+                notes="图片元数据、C2PA 离线核验、本地近重复预分组与人脸最小存在性提醒",
+            )
+        ]
+        if self._exiftool:
+            records.append(ComponentRecord(
+                name="exiftool",
+                version="external",
+                role="tool",
+                code_license="Artistic-1.0-Perl OR GPL-1.0-or-later",
+                source_url="https://exiftool.org/",
+                commercial_status="verified",
+            ))
+        if self._c2patool:
+            records.append(ComponentRecord(
+                name="c2patool",
+                version="external",
+                role="tool",
+                code_license="MIT OR Apache-2.0",
+                source_url="https://github.com/contentauth/c2patool",
+                commercial_status="verified",
+                notes="离线模式运行；C2PA 验证通过不等于授权完整",
+            ))
+        for pkg, lic in (("imagehash", "BSD-2-Clause"), ("opencv-python", "Apache-2.0")):
+            try:
+                ver = importlib_metadata.version(pkg)
+                records.append(ComponentRecord(name=pkg, version=ver, role="tool", code_license=lic, commercial_status="verified"))
+            except importlib_metadata.PackageNotFoundError:
+                pass
+        return records
+
+    def detect_workspace(
+        self,
+        items: list["InventoryItem"],
+        run_ctx: RunContext,
+    ) -> WorkspaceDetectorResult:
+        findings_by_asset: dict[str, list[dict[str, Any]]] = {}
+        raw_images: list[dict[str, Any]] = []
+        hash_entries: list[dict[str, Any]] = []
+        sha_groups: dict[str, list[InventoryItem]] = {}
+
+        for item in items:
+            asset = item.asset
+            sha_groups.setdefault(asset.content_id, []).append(item)
+            meta = _extract_image_metadata(item.absolute_path, self._exiftool)
+            c2pa = _check_c2pa(item.absolute_path, self._c2patool)
+            phash_info = _compute_perceptual_hashes(item.absolute_path)
+            face_info = _detect_face_presence_yunet(item.absolute_path)
+            ledger_entry = self.rights_ledger.lookup(asset.content_id, asset.path)
+
+            if phash_info:
+                hash_entries.append({"item": item, "hash": phash_info})
+
+            raw_images.append({
+                "asset_id": asset.asset_id,
+                "path": asset.path,
+                "metadata_tool": meta.get("tool"),
+                "width": meta.get("width") or (phash_info.get("width") if phash_info else None),
+                "height": meta.get("height") or (phash_info.get("height") if phash_info else None),
+                "fields": meta.get("fields", {}),
+                "c2pa": c2pa,
+                "perceptual_hash": (
+                    {"engine": phash_info["engine"], "phash": phash_info["phash"], "dhash": phash_info["dhash"]}
+                    if phash_info
+                    else None
+                ),
+                "face_signal": face_info,
+                "ledger_matched": ledger_entry is not None,
+            })
+
+            meta_lic, meta_author, meta_src = _extract_declared_from_fields(meta.get("fields", {}))
+            findings_by_asset.setdefault(asset.asset_id, []).append({
+                "method": "image_metadata_and_rights",
+                "candidate": {
+                    "title": None,
+                    "author": (ledger_entry.get("author") if ledger_entry else None) or meta_author,
+                    "version": ledger_entry.get("license_version") if ledger_entry else None,
+                    "source_url": (ledger_entry.get("source_url") if ledger_entry else None) or meta_src or asset.source_url,
+                    "landing_page": ledger_entry.get("landing_page") if ledger_entry else None,
+                },
+                "license": {
+                    "declared": (ledger_entry.get("license") if ledger_entry else None) or meta_lic,
+                    "detected": None,
+                    "concluded": None,
+                    "license_url": ledger_entry.get("license_url") if ledger_entry else None,
+                    "conditions": [],
+                    "scope_checked": False,
+                },
+                "evidence": {
+                    "raw_score": None,
+                    "calibrated_confidence": None,
+                    "metadata_tool": meta.get("tool"),
+                    "metadata_fields": meta.get("fields", {}),
+                    "c2pa_present": bool(c2pa and c2pa.get("present")),
+                    "perceptual_hash": phash_info["phash"] if phash_info else None,
+                    "ledger_record": ledger_entry,
+                },
+                "coverage": {
+                    "database": "local-image-metadata-and-ledger",
+                    "limitations": [
+                        "元数据可能缺失或被篡改，不自动证明版权归属或授权完整",
+                        "C2PA 验证通过不等于版权清晰或授权完整" if c2pa else "未安装 c2patool，未执行 C2PA 签名验证",
+                        "未执行全网视觉反向搜图；未发现候选不等于安全",
+                    ],
+                },
+            })
+
+            # Minimal face presence notice (strictly no identity, no embeddings, no web face search)
+            if face_info and face_info.get("detected"):
+                findings_by_asset.setdefault(asset.asset_id, []).append({
+                    "method": "image_face_presence_notice",
+                    "status": "needs_information",
+                    "risk": "needs_evidence",
+                    "_skip_policy": True,
+                    "evidence": {"face_detected": True, "face_count": face_info["face_count"]},
+                    "missing_evidence": [FACE_NOTICE],
+                    "recommendations": [FACE_NOTICE],
+                })
+
+        # Local near-duplicate grouping (perceptual hashes via ImageHash, or exact SHA-256 fallback)
+        if len(hash_entries) >= 2:
+            for i in range(len(hash_entries)):
+                for j in range(i + 1, len(hash_entries)):
+                    a_item = hash_entries[i]["item"]
+                    b_item = hash_entries[j]["item"]
+                    if a_item.asset.content_id == b_item.asset.content_id:
+                        continue
+                    dist_p = int(hash_entries[i]["hash"]["_phash_obj"] - hash_entries[j]["hash"]["_phash_obj"])
+                    dist_d = int(hash_entries[i]["hash"]["_dhash_obj"] - hash_entries[j]["hash"]["_dhash_obj"])
+                    best_dist = min(dist_p, dist_d)
+                    if best_dist <= 8:
+                        findings_by_asset.setdefault(a_item.asset.asset_id, []).append({
+                            "method": "image_near_duplicate",
+                            "status": "candidate_match",
+                            "risk": "low",
+                            "_skip_policy": True,
+                            "candidate": {"title": b_item.asset.path, "source_url": b_item.asset.path},
+                            "evidence": {
+                                "raw_score": best_dist,
+                                "calibrated_confidence": None,
+                                "phash_hamming": dist_p,
+                                "dhash_hamming": dist_d,
+                                "duplicate_level": "suspected_near_duplicate",
+                            },
+                            "recommendations": ["两张图片感知哈希接近（疑似近重复/缩放/压缩副本），请确认来源与授权关系"],
+                        })
+
+        for cid, dup_items in sha_groups.items():
+            if len(dup_items) > 1:
+                findings_by_asset.setdefault("__workspace__", []).append({
+                    "method": "image_exact_duplicate",
+                    "status": "candidate_match",
+                    "risk": "low",
+                    "_skip_policy": True,
+                    "evidence": {
+                        "content_id": cid,
+                        "duplicate_paths": [it.asset.path for it in dup_items],
+                        "duplicate_level": "exact_duplicate",
+                    },
+                    "recommendations": ["以下图片文件内容完全一致（SHA-256 相同），可统一归档同一份来源与授权凭证"],
+                })
+
+        return WorkspaceDetectorResult(
+            raw={"images": raw_images},
+            findings_by_asset=findings_by_asset,
+        )
+
+    def evaluate_with_context(
+        self,
+        result: WorkspaceDetectorResult,
+        usage: UsageContext,
+    ) -> WorkspaceDetectorResult:
+        evaluated_map: dict[str, list[dict[str, Any]]] = {}
+        for asset_key, templates in result.findings_by_asset.items():
+            out_list: list[dict[str, Any]] = []
+            for raw_template in templates:
+                template = deepcopy(raw_template)
+                if template.get("_skip_policy"):
+                    template.pop("_skip_policy", None)
+                    out_list.append(template)
+                    continue
+
+                evidence = template.get("evidence", {})
+                ledger = evidence.get("ledger_record")
+                declared = (template.get("license") or {}).get("declared")
+                declared_cat = classify_license_expression(declared)
+
+                if declared_cat == "non_commercial" and usage.commercial_use == "yes":
+                    template["status"] = "confirmed_conflict"
+                    template["risk"] = "high"
+                    template["license"]["conditions"] = ["non_commercial_restriction"]
+                    template["license"]["scope_checked"] = True
+                    template["missing_evidence"] = ["图片声明或元数据限制非商业使用，与当前商业场景冲突"]
+                    template["recommendations"] = ["替换为商业可授权图片（如经原始落地页核验的 CC0/商业图库素材），或另行取得商业授权"]
+                    out_list.append(template)
+                    continue
+
+                if isinstance(ledger, dict):
+                    missing: list[str] = []
+                    if not ledger.get("landing_page") and not ledger.get("source_url"):
+                        missing.append("授权台账缺少原始落地页或来源 URL")
+                    if not ledger.get("license"):
+                        missing.append("授权台账缺少具体作品许可版本")
+                    ok_scope, scope_gaps = ledger_covers_usage(ledger, usage)
+                    if not ok_scope:
+                        missing.extend(scope_gaps)
+                    if not missing and usage.commercial_use != "unknown":
+                        template["status"] = "verified_license"
+                        template["risk"] = "low"
+                        template["license"]["concluded"] = ledger.get("license")
+                        template["license"]["scope_checked"] = True
+                        template["missing_evidence"] = []
+                        template["recommendations"] = ["图片许可与来源已在台账核验；请按要求保留署名并注意人像/商标等独立权利边界"]
+                    else:
+                        if not missing and usage.commercial_use == "unknown":
+                            missing.append("未提供商业使用场景（commercial_use=unknown），无法完成授权范围最终核对")
+                        template["status"] = "needs_information"
+                        template["risk"] = "medium" if usage.commercial_use == "yes" else "needs_evidence"
+                        template["missing_evidence"] = missing
+                        template["recommendations"] = ["在授权台账中补齐原始落地页、许可版本、署名要求及适用场景"]
+                else:
+                    template["status"] = "needs_information"
+                    template["risk"] = "medium" if usage.commercial_use == "yes" else "needs_evidence"
+                    template["missing_evidence"] = ["图片仅有文件本身，缺少可追溯来源页与授权台账凭证"]
+                    template["recommendations"] = [
+                        "补充原始下载落地页、作者、许可版本与授权凭证至 --rights-ledger；或替换为经核验的开放许可图片"
+                    ]
+                out_list.append(template)
+            evaluated_map[asset_key] = out_list
+        return WorkspaceDetectorResult(raw=result.raw, findings_by_asset=evaluated_map)
