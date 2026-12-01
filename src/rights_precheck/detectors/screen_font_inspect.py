@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 import importlib
 import math
 from pathlib import Path
+import threading
 from typing import Any, Callable
 import unicodedata
 
@@ -22,6 +23,7 @@ _NARROW_ASCII_CHARS = frozenset("ilI1|!.,:;'\"`")
 _WIDE_LATIN_CHARS = frozenset("WMmw@%#&")
 
 _SCREEN_RAPIDOCR_CACHE: dict[str, Any] = {}
+_SCREEN_RAPIDOCR_LOCK = threading.RLock()
 
 
 @dataclass
@@ -61,40 +63,74 @@ def _get_local_rapidocr_engine() -> Any | None:
     if not mod_name or not paths:
         return None
     cache_key = f"{mod_name}|{paths.get('det')}|{paths.get('rec')}|{paths.get('cls', '')}"
-    engine = _SCREEN_RAPIDOCR_CACHE.get(cache_key)
-    if engine is not None:
-        return engine
+    with _SCREEN_RAPIDOCR_LOCK:
+        engine = _SCREEN_RAPIDOCR_CACHE.get(cache_key)
+        if engine is not None:
+            return engine
+        try:
+            mod = importlib.import_module(mod_name)
+            kwargs: dict[str, Any] = {
+                "det_model_path": paths["det"],
+                "rec_model_path": paths["rec"],
+            }
+            if "cls" in paths:
+                kwargs["cls_model_path"] = paths["cls"]
+            else:
+                kwargs["use_cls"] = False
+            engine = mod.RapidOCR(**kwargs)
+            _SCREEN_RAPIDOCR_CACHE[cache_key] = engine
+            return engine
+        except Exception:
+            return None
+
+
+def _invoke_ocr_once(engine: Any, image_bgr: np.ndarray, kwargs: dict[str, Any]) -> Any:
     try:
-        mod = importlib.import_module(mod_name)
-        kwargs: dict[str, Any] = {
-            "det_model_path": paths["det"],
-            "rec_model_path": paths["rec"],
-        }
-        if "cls" in paths:
-            kwargs["cls_model_path"] = paths["cls"]
-        else:
-            kwargs["use_cls"] = False
-        engine = mod.RapidOCR(**kwargs)
-        _SCREEN_RAPIDOCR_CACHE[cache_key] = engine
-        return engine
-    except Exception:
-        return None
+        return engine(image_bgr, **kwargs)
+    except TypeError:
+        stripped = {k: v for k, v in kwargs.items() if k != "text_score"}
+        try:
+            return engine(image_bgr, **stripped)
+        except TypeError:
+            minimal = {k: v for k, v in stripped.items() if k != "return_word_box"}
+            return engine(image_bgr, **minimal)
 
 
 def _call_ocr_engine(engine: Any, image_bgr: np.ndarray, **kwargs: Any) -> Any:
-    """Invoke a RapidOCR-compatible engine with defensive kwarg compatibility."""
-    try:
-        res = engine(image_bgr, **kwargs)
-    except TypeError:
-        fallback_kwargs = {k: v for k, v in kwargs.items() if k != "text_score"}
-        res = engine(image_bgr, **fallback_kwargs)
+    """Invoke a RapidOCR-compatible engine thread-safely with word-box exception fallback."""
+    with _SCREEN_RAPIDOCR_LOCK:
+        try:
+            res = _invoke_ocr_once(engine, image_bgr, kwargs)
+        except Exception:
+            if kwargs.get("return_word_box"):
+                retry_kwargs = {**kwargs, "return_word_box": False}
+                res = _invoke_ocr_once(engine, image_bgr, retry_kwargs)
+            else:
+                raise
     if isinstance(res, tuple):
         return res[0]
     return res
 
 
+def _normalize_to_uint8(img: np.ndarray) -> np.ndarray:
+    """Convert 16-bit/float/signed image buffers safely to 8-bit uint8."""
+    if img.dtype == np.uint8:
+        return img
+    if img.dtype == np.uint16:
+        return (img >> 8).astype(np.uint8)
+    if np.issubdtype(img.dtype, np.floating):
+        clean = np.nan_to_num(img, nan=0.0, posinf=1.0, neginf=0.0)
+        if clean.size > 0 and float(np.max(clean)) <= 1.0 and float(np.min(clean)) >= 0.0:
+            return np.clip(np.round(clean * 255.0), 0.0, 255.0).astype(np.uint8)
+        return np.clip(np.round(clean), 0.0, 255.0).astype(np.uint8)
+    if img.size > 0 and int(np.max(img)) > 255:
+        return (np.clip(img, 0, 65535).astype(np.uint16) >> 8).astype(np.uint8)
+    return np.clip(img, 0, 255).astype(np.uint8)
+
+
 def _composite_alpha_to_bgr(img: np.ndarray) -> np.ndarray:
-    """Flatten BGRA or GA images onto a contrasting solid background so alpha text stays visible."""
+    """Normalize depth to uint8 and flatten BGRA/GA onto a contrasting solid backdrop."""
+    img = _normalize_to_uint8(img)
     if img.ndim == 2:
         return cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
     channels = img.shape[2]
@@ -227,6 +263,21 @@ def _bbox_iou(a: list[float], b: list[float]) -> float:
     return float(inter / denom)
 
 
+def _try_coerce_poly(candidate: Any) -> np.ndarray | None:
+    """Coerce a candidate 4+ point polygon (list, tuple, or np.ndarray) into shape (M, 2) float64."""
+    if candidate is None or isinstance(candidate, (str, bytes, dict, int, float, bool)):
+        return None
+    if not isinstance(candidate, (list, tuple, np.ndarray)):
+        return None
+    try:
+        arr = np.asarray(candidate, dtype=np.float64)
+    except (TypeError, ValueError):
+        return None
+    if arr.ndim == 2 and arr.shape[0] >= 4 and arr.shape[1] == 2 and bool(np.all(np.isfinite(arr))):
+        return arr
+    return None
+
+
 def _scale_poly(poly: Any, inv_sx: float, inv_sy: float, img_w: int, img_h: int) -> list[list[float]]:
     out: list[list[float]] = []
     for pt in poly:
@@ -244,48 +295,107 @@ def _parse_word_boxes(
     img_w: int,
     img_h: int,
 ) -> list[dict[str, Any]]:
-    """Normalize RapidOCR `return_word_box=True` outputs into per-char/word box dicts."""
+    """Normalize RapidOCR `return_word_box=True` outputs across dict, tuple, parallel-list, and ndarray formats."""
     if not isinstance(item, (list, tuple)) or len(item) < 4:
         return []
     raw_boxes = item[3]
-    if not isinstance(raw_boxes, (list, tuple)) or not raw_boxes:
+    if raw_boxes is None:
+        return []
+    if isinstance(raw_boxes, np.ndarray):
+        if raw_boxes.size == 0:
+            return []
+        if raw_boxes.ndim == 2 and raw_boxes.shape[0] >= 4 and raw_boxes.shape[1] == 2:
+            raw_seq: list[Any] = [raw_boxes]
+        elif raw_boxes.ndim == 3:
+            raw_seq = [raw_boxes[i] for i in range(raw_boxes.shape[0])]
+        else:
+            return []
+    elif isinstance(raw_boxes, (list, tuple)):
+        if not raw_boxes:
+            return []
+        raw_seq = list(raw_boxes)
+    else:
         return []
 
-    raw_words = item[4] if len(item) >= 5 and isinstance(item[4], (list, tuple)) else []
-    raw_confs = item[5] if len(item) >= 6 and isinstance(item[5], (list, tuple)) else []
+    raw_words = item[4] if len(item) >= 5 and isinstance(item[4], (list, tuple, np.ndarray)) else []
+    raw_confs = item[5] if len(item) >= 6 and isinstance(item[5], (list, tuple, np.ndarray)) else []
     parsed: list[dict[str, Any]] = []
 
-    for idx, wb in enumerate(raw_boxes):
-        if isinstance(wb, dict) and "bbox" in wb:
-            bx = wb["bbox"]
-            bbox = [
-                max(0.0, min(float(img_w), float(bx[0]) * inv_sx)),
-                max(0.0, min(float(img_h), float(bx[1]) * inv_sy)),
-                max(0.0, min(float(img_w), float(bx[2]) * inv_sx)),
-                max(0.0, min(float(img_h), float(bx[3]) * inv_sy)),
-            ]
-            parsed.append({
-                "char": str(wb.get("char") or wb.get("text") or ""),
-                "bbox": bbox,
-                "conf": float(wb.get("conf", 0.0)),
-            })
+    for idx, wb in enumerate(raw_seq):
+        if isinstance(wb, dict):
+            word_txt = str(wb.get("char") or wb.get("text") or wb.get("word") or "")
+            raw_c = wb.get("conf")
+            if raw_c is None:
+                raw_c = wb.get("score")
+            word_conf = float(raw_c) if raw_c is not None else 0.0
+            poly_arr = _try_coerce_poly(wb.get("poly"))
+            if poly_arr is not None:
+                poly = _scale_poly(poly_arr, inv_sx, inv_sy, img_w, img_h)
+                bbox = _poly_to_bbox(poly, img_w, img_h)
+                parsed.append({"char": word_txt, "poly": poly, "bbox": bbox, "conf": word_conf})
+                continue
+            bx = wb.get("bbox")
+            if isinstance(bx, (list, tuple, np.ndarray)) and len(bx) == 4:
+                bbox = [
+                    max(0.0, min(float(img_w), float(bx[0]) * inv_sx)),
+                    max(0.0, min(float(img_h), float(bx[1]) * inv_sy)),
+                    max(0.0, min(float(img_w), float(bx[2]) * inv_sx)),
+                    max(0.0, min(float(img_h), float(bx[3]) * inv_sy)),
+                ]
+                parsed.append({"char": word_txt, "bbox": bbox, "conf": word_conf})
             continue
 
-        try:
-            poly = _scale_poly(wb, inv_sx, inv_sy, img_w, img_h)
-            if len(poly) < 4:
-                continue
-            bbox = _poly_to_bbox(poly, img_w, img_h)
+        poly_arr: np.ndarray | None = None
+        word_txt = ""
+        word_conf = 0.0
+
+        # Format: parallel lists where each entry is directly a 4-point polygon (list/tuple/ndarray)
+        direct_poly = _try_coerce_poly(wb)
+        if direct_poly is not None:
+            poly_arr = direct_poly
             word_txt = str(raw_words[idx]) if idx < len(raw_words) else ""
-            word_conf = float(raw_confs[idx]) if idx < len(raw_confs) else 0.0
-            parsed.append({
-                "char": word_txt,
-                "poly": poly,
-                "bbox": bbox,
-                "conf": word_conf,
-            })
-        except Exception:
+            try:
+                word_conf = float(raw_confs[idx]) if idx < len(raw_confs) else 0.0
+            except (TypeError, ValueError):
+                word_conf = 0.0
+        elif isinstance(wb, (list, tuple)) and len(wb) >= 2:
+            if isinstance(wb[0], str):
+                word_txt = wb[0]
+                if len(wb) >= 3 and _try_coerce_poly(wb[2]) is not None:
+                    # Format: (word_str, conf_float, poly_4pts)
+                    poly_arr = _try_coerce_poly(wb[2])
+                    try:
+                        word_conf = float(wb[1])
+                    except (TypeError, ValueError):
+                        word_conf = 0.0
+                elif _try_coerce_poly(wb[1]) is not None:
+                    # Format: (word_str, poly_4pts[, conf_float])
+                    poly_arr = _try_coerce_poly(wb[1])
+                    if len(wb) >= 3:
+                        try:
+                            word_conf = float(wb[2])
+                        except (TypeError, ValueError):
+                            word_conf = 0.0
+            elif _try_coerce_poly(wb[0]) is not None:
+                # Format: (poly_4pts, word_str[, conf_float])
+                poly_arr = _try_coerce_poly(wb[0])
+                word_txt = str(wb[1])
+                if len(wb) >= 3:
+                    try:
+                        word_conf = float(wb[2])
+                    except (TypeError, ValueError):
+                        word_conf = 0.0
+
+        if poly_arr is None:
             continue
+        poly = _scale_poly(poly_arr, inv_sx, inv_sy, img_w, img_h)
+        bbox = _poly_to_bbox(poly, img_w, img_h)
+        parsed.append({
+            "char": word_txt,
+            "poly": poly,
+            "bbox": bbox,
+            "conf": word_conf,
+        })
     return parsed
 
 
@@ -298,7 +408,7 @@ def _parse_ocr_rec_results(
     img_w: int,
     img_h: int,
 ) -> list[DetectedTextRegion]:
-    if not isinstance(raw_res, list):
+    if not isinstance(raw_res, (list, tuple)):
         return []
     regions: list[DetectedTextRegion] = []
     for item in raw_res:
@@ -308,12 +418,13 @@ def _parse_ocr_rec_results(
         text = str(raw_text).strip()
         if not text:
             continue
+        poly_arr = _try_coerce_poly(raw_poly)
+        if poly_arr is None:
+            continue
         try:
             conf = float(raw_conf)
-            poly = _scale_poly(raw_poly, inv_sx, inv_sy, img_w, img_h)
+            poly = _scale_poly(poly_arr, inv_sx, inv_sy, img_w, img_h)
         except Exception:
-            continue
-        if len(poly) < 4:
             continue
         bbox = _poly_to_bbox(poly, img_w, img_h)
         if (bbox[2] - bbox[0]) < 2.0 or (bbox[3] - bbox[1]) < 2.0:
@@ -341,26 +452,30 @@ def _parse_ocr_det_only_boxes(
     img_w: int,
     img_h: int,
 ) -> list[tuple[list[list[float]], list[float]]]:
-    if not isinstance(raw_res, list):
+    if raw_res is None:
         return []
+    if isinstance(raw_res, np.ndarray):
+        if raw_res.size == 0:
+            return []
+        if raw_res.ndim == 2 and raw_res.shape[0] >= 4 and raw_res.shape[1] == 2:
+            candidates: list[Any] = [raw_res]
+        elif raw_res.ndim == 3 and raw_res.shape[1] >= 4 and raw_res.shape[2] == 2:
+            candidates = [raw_res[i] for i in range(raw_res.shape[0])]
+        else:
+            return []
+    elif isinstance(raw_res, (list, tuple)):
+        candidates = list(raw_res)
+    else:
+        return []
+
     boxes: list[tuple[list[list[float]], list[float]]] = []
-    for item in raw_res:
-        # det-only returns list of 4-point polygons; handle nested [poly, ...] defensively
-        raw_poly = item
-        if (
-            isinstance(item, (list, tuple))
-            and len(item) >= 1
-            and isinstance(item[0], (list, tuple))
-            and len(item[0]) == 4
-            and isinstance(item[0][0], (list, tuple))
-        ):
-            raw_poly = item[0]
-        try:
-            poly = _scale_poly(raw_poly, inv_sx, inv_sy, img_w, img_h)
-        except Exception:
+    for item in candidates:
+        poly_arr = _try_coerce_poly(item)
+        if poly_arr is None and isinstance(item, (list, tuple)) and len(item) >= 1:
+            poly_arr = _try_coerce_poly(item[0])
+        if poly_arr is None:
             continue
-        if len(poly) < 4:
-            continue
+        poly = _scale_poly(poly_arr, inv_sx, inv_sy, img_w, img_h)
         bbox = _poly_to_bbox(poly, img_w, img_h)
         if (bbox[2] - bbox[0]) < 4.0 or (bbox[3] - bbox[1]) < 4.0:
             continue
@@ -383,7 +498,10 @@ def _convert_precomputed_ocr(
         if not isinstance(entry, dict):
             continue
         text = str(entry.get("text") or entry.get("text_raw") or entry.get("text_norm") or "").strip()
-        conf = float(entry.get("ocr_conf", entry.get("conf", 0.0)) or 0.0)
+        raw_conf = entry.get("ocr_conf")
+        if raw_conf is None:
+            raw_conf = entry.get("conf")
+        conf = float(raw_conf) if raw_conf is not None else 0.0
 
         fw = entry.get("frame_width")
         fh = entry.get("frame_height")
@@ -391,14 +509,15 @@ def _convert_precomputed_ocr(
         sy = (float(img_h) / float(fh)) if (isinstance(fh, (int, float)) and fh > 0) else 1.0
 
         poly: list[list[float]] | None = None
-        if isinstance(entry.get("poly"), (list, tuple)) and len(entry["poly"]) >= 4:
-            poly = _scale_poly(entry["poly"], sx, sy, img_w, img_h)
-        elif isinstance(entry.get("bbox"), (list, tuple)) and len(entry["bbox"]) == 4:
+        poly_arr = _try_coerce_poly(entry.get("poly"))
+        if poly_arr is not None:
+            poly = _scale_poly(poly_arr, sx, sy, img_w, img_h)
+        elif isinstance(entry.get("bbox"), (list, tuple, np.ndarray)) and len(entry["bbox"]) == 4:
             x1, y1, x2, y2 = [float(v) for v in entry["bbox"]]
             poly = _scale_poly(
                 [[x1, y1], [x2, y1], [x2, y2], [x1, y2]], sx, sy, img_w, img_h
             )
-        elif isinstance(entry.get("bbox_norm"), (list, tuple)) and len(entry["bbox_norm"]) == 4:
+        elif isinstance(entry.get("bbox_norm"), (list, tuple, np.ndarray)) and len(entry["bbox_norm"]) == 4:
             nx1, ny1, nx2, ny2 = [float(v) for v in entry["bbox_norm"]]
             poly = _scale_poly(
                 [[nx1, ny1], [nx2, ny1], [nx2, ny2], [nx1, ny2]],
@@ -485,11 +604,13 @@ def detect_text_regions_multiscale(
     img_h, img_w = image_bgr.shape[:2]
 
     recognized_regions: list[DetectedTextRegion] = []
-    has_precomputed = bool(precomputed_ocr)
-    if has_precomputed and precomputed_ocr is not None:
-        recognized_regions.extend(
-            _convert_precomputed_ocr(precomputed_ocr, img_w=img_w, img_h=img_h)
-        )
+    precomputed_regions = (
+        _convert_precomputed_ocr(precomputed_ocr, img_w=img_w, img_h=img_h)
+        if precomputed_ocr
+        else []
+    )
+    recognized_regions.extend(precomputed_regions)
+    has_precomputed = bool(precomputed_regions)
 
     engine = ocr_engine_factory() if ocr_engine_factory is not None else _get_local_rapidocr_engine()
     if engine is None:
@@ -571,6 +692,7 @@ def detect_text_regions_multiscale(
             use_det=False,
             use_cls=False,
             use_rec=True,
+            return_word_box=False,
         )
         if isinstance(raw_sc, list) and raw_sc:
             first = raw_sc[0]
@@ -609,6 +731,7 @@ def detect_text_regions_multiscale(
         use_rec=False,
         box_thresh=0.40,
         unclip_ratio=2.0,
+        return_word_box=False,
     )
     det_candidates.extend(
         _parse_ocr_det_only_boxes(
@@ -624,6 +747,7 @@ def detect_text_regions_multiscale(
             use_rec=False,
             box_thresh=0.40,
             unclip_ratio=2.0,
+            return_word_box=False,
         )
         det_candidates.extend(
             _parse_ocr_det_only_boxes(
@@ -847,16 +971,24 @@ def _remove_tiny_specks(mask: np.ndarray) -> np.ndarray:
     return cleaned
 
 
+def _bgr_to_cie_lab_image(bgr: np.ndarray) -> np.ndarray:
+    """Convert uint8 BGR image to perceptually scaled CIE LAB float32 (L* in [0, 100], a*/b* centered at 0)."""
+    lab = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+    lab[:, :, 0] *= 100.0 / 255.0
+    lab[:, :, 1] -= 128.0
+    lab[:, :, 2] -= 128.0
+    return lab
+
+
 def extract_dual_polarity_mask(crop_bgr: np.ndarray) -> tuple[np.ndarray, tuple[float, float, float]]:
     """Extract clean foreground binary mask (255=fg, 0=bg) and foreground mean RGB."""
     if crop_bgr is None or crop_bgr.size == 0:
         return np.zeros((1, 1), dtype=np.uint8), (0.0, 0.0, 0.0)
-    if crop_bgr.ndim == 2:
-        crop_bgr = cv2.cvtColor(crop_bgr, cv2.COLOR_GRAY2BGR)
+    crop_bgr = _composite_alpha_to_bgr(crop_bgr)
 
     h, w = crop_bgr.shape[:2]
     gray = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2GRAY)
-    lab = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+    lab = _bgr_to_cie_lab_image(crop_bgr)
 
     bmask = _border_ring_mask(h, w, ring=2)
     interior_mask = ~bmask if np.any(~bmask) else np.ones((h, w), dtype=bool)
@@ -866,7 +998,7 @@ def extract_dual_polarity_mask(crop_bgr: np.ndarray) -> tuple[np.ndarray, tuple[
     border_med = float(np.median(border_gray))
     border_std = float(np.std(border_gray))
 
-    # Compare luminance contrast vs chromatic contrast in LAB space
+    # Compare CIE luminance contrast (L* in [0, 100]) vs chromatic contrast (a*, b*)
     bg_lab = np.median(lab[bmask], axis=0).astype(np.float32)
     lum_diff = np.abs(lab[:, :, 0] - bg_lab[0])
     chroma_diff = np.hypot(lab[:, :, 1] - bg_lab[1], lab[:, :, 2] - bg_lab[2])
@@ -961,7 +1093,7 @@ def _maybe_strip_mild_outline_lab(crop_bgr: np.ndarray, mask: np.ndarray) -> np.
     if cv2.countNonZero(eroded) < 25 or cv2.countNonZero(rim) < 15:
         return mask
 
-    lab = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+    lab = _bgr_to_cie_lab_image(crop_bgr)
     fg_coords = mask > 0
     fg_lab = lab[fg_coords]
     init_core = np.median(lab[eroded > 0], axis=0)
@@ -1163,8 +1295,11 @@ def _extract_word_box_boundary_priors(
     for wb in word_boxes:
         if not isinstance(wb, dict):
             continue
+        wb_char = wb.get("char")
+        if isinstance(wb_char, str) and wb_char != "" and not wb_char.strip():
+            continue
         bx = wb.get("bbox")
-        if isinstance(bx, (list, tuple)) and len(bx) == 4:
+        if isinstance(bx, (list, tuple, np.ndarray)) and len(bx) == 4:
             x1, x2 = float(bx[0]), float(bx[2])
             if x2 > x1:
                 valid_boxes.append((x1, x2))
