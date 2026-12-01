@@ -1,0 +1,420 @@
+from __future__ import annotations
+
+from copy import deepcopy
+from datetime import datetime, timezone
+from pathlib import Path
+import re
+import traceback
+from typing import Any, Iterable
+import uuid
+
+from .cache import Cache, bundle_content_id, canonical_json
+from .detectors.base import (
+    AvailabilityResult,
+    Detector,
+    DetectorResult,
+    RunContext,
+    WorkspaceDetectorResult,
+)
+from .detectors.cli_tool import ToolMissingError
+from .inventory import InventoryItem, scan_inventory
+from .models import Asset, ErrorRecord, Finding, UsageContext, make_finding_id
+from .report import write_reports
+
+
+class ScanRunError(RuntimeError):
+    """An error after a run directory has been created."""
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _atomic_text(path: Path, text: str) -> None:
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_text(text, encoding="utf-8")
+    temporary.replace(path)
+
+
+def _atomic_json(path: Path, payload: Any) -> None:
+    _atomic_text(path, canonical_json(payload))
+
+
+def _safe_name(value: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_.-]", "_", value)
+
+
+def _mark(items: Iterable[InventoryItem], coverage: str) -> None:
+    for item in items:
+        if coverage == "checked":
+            item.asset.coverage = "checked"
+        elif item.asset.coverage != "checked":
+            item.asset.coverage = "failed"
+
+
+def _finding_for(
+    template: dict[str, Any],
+    detector: Detector,
+    asset_id: str,
+    index: int,
+    raw_result_path: str,
+    cache_hit: bool,
+) -> Finding:
+    method = template.get("method", "metadata")
+    if not isinstance(method, str) or not method:
+        raise ValueError("finding method must be a non-empty string")
+    optional_names = (
+        "location", "candidate", "license", "coverage",
+        "missing_evidence", "recommendations", "review_status",
+    )
+    options = {
+        name: deepcopy(template[name])
+        for name in optional_names
+        if name in template
+    }
+    evidence = deepcopy(template.get("evidence", {}))
+    if not isinstance(evidence, dict):
+        raise ValueError("finding evidence must be a dictionary")
+    evidence["raw_result_path"] = raw_result_path
+    evidence["cache_hit"] = cache_hit
+    options["evidence"] = evidence
+    return Finding(
+        finding_id=make_finding_id(detector.detector_id, asset_id, method, index),
+        asset_id=asset_id,
+        detector=detector.detector_id,
+        detector_version=detector.version,
+        method=method,
+        status=template.get("status", "needs_information"),
+        risk=template.get("risk", "needs_evidence"),
+        **options,
+    )
+
+
+def _manifest_entry(detector: Detector, availability: AvailabilityResult) -> dict[str, Any]:
+    return {
+        "detector_id": detector.detector_id,
+        "version": detector.version,
+        "scope": detector.scope,
+        "requires_network": detector.requires_network,
+        "context_sensitive": detector.context_sensitive,
+        "availability": availability.to_dict(),
+        "components": [component.to_dict() for component in detector.components()],
+    }
+
+
+def _run_document(
+    run_id: str,
+    input_path: Path,
+    started_at: str,
+    finished_at: str | None,
+    status: str,
+    assets: list[Asset],
+    findings: list[Finding],
+    errors: list[ErrorRecord],
+    warnings: list[dict[str, Any]],
+    detectors_manifest: list[dict[str, Any]],
+) -> dict[str, Any]:
+    return {
+        "schema_version": "1.0",
+        "run_id": run_id,
+        "input_path": str(input_path),
+        "started_at": started_at,
+        "finished_at": finished_at,
+        "status": status,
+        "asset_count": len(assets),
+        "finding_count": len(findings),
+        "failure_count": len(errors),
+        "detectors_manifest": detectors_manifest,
+        "errors": [error.to_dict() for error in errors],
+        "warnings": warnings,
+    }
+
+
+class ScanEngine:
+    def __init__(
+        self,
+        detectors: Iterable[Detector] = (),
+        *,
+        allow_network: bool = False,
+    ) -> None:
+        self.detectors = tuple(detectors)
+        self.allow_network = allow_network
+
+    def run(
+        self,
+        input_path: Path,
+        output_root: Path,
+        context: UsageContext,
+    ) -> dict[str, Any]:
+        input_path = input_path.absolute()
+        output_root = output_root.absolute()
+        if not input_path.exists():
+            raise ValueError(f"input_not_found: {input_path}")
+        if input_path.is_dir() and input_path == output_root:
+            raise ValueError("output directory must not equal the scan root")
+
+        output_root.mkdir(parents=True, exist_ok=True)
+        run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ") + "-" + uuid.uuid4().hex[:8]
+        run_dir = output_root / "runs" / run_id
+        raw_dir = run_dir / "raw"
+        work_root = run_dir / "work"
+        raw_dir.mkdir(parents=True, exist_ok=False)
+        work_root.mkdir(parents=True, exist_ok=False)
+        (run_dir / "errors.log").touch()
+
+        started_at = _utc_now()
+        assets: list[Asset] = []
+        findings: list[Finding] = []
+        errors: list[ErrorRecord] = []
+        warnings: list[dict[str, Any]] = []
+        detectors_manifest: list[dict[str, Any]] = []
+        log_details: list[str] = []
+        cache = Cache(output_root / "cache")
+        input_root = input_path if input_path.is_dir() else input_path.parent
+
+        _atomic_json(
+            run_dir / "run.json",
+            _run_document(
+                run_id, input_path, started_at, None, "running",
+                assets, findings, errors, warnings, detectors_manifest,
+            ),
+        )
+
+        try:
+            _atomic_json(run_dir / "context.json", context.to_dict())
+            inventory = scan_inventory(input_path, output_root)
+            errors.extend(inventory.errors)
+            warnings.extend(inventory.warnings)
+            items = inventory.items
+            assets = [item.asset for item in items]
+            known_asset_ids = {item.asset.asset_id for item in items}
+
+            groups: dict[str, list[InventoryItem]] = {}
+            for item in items:
+                groups.setdefault(item.asset.content_id, []).append(item)
+
+            network_allowed = self.allow_network and context.allow_external_services
+
+            for detector in self.detectors:
+                availability = detector.check_available()
+                detectors_manifest.append(_manifest_entry(detector, availability))
+
+                applicable_items = [
+                    item for item in items if item.asset.kind in detector.supported_kinds
+                ]
+                if not applicable_items:
+                    continue
+
+                if not availability.available:
+                    _mark(applicable_items, "failed")
+                    errors.append(ErrorRecord(
+                        "tool_missing",
+                        availability.reason or f"Detector unavailable: {detector.detector_id}",
+                        None,
+                        detector.detector_id,
+                        retryable=True,
+                    ))
+                    continue
+
+                if detector.requires_network and not network_allowed:
+                    _mark(applicable_items, "failed")
+                    errors.append(ErrorRecord(
+                        "network_disabled",
+                        "Detector requires both network consent flags",
+                        applicable_items[0].asset.path if detector.scope == "file" else str(input_path),
+                        detector.detector_id,
+                        retryable=True,
+                    ))
+                    continue
+
+                detector_work_dir = work_root / _safe_name(detector.detector_id)
+                detector_work_dir.mkdir(parents=True, exist_ok=True)
+                run_ctx = RunContext(
+                    usage=context,
+                    input_root=input_root,
+                    work_dir=detector_work_dir,
+                    network_allowed=network_allowed,
+                )
+
+                if detector.scope in {"workspace", "batch"}:
+                    bundle_id = bundle_content_id(
+                        (item.asset.path, item.asset.content_id) for item in applicable_items
+                    )
+                    raw_path = raw_dir / _safe_name(detector.detector_id) / "workspace.json"
+                    raw_path.parent.mkdir(parents=True, exist_ok=True)
+                    relative_raw_path = raw_path.relative_to(run_dir).as_posix()
+                    try:
+                        cached = cache.load(bundle_id, detector, usage_context=context)
+                        cache_hit = cached is not None
+                        raw_result = (
+                            cached
+                            if cached is not None
+                            else detector.detect_workspace(applicable_items, run_ctx)
+                        )
+                        if not isinstance(raw_result, WorkspaceDetectorResult):
+                            raise TypeError("detect_workspace() must return WorkspaceDetectorResult")
+                        evaluated = detector.evaluate_with_context(raw_result, context)
+                        if not isinstance(evaluated, WorkspaceDetectorResult):
+                            raise TypeError("evaluate_with_context() must return WorkspaceDetectorResult")
+
+                        expanded: list[Finding] = []
+                        for target_key, templates in evaluated.findings_by_asset.items():
+                            resolved_asset_id = (
+                                "workspace" if target_key == "__workspace__" else target_key
+                            )
+                            if resolved_asset_id != "workspace" and resolved_asset_id not in known_asset_ids:
+                                raise ValueError(f"unknown asset_id from workspace detector: {target_key}")
+                            for index, template in enumerate(templates):
+                                expanded.append(_finding_for(
+                                    template,
+                                    detector,
+                                    resolved_asset_id,
+                                    index,
+                                    relative_raw_path,
+                                    cache_hit,
+                                ))
+
+                        _atomic_json(raw_path, {
+                            "bundle_content_id": bundle_id,
+                            "detector": detector.cache_identity(),
+                            "cache_hit": cache_hit,
+                            "result": raw_result.to_dict(),
+                        })
+                        if not cache_hit:
+                            cache.save(bundle_id, detector, raw_result, usage_context=context)
+                        findings.extend(expanded)
+                        _mark(applicable_items, "checked")
+                    except ToolMissingError as exc:
+                        _mark(applicable_items, "failed")
+                        errors.append(ErrorRecord("tool_missing", str(exc), None, detector.detector_id, retryable=True))
+                        log_details.append(traceback.format_exc())
+                    except Exception as exc:
+                        _mark(applicable_items, "failed")
+                        errors.append(ErrorRecord(
+                            "detector_failed",
+                            str(exc),
+                            str(input_path),
+                            detector.detector_id,
+                            retryable=True,
+                        ))
+                        log_details.append(traceback.format_exc())
+                    continue
+
+                applicable_groups = [
+                    group
+                    for group in groups.values()
+                    if group[0].asset.kind in detector.supported_kinds
+                ]
+                for group in applicable_groups:
+                    content_id = group[0].asset.content_id
+                    source_path = group[0].absolute_path
+                    raw_path = raw_dir / _safe_name(detector.detector_id) / f"{content_id.split(':', 1)[1]}.json"
+                    raw_path.parent.mkdir(parents=True, exist_ok=True)
+                    relative_raw_path = raw_path.relative_to(run_dir).as_posix()
+                    try:
+                        cached = cache.load(content_id, detector, usage_context=context)
+                        cache_hit = cached is not None
+                        raw_result = (
+                            cached
+                            if cached is not None
+                            else detector.detect_file(content_id, source_path, run_ctx)
+                        )
+                        if not isinstance(raw_result, DetectorResult):
+                            raise TypeError("detect_file() must return DetectorResult")
+                        evaluated = detector.evaluate_with_context(raw_result, context)
+                        if not isinstance(evaluated, DetectorResult):
+                            raise TypeError("evaluate_with_context() must return DetectorResult")
+
+                        expanded = []
+                        for item in group:
+                            for index, template in enumerate(evaluated.findings):
+                                expanded.append(_finding_for(
+                                    template,
+                                    detector,
+                                    item.asset.asset_id,
+                                    index,
+                                    relative_raw_path,
+                                    cache_hit,
+                                ))
+
+                        _atomic_json(raw_path, {
+                            "content_id": content_id,
+                            "detector": detector.cache_identity(),
+                            "cache_hit": cache_hit,
+                            "result": raw_result.to_dict(),
+                        })
+                        if not cache_hit:
+                            cache.save(content_id, detector, raw_result, usage_context=context)
+                        findings.extend(expanded)
+                        _mark(group, "checked")
+                    except ToolMissingError as exc:
+                        _mark(group, "failed")
+                        errors.append(ErrorRecord(
+                            "tool_missing",
+                            str(exc),
+                            group[0].asset.path,
+                            detector.detector_id,
+                            retryable=True,
+                        ))
+                        log_details.append(traceback.format_exc())
+                    except Exception as exc:
+                        _mark(group, "failed")
+                        errors.append(ErrorRecord(
+                            "detector_failed",
+                            str(exc),
+                            group[0].asset.path,
+                            detector.detector_id,
+                            retryable=True,
+                        ))
+                        log_details.append(traceback.format_exc())
+
+            status = "completed_with_errors" if errors else "completed"
+            log_lines = [canonical_json(warning) for warning in warnings]
+            log_lines.extend(canonical_json(error.to_dict()) for error in errors)
+            log_lines.extend(log_details)
+            _atomic_text(run_dir / "errors.log", "\n".join(log_lines) + ("\n" if log_lines else ""))
+            write_reports(
+                run_dir,
+                assets,
+                findings,
+                errors,
+                warnings,
+                status,
+                detectors_manifest=detectors_manifest,
+            )
+            finished_at = _utc_now()
+            _atomic_json(
+                run_dir / "run.json",
+                _run_document(
+                    run_id, input_path, started_at, finished_at, status,
+                    assets, findings, errors, warnings, detectors_manifest,
+                ),
+            )
+            return {
+                "run_id": run_id,
+                "run_directory": str(run_dir),
+                "status": status,
+                "asset_count": len(assets),
+                "finding_count": len(findings),
+                "failure_count": len(errors),
+                "report_path": str(run_dir / "report.md"),
+            }
+        except Exception as exc:
+            code = "output_write_failed" if isinstance(exc, OSError) else "internal_error"
+            errors.append(ErrorRecord(code, str(exc), str(input_path)))
+            log_details.append(traceback.format_exc())
+            log_lines = [canonical_json(warning) for warning in warnings]
+            log_lines.extend(canonical_json(error.to_dict()) for error in errors)
+            log_lines.extend(log_details)
+            try:
+                _atomic_text(run_dir / "errors.log", "\n".join(log_lines) + "\n")
+                _atomic_json(
+                    run_dir / "run.json",
+                    _run_document(
+                        run_id, input_path, started_at, _utc_now(), "failed",
+                        assets, findings, errors, warnings, detectors_manifest,
+                    ),
+                )
+            except Exception as status_exc:
+                raise ScanRunError(str(status_exc)) from status_exc
+            raise ScanRunError(str(exc)) from exc
