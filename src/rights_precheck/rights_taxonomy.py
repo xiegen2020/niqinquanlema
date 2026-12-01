@@ -42,7 +42,7 @@ NETWORK_CAPABILITY_MATRIX: dict[str, Any] = {
             "capability": "font_metadata_foundry_dict_whitelist",
             "cost": "free",
             "network_required": False,
-            "summary": "字体 SFNT name 表解析、内置商业/开源字库风险词典与 --font-whitelist 逐字体 SHA-256 白名单核验",
+            "summary": "字体 SFNT name 表解析、内置主流免费商用字库目录与商业风险词典（支持 font-db sync/index 与 --font-corpus-dir 离线 SHA-256 核验）、--font-whitelist 逐字体白名单核验，以及纯 CPU 画面/艺术字字形比对（screen_font_inspect）",
         },
         {
             "capability": "video_audio_isolation_and_keyframes",
@@ -273,6 +273,33 @@ def infer_rights_implicated(
                 right_holder_role="商业字库厂商（如方正/汉仪/华康/蒙纳/微软/苹果）或开放字体作者",
                 specific_rights=font_specific,
                 legal_or_license_basis=font_basis,
+            )
+        )
+        return rights
+
+    if detector == "screen_font_inspect":
+        screen_specific = ["商业宣传/海报/视频字幕/品牌标识美术字形使用权"]
+        screen_basis = (
+            "《中华人民共和国著作权法》第10条（具有独创性的商业美术字形）及对应字体许可条款；"
+            "画面字形比对仅作候选预检，不替代原始字库文件核验"
+        )
+        if ev.get("artistic_text_detected"):
+            screen_specific.append("艺术字/特效标题人工授权核验")
+            screen_basis += "；含描边/渐变/阴影等特效或未识别艺术字须结合完整截图人工核验原始字库授权"
+        if "attribution_required" in conditions:
+            screen_specific.append("字体署名声明义务")
+            screen_basis += "；候选字体许可要求发布时注明字体来源与版权署名"
+        if any("reserved_font_name" in c for c in conditions):
+            screen_specific.append("OFL 保留字体名称（RFN）限制义务")
+        if "written_commercial_authorization_required" in conditions:
+            screen_specific.append("有条件免费商用字库书面商业授权义务")
+            screen_basis += "；有条件免费商用字库商业使用前须向字库厂商取得正式书面授权"
+        rights.append(
+            _right_entry(
+                right_category="美术作品著作权与字体许可合同义务",
+                right_holder_role="商业字库厂商（如方正/汉仪/华康/蒙纳/微软/苹果）或开放/免费商用字体版权方",
+                specific_rights=screen_specific,
+                legal_or_license_basis=screen_basis,
             )
         )
         return rights

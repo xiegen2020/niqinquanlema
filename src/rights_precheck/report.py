@@ -79,6 +79,29 @@ def _format_location(path_text: str, location: dict[str, Any] | None) -> str:
 def _format_evidence_summary(finding: Finding) -> str:
     parts: list[str] = []
     license_info = finding.license
+    if finding.detector == "screen_font_inspect":
+        ev = finding.evidence or {}
+        top_candidates = ev.get("top_candidates")
+        top_font = (finding.candidate or {}).get("title")
+        if not top_font and isinstance(top_candidates, list) and top_candidates:
+            first_cand = top_candidates[0]
+            if isinstance(first_cand, dict):
+                top_font = first_cand.get("display_name") or first_cand.get("family")
+        if top_font:
+            parts.append(f"font={top_font}")
+        top1_score = ev.get("top1_score")
+        if top1_score is None:
+            top1_score = ev.get("raw_score")
+        if isinstance(top1_score, (int, float)) and not isinstance(top1_score, bool):
+            parts.append(f"score={top1_score:.3f}")
+        if ev.get("artistic_text_detected") is True:
+            parts.append("artistic=true")
+        crop_paths = ev.get("crop_paths")
+        if isinstance(crop_paths, list) and crop_paths:
+            parts.append(f"crops={len(crop_paths)} ({crop_paths[0]})")
+        if license_info.get("detected"):
+            parts.append(f"detected={license_info['detected']}")
+        return " / ".join(parts) or "-"
     if license_info.get("declared"):
         parts.append(f"declared={license_info['declared']}")
     if license_info.get("detected"):

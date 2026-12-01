@@ -13,6 +13,7 @@ from .icon_inspect import IconInspectionDetector
 from .image_inspect import ImageInspectionDetector
 from .reuse import ReuseDetector
 from .scancode import ScanCodeDetector
+from .screen_font_inspect import ScreenFontInspectionDetector
 from .video_pipeline import VideoPipelineDetector
 
 # Topological order ensures container unpackers run before downstream specialized detectors
@@ -27,6 +28,7 @@ TOPOLOGICAL_ORDER: tuple[str, ...] = (
     "audio_inspect",
     "image_inspect",
     "font_inspect",
+    "screen_font_inspect",
 )
 
 GROUP_ALIASES: dict[str, tuple[str, ...]] = {
@@ -35,9 +37,17 @@ GROUP_ALIASES: dict[str, tuple[str, ...]] = {
     "icons": ("icon_inspect",),
     "articles": ("article_inspect", "article_similarity"),
     "audio": ("audio_inspect",),
-    "images": ("image_inspect",),
-    "fonts": ("font_inspect",),
-    "video": ("video_pipeline", "audio_inspect", "article_inspect", "article_similarity", "image_inspect"),
+    "images": ("image_inspect", "screen_font_inspect"),
+    "fonts": ("font_inspect", "screen_font_inspect"),
+    "screen_font": ("screen_font_inspect",),
+    "video": (
+        "video_pipeline",
+        "audio_inspect",
+        "article_inspect",
+        "article_similarity",
+        "image_inspect",
+        "screen_font_inspect",
+    ),
 }
 
 CANONICAL_NAMES: dict[str, str] = {
@@ -52,10 +62,14 @@ CANONICAL_NAMES: dict[str, str] = {
     "audio_inspect": "audio_inspect",
     "image_inspect": "image_inspect",
     "font_inspect": "font_inspect",
+    "screen_font": "screen_font_inspect",
+    "screen_font_inspect": "screen_font_inspect",
     "video_pipeline": "video_pipeline",
 }
 
-OPTIONAL_IN_AUTO: frozenset[str] = frozenset({"scancode", "reuse", "video_pipeline"})
+OPTIONAL_IN_AUTO: frozenset[str] = frozenset(
+    {"scancode", "reuse", "video_pipeline", "screen_font_inspect"}
+)
 
 
 def _build_detector(
@@ -69,7 +83,10 @@ def _build_detector(
     lyrics_corpus: LyricsCorpus | None,
     allow_lyrics_search: bool,
     enable_stem_separation: bool,
+    font_corpus_dir: Path | None = None,
+    font_db_dir: Path | None = None,
 ) -> Detector:
+    extra_dirs = [font_corpus_dir] if font_corpus_dir is not None else None
     if canonical == "builtin_code_declarations":
         return BuiltinCodeDeclarationDetector()
     if canonical == "icon_inspect":
@@ -96,7 +113,16 @@ def _build_detector(
     if canonical == "image_inspect":
         return ImageInspectionDetector(rights_ledger=rights_ledger, network_enabled=network_enabled)
     if canonical == "font_inspect":
-        return FontInspectionDetector(font_whitelist=font_whitelist)
+        return FontInspectionDetector(
+            font_whitelist=font_whitelist,
+            font_db_dir=font_db_dir,
+            font_corpus_dirs=extra_dirs,
+        )
+    if canonical == "screen_font_inspect":
+        return ScreenFontInspectionDetector(
+            font_db_dir=font_db_dir,
+            font_corpus_dirs=extra_dirs,
+        )
     if canonical == "video_pipeline":
         return VideoPipelineDetector(enable_stem_separation=enable_stem_separation)
     raise ValueError(f"unsupported detector: {canonical}")
@@ -113,6 +139,8 @@ def resolve_detectors(
     lyrics_corpus: LyricsCorpus | None = None,
     allow_lyrics_search: bool = False,
     enable_stem_separation: bool = False,
+    font_corpus_dir: Path | None = None,
+    font_db_dir: Path | None = None,
 ) -> tuple[list[Detector], frozenset[str]]:
     """Resolve CLI --detectors specification into topologically ordered (detectors, optional_ids)."""
     cleaned = spec.strip().lower()
@@ -128,6 +156,8 @@ def resolve_detectors(
                 lyrics_corpus=lyrics_corpus,
                 allow_lyrics_search=allow_lyrics_search,
                 enable_stem_separation=enable_stem_separation,
+                font_corpus_dir=font_corpus_dir,
+                font_db_dir=font_db_dir,
             )
             for name in TOPOLOGICAL_ORDER
         ]
@@ -147,9 +177,10 @@ def resolve_detectors(
         else:
             supported = ", ".join(
                 [
-                    "auto", "none", "all", "code", "icons", "articles", "audio", "images", "fonts", "video",
-                    "builtin", "icon_inspect", "scancode", "reuse", "article_inspect", "article_similarity",
-                    "audio_inspect", "image_inspect", "font_inspect", "video_pipeline",
+                    "auto", "none", "all", "code", "icons", "articles", "audio", "images", "fonts",
+                    "screen_font", "video", "builtin", "icon_inspect", "scancode", "reuse",
+                    "article_inspect", "article_similarity", "audio_inspect", "image_inspect",
+                    "font_inspect", "screen_font_inspect", "video_pipeline",
                 ]
             )
             raise ValueError(f"unknown detector '{token}' (supported: {supported})")
@@ -166,6 +197,8 @@ def resolve_detectors(
             lyrics_corpus=lyrics_corpus,
             allow_lyrics_search=allow_lyrics_search,
             enable_stem_separation=enable_stem_separation,
+            font_corpus_dir=font_corpus_dir,
+            font_db_dir=font_db_dir,
         )
         for name in ordered_names
     ]

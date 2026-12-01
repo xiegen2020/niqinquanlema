@@ -20,7 +20,9 @@ description: Cross-media copyright, trademark, and license risk precheck for cod
    - **Step 2 文字搜歌词找歌曲**：默认完全离线比对 `--lyrics-corpus`（本地 `.json`/`.jsonl`/`.lrc` 歌词库）与 `--rights-ledger` 曲目（联网免费 LRCLIB 检索默认排除，仅显式 `--allow-lyrics-search` + 双网络授权时触发）；
    - **Step 3 查歌曲商业授权**：核验录音制作者权（`recording_rights`）、词曲作品著作权（`composition_rights`），视频派生音轨额外强制核查音画同步权（`sync_ok` / `video` 平台范围）。
 6. **图片（`image_inspect`）**：`ExifTool`/内置 PNG/JPEG/SVG/XMP 元数据、`c2patool` 离线 C2PA、`ImageHash` 近重复、台账核验与可选本地 YuNet 人脸存在提醒（标明**自然人肖像权**风险）。
-7. **字体（`font_inspect`）**：`fontTools`/内置 SFNT `name` 表解析 + **内置商业/专有字库风险词典**（微软雅黑/苹方/方正/汉仪/华康/蒙纳/造字工房等）与开放字体参考目录 + `--font-whitelist` 逐字体 SHA-256 白名单硬校验。
+7. **字体与画面字形比对（`font_inspect`, `screen_font_inspect`）**：
+   - **A 线字库文件核验（`font_inspect`）**：`fontTools`/内置 SFNT `name` 表解析 + **内置主流免费商用字体目录**（覆盖 `open_source` 开源免费商用、`free_commercial_proprietary` 大厂免费商用专有、`conditional_free_commercial` 有条件免费商用，以及扩展商业/专有字库风险词典如方正/汉仪/华康/蒙纳/造字工房/微软雅黑/苹方/腾讯/百度/京东等）+ 本地免费字体 SHA-256 索引（`font-db sync/index` 或 `--font-corpus-dir`）与 `--font-whitelist` 逐字体白名单硬校验。
+   - **B 线画面/艺术字识别（`screen_font_inspect`）**：纯 CPU 离线流水线（多尺度本地 RapidOCR 定位 + 边缘外扩完整艺术字/文字区域截图留证 + 防拆偏旁 DP 单字切分 + 离线 Pillow/FreeType 免费商用字库动态渲染多字投票比对）；高置信命中仅输出 `candidate_match / low` 候选预检（绝不越权输出 `verified_license`），艺术字/未命中/空字库默认存疑并留存截图。
 
 ## 专业权利映射（`rights_implicated`）
 
@@ -30,7 +32,7 @@ description: Cross-media copyright, trademark, and license risk precheck for cod
 - 文章/字幕/解说词：文字作品著作权（署名/复制/信息网络传播/改编/翻译权）
 - 音频/歌曲：音乐作品著作权（词曲）+ 录音制作者权 + 表演者权 + 视频音画**摄制权/同步权**
 - 图片：摄影/美术作品著作权 + 含人脸时的**自然人肖像权**（《民法典》第1018-1019条）
-- 字体：字库计算机软件著作权（嵌入/再分发）+ 商业美术字形著作权 + OFL 保留字体名（RFN）限制
+- 字体与画面文字：字库计算机软件著作权（嵌入/再分发）+ 商业美术字形著作权 + OFL 保留字体名（RFN）/署名声明义务（`screen_font_inspect` 画面字形比对仅作候选预检，不替代原始字库文件核验）
 
 ## 输入 JSON 契约（直接使用，无需读源码）
 
@@ -136,11 +138,17 @@ description: Cross-media copyright, trademark, and license risk precheck for cod
 ```bash
 python "$SKILL_DIR/scripts/rights_precheck.py" doctor
 python "$SKILL_DIR/scripts/rights_precheck.py" scan "$TARGET" --output "$PWD/rights-precheck-output" --context "$CONTEXT"
+# 管理本地离线免费商用字体库（默认缓存于 ~/.cache/rights-precheck/font-db 或 RIGHTS_PRECHECK_FONT_DB_DIR）
+python "$SKILL_DIR/scripts/rights_precheck.py" font-db status
+python "$SKILL_DIR/scripts/rights_precheck.py" font-db list --script zh
+python "$SKILL_DIR/scripts/rights_precheck.py" font-db index --dir "$LOCAL_FREE_FONTS_DIR"
+# 仅在显式执行 font-db sync 时从内置目录白名单官方 HTTPS 源同步开源免费字体（scan 始终 100% 离线）
+python "$SKILL_DIR/scripts/rights_precheck.py" font-db sync --profile zh-core
 ```
 
 常用可选参数：
-- `--rights-ledger "$LEDGER_JSON"` / `--lyrics-corpus "$LYRICS_JSON_OR_DIR"` / `--font-whitelist "$FONT_WHITELIST_JSON"` / `--reference-corpus "$REF_DIR"` / `--search-config "$SEARCH_CFG_JSON"`
-- `--detectors auto|none|all|code|icons|articles|audio|images|fonts|video|<comma-list>`
+- `--rights-ledger "$LEDGER_JSON"` / `--lyrics-corpus "$LYRICS_JSON_OR_DIR"` / `--font-whitelist "$FONT_WHITELIST_JSON"` / `--font-corpus-dir "$LOCAL_FREE_FONTS_DIR"` / `--reference-corpus "$REF_DIR"` / `--search-config "$SEARCH_CFG_JSON"`
+- `--detectors auto|none|all|code|icons|articles|audio|images|fonts|screen_font|video|<comma-list>`
 - `--export-spdx`（导出含 SHA-1 与 SHA-256 的 SPDX 2.3 JSON 补充件）
 - `--enable-stem-separation`（可选：配合 `RIGHTS_PRECHECK_DEMUCS_REPO` 本地权重仓库启用离线 Demucs 做深度视频人声/伴奏分离；绝不联网下载权重）
 - 以下 CLI 联网参数**默认排除**，仅用户明确要求且同时传 `--allow-network` 与 `allow_external_services: true` 才允许：`--allow-lyrics-search`、`--searxng-url`、`--allow-private-urls`

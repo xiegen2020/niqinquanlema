@@ -13,6 +13,14 @@ from .detectors.cli_tool import probe_external_tools, probe_optional_python_pack
 from .detectors.ffmpeg_utils import inspect_ffmpeg_build
 from .detectors.registry import TOPOLOGICAL_ORDER, resolve_detectors
 from .engine import ScanEngine, ScanRunError
+from .font_catalog import (
+    FontCatalog,
+    LocalFontIndex,
+    default_font_db_dir,
+    get_font_db_status,
+    index_local_font_dir,
+    sync_free_fonts,
+)
 from .ledger import FontWhitelist, LyricsCorpus, RightsLedger
 from .models import SCHEMA_VERSION, UsageContext
 from .rights_taxonomy import NETWORK_CAPABILITY_MATRIX
@@ -30,7 +38,7 @@ def _parser() -> argparse.ArgumentParser:
     scan.add_argument(
         "--detectors",
         default="auto",
-        help="Detector selection: auto (default), none, all, code, icons, articles, audio, images, fonts, video, or comma-separated list",
+        help="Detector selection: auto (default), none, all, code, icons, articles, audio, images, fonts, screen_font, video, or comma-separated list",
     )
     scan.add_argument(
         "--reference-corpus",
@@ -57,6 +65,10 @@ def _parser() -> argparse.ArgumentParser:
         help="Optional per-font SHA-256 open-license whitelist JSON for font file verification",
     )
     scan.add_argument(
+        "--font-corpus-dir",
+        help="Optional local directory of free-commercial font files (.ttf/.otf) to mount for offline SHA-256 verification and screen glyph comparison",
+    )
+    scan.add_argument(
         "--export-spdx",
         action="store_true",
         help="Also export an optional SPDX 2.3 JSON supplement (spdx.json) alongside internal evidence files",
@@ -81,6 +93,64 @@ def _parser() -> argparse.ArgumentParser:
         "doctor",
         help="Inspect local Python runtime, built-in detectors, free-offline policy, optional packages, FFmpeg buildconf, and external CLI availability",
     )
+    font_db = subcommands.add_parser(
+        "font-db",
+        help="Inspect, index, or explicitly sync the local offline free-commercial font database",
+    )
+    font_db_sub = font_db.add_subparsers(dest="font_db_command", required=True)
+
+    fdb_status = font_db_sub.add_parser(
+        "status",
+        help="Show built-in free-commercial font catalog and local indexed font cache status",
+    )
+    fdb_status.add_argument("--dir", help="Optional local font DB cache directory override")
+
+    fdb_list = font_db_sub.add_parser(
+        "list",
+        help="List built-in catalog fonts with local synced status",
+    )
+    fdb_list.add_argument("--script", choices=["zh", "latin"], help="Filter by script")
+    fdb_list.add_argument(
+        "--category",
+        choices=["open_source", "free_commercial_proprietary", "conditional_free_commercial"],
+        help="Filter by license category",
+    )
+    fdb_list.add_argument(
+        "--synced-only",
+        action="store_true",
+        help="Only include fonts currently indexed in the local font DB",
+    )
+    fdb_list.add_argument("--dir", help="Optional local font DB cache directory override")
+
+    fdb_sync = font_db_sub.add_parser(
+        "sync",
+        help="Explicitly download and index catalog-whitelisted official free-commercial fonts over HTTPS",
+    )
+    fdb_sync.add_argument(
+        "--profile",
+        choices=["zh-core", "latin-core", "all"],
+        default="zh-core",
+        help="Sync profile when --families is not provided (default: zh-core)",
+    )
+    fdb_sync.add_argument(
+        "--families",
+        help="Comma-separated catalog font_id list to sync (overrides --profile)",
+    )
+    fdb_sync.add_argument("--dir", help="Optional local font DB cache directory override")
+
+    fdb_index = font_db_sub.add_parser(
+        "index",
+        help="Offline-index a local directory of .ttf/.otf free-commercial font files into the local font DB",
+    )
+    fdb_index.add_argument(
+        "--dir",
+        required=True,
+        help="Local source directory containing .ttf/.otf font files to index",
+    )
+    fdb_index.add_argument(
+        "--cache-dir",
+        help="Optional local font DB cache directory override",
+    )
     return parser
 
 
@@ -90,6 +160,97 @@ def _context(path: str | None) -> UsageContext:
     context_path = validate_local_path(path, label="context")
     payload = json.loads(context_path.read_text(encoding="utf-8"))
     return UsageContext.from_dict(payload)
+
+
+def _run_font_db(args: argparse.Namespace) -> int:
+    subcmd = args.font_db_command
+    try:
+        if subcmd == "status":
+            cache_dir = validate_local_path(args.dir, label="font db dir") if args.dir else None
+            if cache_dir is not None and cache_dir.exists() and not cache_dir.is_dir():
+                print(f"font_db_error: font db dir is not a directory: {cache_dir}", file=sys.stderr)
+                return 3
+            payload = get_font_db_status(cache_dir=cache_dir)
+            print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
+            return 0
+
+        if subcmd == "list":
+            cache_dir = validate_local_path(args.dir, label="font db dir") if args.dir else None
+            if cache_dir is not None and cache_dir.exists() and not cache_dir.is_dir():
+                print(f"font_db_error: font db dir is not a directory: {cache_dir}", file=sys.stderr)
+                return 3
+            catalog = FontCatalog.load_builtin()
+            index = LocalFontIndex.load(cache_dir=cache_dir, catalog=catalog)
+            synced_ids = {
+                str(entry.get("catalog_font_id", "")).strip().lower()
+                for entry in index.entries
+                if str(entry.get("catalog_font_id", "")).strip()
+            }
+            fonts_out: list[dict[str, object]] = []
+            for entry in catalog.list_fonts(script=args.script, category=args.category):
+                is_synced = str(entry.get("font_id", "")).strip().lower() in synced_ids
+                if args.synced_only and not is_synced:
+                    continue
+                item = dict(entry)
+                item["synced"] = is_synced
+                fonts_out.append(item)
+            resolved_dir = cache_dir if cache_dir is not None else default_font_db_dir()
+            payload = {
+                "catalog_version": catalog.catalog_version,
+                "cache_dir": str(resolved_dir),
+                "count": len(fonts_out),
+                "fonts": fonts_out,
+            }
+            print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
+            return 0
+
+        if subcmd == "sync":
+            cache_dir = validate_local_path(args.dir, label="font db dir") if args.dir else None
+            if cache_dir is not None and cache_dir.exists() and not cache_dir.is_dir():
+                print(f"font_db_error: font db dir is not a directory: {cache_dir}", file=sys.stderr)
+                return 3
+            families: list[str] | None = None
+            if args.families is not None:
+                families = [tok.strip() for tok in args.families.split(",") if tok.strip()]
+                if not families:
+                    print("font_db_error: --families must contain at least one font_id", file=sys.stderr)
+                    return 3
+            result = sync_free_fonts(
+                profile=args.profile,
+                families=families,
+                cache_dir=cache_dir,
+            )
+            print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+            if result.get("errors") and result.get("indexed_files", 0) == 0:
+                return 4
+            return 0
+
+        if subcmd == "index":
+            source_dir = validate_local_path(args.dir, label="font source dir")
+            if not source_dir.exists() or not source_dir.is_dir():
+                print(
+                    f"input_not_found: font source dir does not exist or is not a directory: {source_dir}",
+                    file=sys.stderr,
+                )
+                return 3
+            cache_dir = (
+                validate_local_path(args.cache_dir, label="font db cache dir")
+                if args.cache_dir
+                else None
+            )
+            if cache_dir is not None and cache_dir.exists() and not cache_dir.is_dir():
+                print(
+                    f"font_db_error: font db cache dir is not a directory: {cache_dir}",
+                    file=sys.stderr,
+                )
+                return 3
+            result = index_local_font_dir(source_dir, cache_dir=cache_dir, persist=True)
+            print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+            return 0
+    except (OSError, ValueError) as exc:
+        print(f"font_db_error: {exc}", file=sys.stderr)
+        return 3
+    return 2
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -113,6 +274,7 @@ def main(argv: list[str] | None = None) -> int:
                 "image_inspect",
                 "font_inspect",
             ],
+            "font_db": get_font_db_status(),
             "free_offline_policy": NETWORK_CAPABILITY_MATRIX,
             "search_providers": load_search_provider_config(None),
             "local_whisper_offline": {
@@ -135,6 +297,8 @@ def main(argv: list[str] | None = None) -> int:
         }
         print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
         return 0
+    if args.command == "font-db":
+        return _run_font_db(args)
     if args.command != "scan":
         return 2
 
@@ -174,6 +338,18 @@ def main(argv: list[str] | None = None) -> int:
             print(f"input_not_found: font whitelist does not exist: {wl_path}", file=sys.stderr)
             return 3
 
+        font_corpus_dir = (
+            validate_local_path(args.font_corpus_dir, label="font corpus dir")
+            if args.font_corpus_dir
+            else None
+        )
+        if font_corpus_dir is not None and (not font_corpus_dir.exists() or not font_corpus_dir.is_dir()):
+            print(
+                f"input_not_found: font corpus dir does not exist or is not a directory: {font_corpus_dir}",
+                file=sys.stderr,
+            )
+            return 3
+
         search_cfg_path = validate_local_path(args.search_config, label="search config") if args.search_config else None
         if search_cfg_path is not None and not search_cfg_path.is_file():
             print(f"input_not_found: search config does not exist: {search_cfg_path}", file=sys.stderr)
@@ -199,6 +375,7 @@ def main(argv: list[str] | None = None) -> int:
             lyrics_corpus=lyrics_corpus,
             allow_lyrics_search=bool(args.allow_lyrics_search),
             enable_stem_separation=bool(args.enable_stem_separation),
+            font_corpus_dir=font_corpus_dir,
         )
         summary = ScanEngine(
             detectors=detectors,
