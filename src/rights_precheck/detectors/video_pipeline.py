@@ -304,28 +304,23 @@ class VideoPipelineDetector(Detector):
     ) -> bool:
         pts_sec = f"{max(0, pts_ms) / 1000.0:.3f}"
         tmp_png = out_png.with_name(f"{out_png.stem}.{os.getpid()}.tmp.png")
-        res = run_cli(
+        attempts = (
             [
-                ffmpeg_bin,
-                "-y",
-                "-v",
-                "error",
-                "-protocol_whitelist",
-                "file,pipe",
-                "-ss",
-                pts_sec,
-                "-i",
-                str(video_path),
-                "-frames:v",
-                "1",
-                str(tmp_png),
+                ffmpeg_bin, "-y", "-v", "error", "-protocol_whitelist", "file,pipe",
+                "-ss", pts_sec, "-i", str(video_path), "-frames:v", "1", str(tmp_png),
             ],
-            timeout_seconds=45.0,
+            # Accurate post-input seek fallback prevents near-EOF keyframe overshoot
+            [
+                ffmpeg_bin, "-y", "-v", "error", "-protocol_whitelist", "file,pipe",
+                "-i", str(video_path), "-ss", pts_sec, "-frames:v", "1", str(tmp_png),
+            ],
         )
-        if (not res.timed_out) and res.returncode == 0 and tmp_png.is_file() and tmp_png.stat().st_size > 0:
-            tmp_png.replace(out_png)
-            return True
-        tmp_png.unlink(missing_ok=True)
+        for cmd in attempts:
+            res = run_cli(cmd, timeout_seconds=45.0)
+            if (not res.timed_out) and res.returncode == 0 and tmp_png.is_file() and tmp_png.stat().st_size > 0:
+                tmp_png.replace(out_png)
+                return True
+            tmp_png.unlink(missing_ok=True)
         return False
 
     def detect_workspace(
@@ -393,6 +388,14 @@ class VideoPipelineDetector(Detector):
             subtitle_streams = [s for s in streams if isinstance(s, dict) and s.get("codec_type") == "subtitle"]
 
             primary_v = video_streams[0] if video_streams else {}
+            video_stream_duration_ms = duration_ms
+            if primary_v and primary_v.get("duration") is not None:
+                try:
+                    v_ms = int(round(float(primary_v["duration"]) * 1000))
+                    if v_ms > 0:
+                        video_stream_duration_ms = min(duration_ms, v_ms) if duration_ms > 0 else v_ms
+                except (TypeError, ValueError):
+                    pass
             vfr_suspected = (
                 primary_v.get("avg_frame_rate") != primary_v.get("r_frame_rate")
                 if primary_v.get("avg_frame_rate") and primary_v.get("r_frame_rate")
@@ -567,7 +570,7 @@ class VideoPipelineDetector(Detector):
                         tool_versions["scene_detect"] = sd_tool
 
             sample_points = _merge_sample_timestamps(
-                duration_ms,
+                video_stream_duration_ms,
                 scene_pts,
                 interval_ms=self.sample_interval_ms,
                 max_samples=max(self.max_representative_frames * 2, 8),

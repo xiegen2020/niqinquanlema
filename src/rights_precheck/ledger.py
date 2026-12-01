@@ -191,20 +191,38 @@ def _check_string_list_scope(
     require_explicit: bool = True,
 ) -> str | None:
     meaningful_req = [item for item in requested if item.strip() and item.strip().lower() != "unknown"]
-    if not meaningful_req:
-        return None
+
+    # Always validate allowed_raw presence/type/values BEFORE short-circuiting on empty/unknown requested scope!
     if allowed_raw is None:
-        if require_explicit:
+        if not require_explicit:
+            return None
+        if meaningful_req:
             return f"授权台账未明确声明允许的{label}范围（请求：{', '.join(meaningful_req)}；若全球/全平台适用请显式填写 global/all）"
-        return None
+        return f"未明确使用{label}且授权记录未声明允许的{label}范围（请填写具体{label}或 global/all）"
+
     if not isinstance(allowed_raw, list) or not all(isinstance(x, str) for x in allowed_raw):
         return f"授权台账 {label} 字段类型无效（必须为字符串数组）"
-    if not allowed_raw:
-        return f"授权台账 {label} 列表为空，未覆盖：{', '.join(meaningful_req)}"
-    allowed_set = {item.strip().lower() for item in allowed_raw if item.strip()}
-    if allowed_set & wildcards:
+
+    valid_allowed = {
+        item.strip().lower()
+        for item in allowed_raw
+        if item.strip() and item.strip().lower() != "unknown"
+    }
+    if not valid_allowed:
+        return f"授权台账 {label} 列表为空或无有效值"
+
+    if valid_allowed & wildcards:
         return None
-    missing = [item for item in meaningful_req if item.strip().lower() not in allowed_set]
+
+    if not meaningful_req:
+        if require_explicit:
+            return (
+                f"未明确使用{label}场景，无法确认受限授权{label}范围"
+                f"（{', '.join(sorted(valid_allowed))}）是否覆盖当前用途"
+            )
+        return None
+
+    missing = [item for item in meaningful_req if item.strip().lower() not in valid_allowed]
     if missing:
         return f"授权{label}未覆盖：{', '.join(missing)}"
     return None
