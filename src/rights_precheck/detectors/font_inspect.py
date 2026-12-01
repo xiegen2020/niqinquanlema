@@ -9,7 +9,7 @@ import struct
 from typing import TYPE_CHECKING, Any
 
 from .. import __version__
-from ..ledger import FontWhitelist
+from ..ledger import FontWhitelist, _check_string_list_scope
 from ..models import ComponentRecord, UsageContext
 from .base import AvailabilityResult, Detector, RunContext, WorkspaceDetectorResult
 from .policy import classify_license_expression
@@ -448,6 +448,24 @@ class FontInspectionDetector(Detector):
                             continue
                         if wl.get("modification_allowed") is not True and not wl.get("reserved_font_name"):
                             missing.append("修改或子集化字体需白名单显式确认 modification_allowed == true")
+                    region_gap = _check_string_list_scope(
+                        usage.regions,
+                        wl.get("regions"),
+                        "地区",
+                        {"global", "worldwide", "*"},
+                        require_explicit=True,
+                    )
+                    if region_gap:
+                        missing.append(region_gap.replace("授权台账", "字体白名单"))
+                    platform_gap = _check_string_list_scope(
+                        usage.platforms,
+                        wl.get("platforms"),
+                        "平台",
+                        {"all", "global", "*"},
+                        require_explicit=True,
+                    )
+                    if platform_gap:
+                        missing.append(platform_gap.replace("授权台账", "字体白名单"))
                     if wl.get("reserved_font_name"):
                         conditions.append(f"reserved_font_name:{wl['reserved_font_name']}")
                         if usage.modifications == "yes" or has_subset:

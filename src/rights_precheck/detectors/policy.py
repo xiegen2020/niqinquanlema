@@ -132,58 +132,73 @@ class _SpdxExprParser:
         return ("ATOM", atom)
 
 
-def _eval_ast(node: Any) -> str:
+def _eval_ast_detail(node: Any) -> tuple[str, bool]:
+    """Return (primary_category, contains_or_choice) without losing nested OR obligations."""
     kind = node[0]
     if kind == "ATOM":
-        return _classify_atom(node[1])
+        return _classify_atom(node[1]), False
     if kind == "WITH":
-        # Base license governs category (e.g., GPL-2.0-only WITH Classpath-exception-2.0)
-        return _classify_atom(node[1])
+        return _classify_atom(node[1]), False
     if kind == "AND":
-        cats = [_eval_ast(child) for child in node[1]]
-        return max(cats, key=lambda c: _AND_SEVERITY.get(c, 50))
+        results = [_eval_ast_detail(child) for child in node[1]]
+        cats = [c for c, _ in results]
+        has_or = any(flag or c == "dual_or_choice" for c, flag in results)
+        return max(cats, key=lambda c: _AND_SEVERITY.get(c, 50)), has_or
     if kind == "OR":
-        cats = [_eval_ast(child) for child in node[1]]
+        results = [_eval_ast_detail(child) for child in node[1]]
+        cats = [c for c, _ in results]
         if all(c == "non_commercial" for c in cats):
-            return "non_commercial"
+            return "non_commercial", True
         if all(c == "proprietary" for c in cats):
-            return "proprietary"
-        return "dual_or_choice"
-    return "other"
+            return "proprietary", True
+        return "dual_or_choice", True
+    return "other", False
+
+
+def _analyze_license_expression(expression: str | None) -> tuple[str, bool]:
+    """Analyze a license expression into (category, contains_or_choice) via SPDX AST."""
+    if not expression or not expression.strip():
+        return "missing", False
+    normalized = expression.strip()
+    lowered = normalized.lower()
+
+    # Single-atom / free-form prose fast path ONLY when expression has no boolean operators or parens
+    has_syntax = (
+        "(" in normalized
+        or ")" in normalized
+        or bool(re.search(r"\b(?:AND|OR|WITH)\b", normalized, re.IGNORECASE))
+    )
+    if not has_syntax:
+        if UNKNOWN_PATTERN.search(lowered):
+            return "unknown", False
+        if NON_COMMERCIAL_PATTERN.search(lowered):
+            return "non_commercial", False
+        if PROPRIETARY_PATTERN.search(lowered):
+            return "proprietary", False
+        atom_cat = _classify_atom(normalized)
+        if atom_cat != "other":
+            return atom_cat, False
+
+    tokens = _EXPR_TOKEN_RE.findall(normalized)
+    if not tokens:
+        return "missing", False
+    try:
+        ast = _SpdxExprParser(tokens).parse()
+        return _eval_ast_detail(ast)
+    except ValueError:
+        if NON_COMMERCIAL_PATTERN.search(lowered):
+            return "non_commercial", False
+        if PROPRIETARY_PATTERN.search(lowered):
+            return "proprietary", False
+        if UNKNOWN_PATTERN.search(lowered):
+            return "unknown", False
+        return "other", False
 
 
 def classify_license_expression(expression: str | None) -> str:
     """Categorize a license expression using a real AST for AND/OR/WITH/parentheses."""
-    if not expression or not expression.strip():
-        return "missing"
-    normalized = expression.strip()
-    lowered = normalized.lower()
-
-    # Check free-form prose phrases first (e.g. "Personal use only", "All rights reserved", "Apache 2.0")
-    if UNKNOWN_PATTERN.search(lowered):
-        return "unknown"
-    if "(" not in normalized and " and " not in lowered and " or " not in lowered:
-        if NON_COMMERCIAL_PATTERN.search(lowered):
-            return "non_commercial"
-        if PROPRIETARY_PATTERN.search(lowered):
-            return "proprietary"
-        atom_cat = _classify_atom(normalized)
-        if atom_cat != "other":
-            return atom_cat
-
-    tokens = _EXPR_TOKEN_RE.findall(normalized)
-    if not tokens:
-        return "missing"
-    try:
-        ast = _SpdxExprParser(tokens).parse()
-        return _eval_ast(ast)
-    except ValueError:
-        # Malformed or prose expression: never silently downgrade to permissive
-        if NON_COMMERCIAL_PATTERN.search(lowered):
-            return "non_commercial"
-        if PROPRIETARY_PATTERN.search(lowered):
-            return "proprietary"
-        return "other"
+    category, _has_or = _analyze_license_expression(expression)
+    return category
 
 
 def evaluate_license_finding(
@@ -195,10 +210,15 @@ def evaluate_license_finding(
     has_conflict: bool = False,
 ) -> tuple[str, str, list[str], list[str], list[str]]:
     """Return (status, risk, conditions, missing_evidence, recommendations)."""
-    category = classify_license_expression(expression)
+    category, contains_or_choice = _analyze_license_expression(expression)
     conditions: list[str] = []
     missing_evidence: list[str] = []
     recommendations: list[str] = []
+
+    if contains_or_choice and category != "dual_or_choice":
+        conditions.append("dual_license_selection_required")
+        missing_evidence.append("复合许可证表达式内包含 OR 选择分支，需在合规台账中显式记录选用的许可证分支")
+        recommendations.append("记录复合表达式中 OR 子分支实际选定的许可证并核对组合义务")
 
     if raw_score is not None and raw_score < 85.0:
         missing_evidence.append(f"规则匹配原始分数较低（{raw_score:.1f}），可能为片段或近似文本")

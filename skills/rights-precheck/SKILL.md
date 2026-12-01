@@ -77,12 +77,14 @@ description: Cross-media copyright and license risk precheck for code repositori
     "checked_at": "2026-12-01",
     "commercial_use": true,
     "redistribution_allowed": true,
-    "modification_allowed": true
+    "modification_allowed": true,
+    "platforms": ["all"],
+    "regions": ["global"]
   }
 ]
 ```
 
-> 需具备具体 `version`、`checked_at`、`source_url`、`license` 及对应布尔字段（如 `commercial_use: true`；对外分发/修改场景还需 `redistribution_allowed: true` / `modification_allowed: true`）才可判定 `verified_license`。
+> 需具备具体 `version`、`checked_at`、`source_url`、`license`、覆盖当前请求的 `platforms`/`regions`（全平台/全球可填 `["all"]`/`["global"]`）及对应布尔字段（如 `commercial_use: true`；对外分发/修改场景还需 `redistribution_allowed: true` / `modification_allowed: true`）才可判定 `verified_license`。
 
 ## 工作流程
 
