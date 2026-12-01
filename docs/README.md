@@ -44,9 +44,9 @@
 | 共用底座 | 自研素材清单、证据模型、哈希缓存、统一报告 | SPDX／CycloneDX 导出 | 原始检测结果与法律风险状态分开保存 |
 | 代码 | ORT＋ScanCode Toolkit＋REUSE Tool | licensee、Syft、Trivy、FOSSology | ORT 管编排，ScanCode 管检测，REUSE 管逐文件声明 |
 | 文章 | Docling＋Trafilatura＋Extruct＋SearXNG＋datasketch＋RapidFuzz | newspaper4k、Readability、text-dedup、GROBID | 搜索只产候选，相似度只表示文本接近程度 |
+| 声音 | Panako 私有库 POC＋faster-whisper；按场景补 Chromaprint／AcoustID | Olaf、audfprint、Essentia | Panako／Olaf 有 AGPL 与专利门槛；公共曲库未命中不等于安全 |
 | 图片 | ExifTool＋c2patool＋ImageHash＋OpenCV | imagededup、Openverse | C2PA 和元数据不自动证明版权或授权完整 |
 | 字体 | fontTools＋FreeType＋google/fonts＋Noto CJK＋OCR | Mixfont Lens 等仅作研究参考 | 截图只能返回开放字体候选，不能直接放行原图 |
-| 声音 | Panako 私有库 POC＋faster-whisper；按场景补 Chromaprint／AcoustID | Olaf、audfprint、Essentia | Panako／Olaf 有 AGPL 与专利门槛；公共曲库未命中不等于安全 |
 | 视频 | FFmpeg＋PySceneDetect＋pysubs2＋RapidOCR＋OpenCV＋ImageHash＋scikit-learn | PyAV、PaddleOCR、Tesseract | 不逐帧送大模型，复用图片、字体、文章和音频检测器 |
 
 ## 4. 文档索引

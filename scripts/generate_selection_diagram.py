@@ -94,18 +94,18 @@ box(9.65, 5.65, 3.65, 2.55, "第 2 步｜文章", [
     "datasketch + RapidFuzz：比对",
 ], "#4361A8")
 
-box(13.95, 5.65, 3.35, 2.55, "第 3 步｜图片／字体", [
-    "ExifTool / c2patool",
-    "ImageHash / OpenCV",
-    "fontTools / FreeType",
-    "Google Fonts / Noto CJK",
-], "#6C5A9E")
-
-box(5.35, 1.55, 3.65, 2.75, "第 4 步｜声音", [
+box(13.95, 5.65, 3.35, 2.55, "第 3 步｜声音", [
     "Panako*：私有曲库 POC",
     "Chromaprint + AcoustID*",
     "faster-whisper：歌词辅助",
     "Essentia*：翻唱研究分支",
+], "#6C5A9E")
+
+box(5.35, 1.55, 3.65, 2.75, "第 4 步｜图片／字体", [
+    "ExifTool / c2patool",
+    "ImageHash / OpenCV",
+    "fontTools / FreeType",
+    "Google Fonts / Noto CJK",
 ], "#A45A2A")
 
 box(9.65, 1.55, 3.65, 2.75, "第 5 步｜视频", [
