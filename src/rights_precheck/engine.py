@@ -197,8 +197,10 @@ class ScanEngine:
         run_dir = output_root / "runs" / run_id
         raw_dir = run_dir / "raw"
         work_root = run_dir / "work"
+        derived_root = output_root / "derived"
         raw_dir.mkdir(parents=True, exist_ok=False)
         work_root.mkdir(parents=True, exist_ok=False)
+        derived_root.mkdir(parents=True, exist_ok=True)
         (run_dir / "errors.log").touch()
 
         started_at = _utc_now()
@@ -309,11 +311,14 @@ class ScanEngine:
 
                 detector_work_dir = work_root / _safe_name(detector.detector_id)
                 detector_work_dir.mkdir(parents=True, exist_ok=True)
+                detector_derived_dir = derived_root / _safe_name(detector.detector_id)
+                detector_derived_dir.mkdir(parents=True, exist_ok=True)
                 run_ctx = RunContext(
                     usage=context,
                     input_root=input_root,
                     work_dir=detector_work_dir,
                     network_allowed=network_allowed,
+                    derived_dir=detector_derived_dir,
                 )
 
                 if detector.scope in {"workspace", "batch"}:
@@ -342,6 +347,16 @@ class ScanEngine:
                             if derived_asset.asset_id not in known_asset_ids:
                                 assets.append(derived_asset)
                                 known_asset_ids.add(derived_asset.asset_id)
+                                local_path_str = derived_asset.metadata.get("local_extracted_path")
+                                if isinstance(local_path_str, str) and local_path_str:
+                                    local_derived_path = Path(local_path_str)
+                                    if local_derived_path.is_file():
+                                        derived_item = InventoryItem(
+                                            asset=derived_asset,
+                                            absolute_path=local_derived_path,
+                                        )
+                                        items.append(derived_item)
+                                        groups.setdefault(derived_asset.content_id, []).append(derived_item)
 
                         expanded: list[Finding] = []
                         for target_key, templates in evaluated.findings_by_asset.items():

@@ -17,6 +17,7 @@ class RunContext:
     input_root: Path
     work_dir: Path
     network_allowed: bool
+    derived_dir: Path | None = None
 
 
 @dataclass(frozen=True)

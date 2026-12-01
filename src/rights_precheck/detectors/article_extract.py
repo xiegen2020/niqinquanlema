@@ -753,7 +753,7 @@ class ArticleInspectionDetector(Detector):
                 item.absolute_path,
                 asset.kind,
                 source_url=asset.source_url,
-                work_dir=run_ctx.work_dir,
+                work_dir=run_ctx.derived_dir or run_ctx.work_dir,
             )
             salient = extract_salient_sentences(extracted.text) if not extracted.failed else []
 
