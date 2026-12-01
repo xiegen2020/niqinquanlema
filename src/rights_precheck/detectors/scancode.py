@@ -117,8 +117,8 @@ class ScanCodeDetector(Detector):
             scope="workspace",
             requires_network=False,
             context_sensitive=False,
-            config={"processes": self.processes, "license_text": True},
-            rules_version="scancode-builtin-rules",
+            config={"processes": self.processes, "license_text": True, "policy_matches_schema": 2},
+            rules_version="scancode-builtin-rules-v2",
         )
 
     def _resolve_binary(self) -> str | None:

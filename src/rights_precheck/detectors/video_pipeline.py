@@ -287,7 +287,7 @@ class VideoPipelineDetector(Detector):
                 "sample_interval_ms": self.sample_interval_ms,
                 "max_representative_frames": self.max_representative_frames,
             },
-            rules_version="video-pipeline-2026-12",
+            rules_version="video-pipeline-2026-12-v2",
         )
 
     def _get_build_info(self) -> dict[str, Any]:
