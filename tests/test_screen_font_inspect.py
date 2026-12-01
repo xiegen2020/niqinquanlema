@@ -737,3 +737,822 @@ def test_cie_lab_scaling_preserves_thin_songti_and_chroma_clustering() -> None:
     assert fg_rgb[1] > fg_rgb[0] + 60.0
 
 
+# ---------------------------------------------------------------------------
+# Task 5 TDD Tests: Coarse-to-Fine Matcher, Voter, Tiered Verdict & Detector
+# ---------------------------------------------------------------------------
+
+
+def _find_three_distinct_ttf_fonts() -> tuple[list[Path], str]:
+    """Locate 3 visually distinct real .ttf files on host strictly for offline synthetic tests."""
+    cjk_groups = [
+        [Path(r"C:\Windows\Fonts\simhei.ttf")],
+        [Path(r"C:\Windows\Fonts\simkai.ttf"), Path(r"C:\Windows\Fonts\STKAITI.TTF")],
+        [Path(r"C:\Windows\Fonts\simfang.ttf"), Path(r"C:\Windows\Fonts\STFANGSO.TTF")],
+        [Path(r"C:\Windows\Fonts\SIMLI.TTF")],
+        [Path(r"C:\Windows\Fonts\SIMYOU.TTF")],
+    ]
+    found_cjk: list[Path] = []
+    for group in cjk_groups:
+        hit = next((p for p in group if p.is_file()), None)
+        if hit is not None:
+            found_cjk.append(hit)
+        if len(found_cjk) == 3:
+            return found_cjk, "永国爱学风明"
+
+    latin_candidates = [
+        Path(r"C:\Windows\Fonts\arial.ttf"),
+        Path(r"C:\Windows\Fonts\times.ttf"),
+        Path(r"C:\Windows\Fonts\cour.ttf"),
+        Path(r"C:\Windows\Fonts\georgia.ttf"),
+        Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+        Path("/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf"),
+        Path("/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"),
+    ]
+    found_latin = [p for p in latin_candidates if p.is_file()][:3]
+    if len(found_latin) == 3:
+        return found_latin, "GRQBMK"
+    return [], ""
+
+
+def _make_mock_index_entry(
+    *,
+    font_path: Path,
+    sha_seed: str,
+    font_id: str,
+    display_name: str,
+    subfamily: str = "Regular",
+    scripts: list[str] | None = None,
+    license_category: str = "open_source",
+    license_spdx: str = "OFL-1.1",
+    attribution_required: bool = False,
+) -> dict[str, Any]:
+    import hashlib
+
+    sha = hashlib.sha256(f"{sha_seed}:{font_path}".encode("utf-8")).hexdigest()
+    return {
+        "sha256": sha,
+        "path": str(font_path.resolve()),
+        "catalog_font_id": font_id,
+        "display_name": display_name,
+        "family": display_name,
+        "subfamily": subfamily,
+        "postscript_name": f"{font_id}-{subfamily}",
+        "scripts": scripts if scripts is not None else ["zh-Hans", "latin"],
+        "style": "sans",
+        "license_category": license_category,
+        "license_spdx": license_spdx,
+        "commercial_use": license_category != "conditional_free_commercial",
+        "redistribution_allowed": license_category == "open_source",
+        "embedding_allowed": True,
+        "modification_allowed": license_category == "open_source",
+        "attribution_required": attribution_required,
+        "reserved_font_name": None,
+        "source_url": f"https://example.org/fonts/{font_id}",
+        "notes": f"Mock free test font {display_name}",
+        "checked_at": "2026-12-02T00:00:00Z",
+        "cmap_codepoints_count": 20000,
+    }
+
+
+def test_det_only_subfragment_contained_in_recognized_headline_skipped() -> None:
+    poster = np.full((800, 1200, 3), 255, dtype=np.uint8)
+    headline_box = [[100.0, 100.0], [900.0, 100.0], [900.0, 320.0], [100.0, 320.0]]
+    # Sub-fragment lying 95%+ inside the headline box (IoU is low ~0.22, but containment >= 0.75!)
+    sub_frag_box = [[120.0, 120.0], [320.0, 120.0], [320.0, 300.0], [120.0, 300.0]]
+    # Separate unrecognized artistic region outside the headline
+    art_box = [[100.0, 500.0], [520.0, 500.0], [520.0, 680.0], [100.0, 680.0]]
+
+    class _HeadlineSubfragOCR:
+        def __call__(self, img: np.ndarray, use_det=None, use_cls=None, use_rec=None, **kwargs):
+            h, w = img.shape[:2]
+            sx = w / 1200.0
+            sy = h / 800.0
+            sc = lambda box: [[pt[0] * sx, pt[1] * sy] for pt in box]
+            if use_det and use_rec:
+                return [[sc(headline_box), "开源免费", 0.95]], [0.01]
+            if use_det and not use_rec:
+                return [sc(sub_frag_box), sc(art_box)], [0.01]
+            return None, [0.0]
+
+    regions = detect_text_regions_multiscale(poster, ocr_engine_factory=_HeadlineSubfragOCR)
+    rec_regions = [r for r in regions if not r.rec_failed]
+    failed_regions = [r for r in regions if r.rec_failed]
+    assert len(rec_regions) == 1
+    assert rec_regions[0].text == "开源免费"
+    # Sub-fragment inside headline must be suppressed; only standalone artistic box remains
+    assert len(failed_regions) == 1
+    assert failed_regions[0].bbox[1] >= 480.0
+
+
+def test_coarse_to_fine_matcher_distinguishes_distinct_fonts() -> None:
+    from rights_precheck.detectors.screen_font_inspect import (
+        LocalFreeFontGlyphMatcher,
+        normalize_to_square,
+        render_char_glyph_mask,
+    )
+    from rights_precheck.font_catalog import LocalFontIndex
+
+    fonts, sample_text = _find_three_distinct_ttf_fonts()
+    if len(fonts) < 3:
+        pytest.skip("Need 3 distinct local .ttf fonts on host for glyph discrimination test")
+
+    font_a, font_b, font_c = fonts
+    scripts = ["zh-Hans", "latin"] if any("\u4e00" <= ch <= "\u9fff" for ch in sample_text) else ["latin"]
+
+    # Sanity check render_char_glyph_mask & normalize_to_square directly
+    rendered = render_char_glyph_mask(str(font_a), sample_text[0], size=96)
+    assert rendered is not None
+    tight_mask, ar = rendered
+    assert tight_mask.dtype == np.uint8 and np.count_nonzero(tight_mask) > 0
+    assert ar > 0.1
+    assert render_char_glyph_mask(str(font_a), " ", size=96) is None
+    sq64 = normalize_to_square(tight_mask, 64)
+    assert sq64.shape == (64, 64) and sq64.dtype == np.uint8
+    assert set(np.unique(sq64)).issubset({0, 255})
+    ys, xs = np.where(sq64 > 0)
+    assert max(int(ys.max() - ys.min() + 1), int(xs.max() - xs.min() + 1)) == 60
+
+    # Register 3 distinct catalog_font_ids (plus a duplicate weight entry for font_a to verify margin dedup!)
+    entries = [
+        _make_mock_index_entry(
+            font_path=font_a, sha_seed="a_reg", font_id="font_a", display_name="Mock Font A", subfamily="Regular", scripts=scripts
+        ),
+        _make_mock_index_entry(
+            font_path=font_a, sha_seed="a_bold_dup", font_id="font_a", display_name="Mock Font A", subfamily="Bold", scripts=scripts
+        ),
+        _make_mock_index_entry(
+            font_path=font_b, sha_seed="b_reg", font_id="font_b", display_name="Mock Font B", subfamily="Regular", scripts=scripts
+        ),
+        _make_mock_index_entry(
+            font_path=font_c, sha_seed="c_reg", font_id="font_c", display_name="Mock Font C", subfamily="Regular", scripts=scripts
+        ),
+    ]
+    local_index = LocalFontIndex(entries)
+
+    line_bgr = _render_text_bgr(
+        sample_text,
+        font_path=font_a,
+        font_size=64,
+        bg_rgb=(250, 250, 250),
+        fg_rgb=(18, 18, 18),
+        padding=28,
+    )
+    # Mild Gaussian blur simulating video compression
+    blurred_bgr = cv2.GaussianBlur(line_bgr, (0, 0), sigmaX=0.7)
+    crops = segment_line_into_chars(blurred_bgr, sample_text, region_index=0)
+    assert len(crops) == len(sample_text)
+
+    matcher = LocalFreeFontGlyphMatcher(local_index, coarse_top_n=15)
+    result = matcher.match_crops(crops, top_k=5)
+
+    assert result["matched_chars"] == len(sample_text)
+    assert result["total_chars_attempted"] == len(sample_text)
+    assert result["distinct_fonts_compared"] == 3
+    top_candidates = result["top_candidates"]
+    # Deduplicated by catalog_font_id: only 3 unique font_ids, NOT 4!
+    assert [c["font_id"] for c in top_candidates].count("font_a") == 1
+    assert len(top_candidates) == 3
+    assert top_candidates[0]["font_id"] == "font_a"
+    assert result["top1_score"] is not None and result["top1_score"] >= 0.82
+    assert result["margin"] is not None and result["margin"] >= 0.04
+    assert result["consensus_ratio"] >= 0.60
+
+    required_cand_keys = {
+        "font_id", "display_name", "family", "subfamily", "license_category",
+        "license_spdx", "attribution_required", "reserved_font_name",
+        "source_url", "notes", "raw_score", "char_matches",
+    }
+    assert required_cand_keys.issubset(top_candidates[0].keys())
+
+
+def test_tiered_verdict_rules_all_branches() -> None:
+    from rights_precheck.detectors.screen_font_inspect import evaluate_screen_font_cluster
+    from rights_precheck.models import UsageContext
+
+    commercial_dist = UsageContext(
+        commercial_use="yes",
+        distribution="distribution",
+        modifications="yes",
+    )
+
+    def _cand(
+        font_id: str,
+        display_name: str,
+        license_category: str,
+        license_spdx: str,
+        raw_score: float,
+        *,
+        attribution_required: bool = False,
+        reserved_font_name: str | None = None,
+        notes: str = "",
+        char_matches: int = 5,
+    ) -> dict[str, Any]:
+        return {
+            "font_id": font_id,
+            "display_name": display_name,
+            "family": display_name,
+            "subfamily": "Regular",
+            "license_category": license_category,
+            "license_spdx": license_spdx,
+            "attribution_required": attribution_required,
+            "reserved_font_name": reserved_font_name,
+            "source_url": f"https://example.org/{font_id}",
+            "notes": notes,
+            "raw_score": raw_score,
+            "char_matches": char_matches,
+        }
+
+    # 1. High confidence open_source -> candidate_match / low
+    status, risk, conds, missing, recs = evaluate_screen_font_cluster(
+        {
+            "matched_chars": 5,
+            "total_chars_attempted": 5,
+            "distinct_fonts_compared": 10,
+            "top1_score": 0.88,
+            "top2_score": 0.81,
+            "margin": 0.07,
+            "consensus_ratio": 0.80,
+            "top_candidates": [
+                _cand("source-han-sans-sc", "思源黑体", "open_source", "OFL-1.1", 0.88, reserved_font_name="Source Han"),
+                _cand("lxgw-wenkai", "霞鹜文楷", "open_source", "OFL-1.1", 0.81),
+            ],
+        },
+        artistic_text_detected=False,
+        rec_failed=False,
+        has_local_corpus=True,
+        usage=commercial_dist,
+    )
+    assert (status, risk) == ("candidate_match", "low")
+    assert any("Source Han" in c for c in conds)
+
+    # 2a. High confidence free_commercial_proprietary (Alibaba PuHuiTi) under commercial_use=yes, distribution=distribution
+    # MUST still be candidate_match / low (rendered graphics output, NOT .ttf redistribution!)
+    status, risk, conds, missing, recs = evaluate_screen_font_cluster(
+        {
+            "matched_chars": 5,
+            "total_chars_attempted": 5,
+            "distinct_fonts_compared": 8,
+            "top1_score": 0.89,
+            "top2_score": 0.80,
+            "margin": 0.09,
+            "consensus_ratio": 0.80,
+            "top_candidates": [
+                _cand(
+                    "alibaba-puhuiti",
+                    "阿里巴巴普惠体 (Alibaba PuHuiTi)",
+                    "free_commercial_proprietary",
+                    "LicenseRef-Alibaba-PuHuiTi",
+                    0.89,
+                    notes="禁止修改字库或单独再分发字库文件",
+                ),
+            ],
+        },
+        artistic_text_detected=False,
+        rec_failed=False,
+        has_local_corpus=True,
+        usage=commercial_dist,
+    )
+    assert (status, risk) == ("candidate_match", "low")
+    assert conds and recs
+
+    # 2b. High confidence MiSans (attribution_required=True) under commercial+distribution -> still low + attribution_required!
+    status, risk, conds, missing, recs = evaluate_screen_font_cluster(
+        {
+            "matched_chars": 4,
+            "total_chars_attempted": 4,
+            "distinct_fonts_compared": 8,
+            "top1_score": 0.87,
+            "top2_score": 0.80,
+            "margin": 0.07,
+            "consensus_ratio": 0.75,
+            "top_candidates": [
+                _cand(
+                    "misans",
+                    "MiSans",
+                    "free_commercial_proprietary",
+                    "LicenseRef-Xiaomi-MiSans",
+                    0.87,
+                    attribution_required=True,
+                    notes="全社会免费商用，须注明字体来源",
+                ),
+            ],
+        },
+        artistic_text_detected=False,
+        rec_failed=False,
+        has_local_corpus=True,
+        usage=commercial_dist,
+    )
+    assert (status, risk) == ("candidate_match", "low")
+    assert "attribution_required" in conds
+
+    # 3. Single-char input -> NEVER low, must be candidate_match / medium
+    status, risk, conds, missing, recs = evaluate_screen_font_cluster(
+        {
+            "matched_chars": 1,
+            "total_chars_attempted": 1,
+            "distinct_fonts_compared": 5,
+            "top1_score": 0.93,
+            "top2_score": 0.81,
+            "margin": 0.12,
+            "consensus_ratio": 1.0,
+            "top_candidates": [
+                _cand("source-han-sans-sc", "思源黑体", "open_source", "OFL-1.1", 0.93, char_matches=1),
+            ],
+        },
+        artistic_text_detected=False,
+        rec_failed=False,
+        has_local_corpus=True,
+        usage=commercial_dist,
+    )
+    assert (status, risk) == ("candidate_match", "medium")
+
+    # 4. Low score (< 0.72) -> needs_information / medium
+    status, risk, conds, missing, recs = evaluate_screen_font_cluster(
+        {
+            "matched_chars": 4,
+            "total_chars_attempted": 4,
+            "distinct_fonts_compared": 5,
+            "top1_score": 0.61,
+            "top2_score": 0.55,
+            "margin": 0.06,
+            "consensus_ratio": 0.75,
+            "top_candidates": [
+                _cand("source-han-sans-sc", "思源黑体", "open_source", "OFL-1.1", 0.61, char_matches=4),
+            ],
+        },
+        artistic_text_detected=False,
+        rec_failed=False,
+        has_local_corpus=True,
+        usage=commercial_dist,
+    )
+    assert (status, risk) == ("needs_information", "medium")
+
+    # 5. Conditional free (founder-free-four) -> candidate_match / medium
+    status, risk, conds, missing, recs = evaluate_screen_font_cluster(
+        {
+            "matched_chars": 5,
+            "total_chars_attempted": 5,
+            "distinct_fonts_compared": 5,
+            "top1_score": 0.90,
+            "top2_score": 0.82,
+            "margin": 0.08,
+            "consensus_ratio": 0.80,
+            "top_candidates": [
+                _cand(
+                    "founder-free-four",
+                    "方正免费四款",
+                    "conditional_free_commercial",
+                    "LicenseRef-Founder-Free-Commercial",
+                    0.90,
+                ),
+            ],
+        },
+        artistic_text_detected=False,
+        rec_failed=False,
+        has_local_corpus=True,
+        usage=commercial_dist,
+    )
+    assert (status, risk) == ("candidate_match", "medium")
+    assert "written_commercial_authorization_required" in conds
+
+    # 6. Heavy artistic text (rec_failed=True) -> needs_information / medium
+    status, risk, conds, missing, recs = evaluate_screen_font_cluster(
+        {
+            "matched_chars": 0,
+            "total_chars_attempted": 0,
+            "distinct_fonts_compared": 0,
+            "top1_score": None,
+            "top2_score": None,
+            "margin": None,
+            "consensus_ratio": 0.0,
+            "top_candidates": [],
+        },
+        artistic_text_detected=True,
+        rec_failed=True,
+        has_local_corpus=True,
+        usage=commercial_dist,
+    )
+    assert (status, risk) == ("needs_information", "medium")
+
+    # 7. Empty local corpus (has_local_corpus=False) -> needs_information / medium recommending font-db sync
+    status, risk, conds, missing, recs = evaluate_screen_font_cluster(
+        {
+            "matched_chars": 0,
+            "total_chars_attempted": 4,
+            "distinct_fonts_compared": 0,
+            "top1_score": None,
+            "top2_score": None,
+            "margin": None,
+            "consensus_ratio": 0.0,
+            "top_candidates": [],
+        },
+        artistic_text_detected=False,
+        rec_failed=False,
+        has_local_corpus=False,
+        usage=commercial_dist,
+    )
+    assert (status, risk) == ("needs_information", "medium")
+    assert any("font-db sync" in r for r in recs)
+
+
+def test_screen_font_detector_saves_crops_and_reuses_video_timeline(tmp_path: Path) -> None:
+    import json
+
+    from rights_precheck.detectors.base import RunContext
+    from rights_precheck.detectors.screen_font_inspect import ScreenFontInspectionDetector
+    from rights_precheck.inventory import InventoryItem
+    from rights_precheck.models import Asset, UsageContext
+
+    font_path = _find_local_cjk_font()
+    if font_path is None:
+        pytest.skip("No local CJK font available on host for synthetic poster rendering")
+
+    usage = UsageContext(commercial_use="yes", distribution="public")
+    empty_db = tmp_path / "empty_font_db"
+    empty_db.mkdir(parents=True, exist_ok=True)
+
+    # (a) Standalone synthetic poster PNG with empty corpus -> saves crops & emits needs_information / medium
+    poster_bgr = _render_text_bgr(
+        "开源免费测试",
+        font_path=font_path,
+        font_size=56,
+        bg_rgb=(255, 255, 255),
+        fg_rgb=(20, 20, 20),
+        padding=40,
+    )
+    poster_path = tmp_path / "海报样本.png"
+    ok, buf = cv2.imencode(".png", poster_bgr)
+    assert ok
+    poster_path.write_bytes(buf.tobytes())
+
+    work_a = tmp_path / "run_a" / "work" / "screen_font_inspect"
+    work_a.mkdir(parents=True, exist_ok=True)
+    ctx_a = RunContext(usage=usage, input_root=tmp_path, work_dir=work_a, network_allowed=False)
+
+    poster_asset = Asset(
+        asset_id="asset_poster_1",
+        content_id="sha256:" + ("a" * 64),
+        kind="image",
+        path="海报样本.png",
+        mime="image/png",
+        size=poster_path.stat().st_size,
+        source_path="海报样本.png",
+    )
+    detector = ScreenFontInspectionDetector(font_db_dir=empty_db)
+    assert detector.detector_id == "screen_font_inspect"
+    assert detector.rules_version == "screen-font-2026-12-v1"
+    for required_cfg in ("catalog_version", "local_index_fingerprint", "rapidocr_models_digest", "rules_version"):
+        assert required_cfg in detector.config
+    comp_names = {c.name for c in detector.components()}
+    assert {
+        "rights-precheck-screen-font-inspector",
+        "rapidocr_onnxruntime",
+        "Pillow",
+        "opencv-python",
+    }.issubset(comp_names)
+
+    raw_a = detector.detect_workspace([InventoryItem(asset=poster_asset, absolute_path=poster_path)], ctx_a)
+    eval_a = detector.evaluate_with_context(raw_a, usage)
+    findings_a = eval_a.findings_by_asset.get(poster_asset.asset_id, [])
+    assert findings_a, "Expected at least one finding for standalone poster"
+    f0 = findings_a[0]
+    assert f0["status"] == "needs_information"
+    assert f0["risk"] == "medium"
+    assert any("font-db sync" in r for r in f0["recommendations"])
+    crop_paths_a = f0["evidence"]["crop_paths"]
+    assert crop_paths_a, "Expected saved crop paths in evidence"
+    for rel_crop in crop_paths_a:
+        assert not Path(rel_crop).is_absolute()
+        assert (work_a / rel_crop).is_file(), f"Missing saved crop PNG: {work_a / rel_crop}"
+
+    # (b) Derived video frame asset reusing video_timeline.json without re-running normal scale
+    frame_bgr = _render_text_bgr(
+        "片头解说字幕",
+        font_path=font_path,
+        font_size=48,
+        bg_rgb=(18, 18, 22),
+        fg_rgb=(245, 245, 245),
+        padding=40,
+    )
+    frame_h, frame_w = frame_bgr.shape[:2]
+    frame_path = tmp_path / "frame_00_2500ms.png"
+    ok, buf = cv2.imencode(".png", frame_bgr)
+    assert ok
+    frame_path.write_bytes(buf.tobytes())
+
+    work_b = tmp_path / "run_b" / "work" / "screen_font_inspect"
+    work_b.mkdir(parents=True, exist_ok=True)
+    vp_dir = work_b.parent / "video_pipeline"
+    vp_dir.mkdir(parents=True, exist_ok=True)
+    timeline_payload = {
+        "frames": {
+            frame_path.name: {
+                "pts_ms": 2500,
+                "ocr_events": [
+                    {
+                        "text_raw": "片头解说字幕",
+                        "bbox": [30.0, 30.0, float(frame_w - 30), float(frame_h - 30)],
+                        "ocr_conf": 0.94,
+                        "pts_ms": 2500,
+                    }
+                ],
+            }
+        }
+    }
+    (vp_dir / "video_timeline.json").write_text(
+        json.dumps(timeline_payload, ensure_ascii=False), encoding="utf-8"
+    )
+
+    ocr_calls: list[dict[str, Any]] = []
+
+    class _TrackingOCR:
+        def __call__(self, img: np.ndarray, use_det=None, use_cls=None, use_rec=None, **kwargs):
+            ocr_calls.append({"use_det": use_det, "use_rec": use_rec, **kwargs})
+            return None, [0.0]
+
+    detector_b = ScreenFontInspectionDetector(
+        font_db_dir=empty_db,
+        ocr_engine_factory=_TrackingOCR,
+    )
+    frame_asset = Asset(
+        asset_id="asset_frame_2500",
+        content_id="sha256:" + ("b" * 64),
+        kind="image",
+        path="demo.mp4#frame:pts_2500ms",
+        mime="image/png",
+        size=frame_path.stat().st_size,
+        source_path="demo.mp4",
+        container_path="frame:pts_2500ms",
+        parent_asset_id="asset_video_1",
+        location={"start_ms": 2500, "end_ms": 2500},
+        metadata={"local_extracted_path": str(frame_path), "pts_ms": 2500},
+    )
+    ctx_b = RunContext(usage=usage, input_root=tmp_path, work_dir=work_b, network_allowed=False)
+    raw_b = detector_b.detect_workspace([InventoryItem(asset=frame_asset, absolute_path=frame_path)], ctx_b)
+    eval_b = detector_b.evaluate_with_context(raw_b, usage)
+
+    # Normal scale (box_thresh=0.45) must NOT have been called when precomputed OCR had valid geometry!
+    assert not any(c.get("use_det") and c.get("use_rec") and c.get("box_thresh") == 0.45 for c in ocr_calls)
+
+    findings_b = eval_b.findings_by_asset.get(frame_asset.asset_id, [])
+    assert len(findings_b) == 1
+    fb = findings_b[0]
+    assert fb["evidence"]["video_pts_ms"] == 2500
+    assert "片头解说字幕" in fb["evidence"]["ocr_text_sample"]
+    assert fb["evidence"]["crop_paths"]
+    for rel_crop in fb["evidence"]["crop_paths"]:
+        assert (work_b / rel_crop).is_file()
+
+    # (c) Also verify real video_pipeline.py raw/video_pipeline/workspace.json schema lookup
+    work_c = tmp_path / "run_c" / "work" / "screen_font_inspect"
+    work_c.mkdir(parents=True, exist_ok=True)
+    raw_vp_dir = tmp_path / "run_c" / "raw" / "video_pipeline"
+    raw_vp_dir.mkdir(parents=True, exist_ok=True)
+    ws_payload = {
+        "result": {
+            "raw": {
+                "videos": [
+                    {
+                        "asset_id": "asset_video_1",
+                        "timeline_events": [
+                            {
+                                "event_id": "frame_0_2500",
+                                "asset_id": "asset_video_1",
+                                "source": "representative_frame",
+                                "pts_ms": 2500,
+                                "frame_refs": ["asset_frame_2500"],
+                            },
+                            {
+                                "event_id": "ocr_2500_0",
+                                "asset_id": "asset_video_1",
+                                "source": "ocr_frame",
+                                "pts_ms": 2500,
+                                "text_raw": "片头解说字幕",
+                                "text_norm": "片头解说字幕",
+                                "bbox": [30.0, 30.0, float(frame_w - 30), float(frame_h - 30)],
+                                "ocr_conf": 0.92,
+                            },
+                        ],
+                    }
+                ]
+            }
+        }
+    }
+    (raw_vp_dir / "workspace.json").write_text(
+        json.dumps(ws_payload, ensure_ascii=False), encoding="utf-8"
+    )
+    ocr_calls_c: list[dict[str, Any]] = []
+
+    class _TrackingOCRC:
+        def __call__(self, img: np.ndarray, use_det=None, use_cls=None, use_rec=None, **kwargs):
+            ocr_calls_c.append({"use_det": use_det, "use_rec": use_rec, **kwargs})
+            return None, [0.0]
+
+    detector_c = ScreenFontInspectionDetector(
+        font_db_dir=empty_db,
+        ocr_engine_factory=_TrackingOCRC,
+    )
+    ctx_c = RunContext(usage=usage, input_root=tmp_path, work_dir=work_c, network_allowed=False)
+    raw_c = detector_c.detect_workspace([InventoryItem(asset=frame_asset, absolute_path=frame_path)], ctx_c)
+    eval_c = detector_c.evaluate_with_context(raw_c, usage)
+    assert not any(c.get("use_det") and c.get("use_rec") and c.get("box_thresh") == 0.45 for c in ocr_calls_c)
+    findings_c = eval_c.findings_by_asset.get(frame_asset.asset_id, [])
+    assert len(findings_c) == 1
+    assert findings_c[0]["evidence"]["video_pts_ms"] == 2500
+    assert "片头解说字幕" in findings_c[0]["evidence"]["ocr_text_sample"]
+
+
+def test_screen_font_detector_end_to_end_match_artistic_svg_and_cache_roundtrip(tmp_path: Path) -> None:
+    import json
+
+    from rights_precheck.detectors.base import RunContext, WorkspaceDetectorResult
+    from rights_precheck.detectors.screen_font_inspect import (
+        LocalFreeFontGlyphMatcher,
+        ScreenFontInspectionDetector,
+    )
+    from rights_precheck.font_catalog import LocalFontIndex
+    from rights_precheck.inventory import InventoryItem
+    from rights_precheck.models import Asset, Finding, UsageContext
+
+    fonts, sample_text = _find_three_distinct_ttf_fonts()
+    if len(fonts) < 3:
+        pytest.skip("Need 3 distinct local .ttf fonts on host for end-to-end detector test")
+
+    font_a, font_b, font_c = fonts
+    scripts = ["zh-Hans", "latin"] if any("\u4e00" <= ch <= "\u9fff" for ch in sample_text) else ["latin"]
+    entries = [
+        _make_mock_index_entry(
+            font_path=font_a,
+            sha_seed="e2e_a",
+            font_id="misans",
+            display_name="MiSans",
+            scripts=scripts,
+            license_category="free_commercial_proprietary",
+            license_spdx="LicenseRef-Xiaomi-MiSans",
+            attribution_required=True,
+        ),
+        _make_mock_index_entry(
+            font_path=font_b,
+            sha_seed="e2e_b",
+            font_id="source-han-serif-sc",
+            display_name="思源宋体",
+            scripts=scripts,
+            license_category="open_source",
+            license_spdx="OFL-1.1",
+        ),
+        _make_mock_index_entry(
+            font_path=font_c,
+            sha_seed="e2e_c",
+            font_id="lxgw-wenkai",
+            display_name="霞鹜文楷",
+            scripts=scripts,
+            license_category="open_source",
+            license_spdx="OFL-1.1",
+        ),
+    ]
+    local_index = LocalFontIndex(entries)
+    matcher = LocalFreeFontGlyphMatcher(local_index)
+
+    # Render poster with font_a
+    poster_bgr = _render_text_bgr(
+        sample_text,
+        font_path=font_a,
+        font_size=64,
+        bg_rgb=(255, 255, 255),
+        fg_rgb=(18, 18, 18),
+        padding=40,
+    )
+    poster_path = tmp_path / "matched_poster.png"
+    ok, buf = cv2.imencode(".png", poster_bgr)
+    assert ok
+    poster_path.write_bytes(buf.tobytes())
+
+    # SVG file in workspace should be skipped gracefully without error
+    svg_path = tmp_path / "logo.svg"
+    svg_path.write_text('<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"></svg>', encoding="utf-8")
+
+    # Deterministic OCR returning both the clean matched region and a rec_failed artistic region
+    ph, pw = poster_bgr.shape[:2]
+
+    class _MixedOCR:
+        def __call__(self, img: np.ndarray, use_det=None, use_cls=None, use_rec=None, **kwargs):
+            h, w = img.shape[:2]
+            sx, sy = w / float(pw), h / float(ph)
+            main_box = [[20 * sx, 20 * sy], [(pw - 20) * sx, 20 * sy], [(pw - 20) * sx, (ph - 20) * sy], [20 * sx, (ph - 20) * sy]]
+            if use_det and use_rec:
+                return [[main_box, sample_text, 0.96]], [0.01]
+            if use_det and not use_rec:
+                return [main_box], [0.01]
+            return None, [0.0]
+
+    empty_db = tmp_path / "db"
+    empty_db.mkdir(parents=True, exist_ok=True)
+    detector = ScreenFontInspectionDetector(
+        font_db_dir=empty_db,
+        matcher=matcher,
+        ocr_engine_factory=_MixedOCR,
+    )
+    work_dir = tmp_path / "work" / "screen_font_inspect"
+    work_dir.mkdir(parents=True, exist_ok=True)
+    usage = UsageContext(commercial_use="yes", distribution="distribution", modifications="yes")
+    run_ctx = RunContext(usage=usage, input_root=tmp_path, work_dir=work_dir, network_allowed=False)
+
+    poster_asset = Asset(
+        asset_id="asset_matched_1",
+        content_id="sha256:" + ("c" * 64),
+        kind="image",
+        path="matched_poster.png",
+        mime="image/png",
+        size=poster_path.stat().st_size,
+        source_path="matched_poster.png",
+    )
+    svg_asset = Asset(
+        asset_id="asset_svg_1",
+        content_id="sha256:" + ("d" * 64),
+        kind="image",
+        path="logo.svg",
+        mime="image/svg+xml",
+        size=svg_path.stat().st_size,
+        source_path="logo.svg",
+    )
+
+    raw_res = detector.detect_workspace(
+        [
+            InventoryItem(asset=poster_asset, absolute_path=poster_path),
+            InventoryItem(asset=svg_asset, absolute_path=svg_path),
+        ],
+        run_ctx,
+    )
+    assert not raw_res.failed_asset_ids
+    assert not raw_res.errors
+    assert svg_asset.asset_id not in raw_res.findings_by_asset
+
+    # Verify JSON cache serialization roundtrip before evaluate_with_context
+    roundtripped = WorkspaceDetectorResult.from_dict(json.loads(json.dumps(raw_res.to_dict())))
+    evaluated = detector.evaluate_with_context(roundtripped, usage)
+
+    findings = evaluated.findings_by_asset[poster_asset.asset_id]
+    assert len(findings) == 1
+    f = findings[0]
+    assert f["method"] == "screen_font_glyph_match"
+    # Rendered graphic using MiSans (free_commercial_proprietary) MUST still yield candidate_match / low
+    # even under commercial_use="yes", distribution="distribution", modifications="yes"
+    assert f["status"] == "candidate_match"
+    assert f["risk"] == "low"
+    assert f["candidate"]["font_id"] == "misans"
+    assert "attribution_required" in f["license"]["conditions"]
+    assert f["evidence"]["top1_score"] >= 0.82
+    assert f["evidence"]["margin"] >= 0.04
+    assert f["evidence"]["consensus_ratio"] >= 0.60
+
+    # Verify Finding dataclass schema validation passes cleanly
+    finding_obj = Finding(
+        finding_id="finding_test_1",
+        asset_id=poster_asset.asset_id,
+        detector=detector.detector_id,
+        detector_version=detector.version,
+        method=f["method"],
+        status=f["status"],
+        risk=f["risk"],
+        location=f["location"],
+        candidate=f["candidate"],
+        license=f["license"],
+        evidence=f["evidence"],
+        coverage=f["coverage"],
+        missing_evidence=f["missing_evidence"],
+        recommendations=f["recommendations"],
+    )
+    assert finding_obj.status == "candidate_match"
+    assert finding_obj.risk == "low"
+
+    # Also verify rec_failed heavy artistic region produces method="screen_artistic_text_detected"
+    class _ArtisticOnlyOCR:
+        def __call__(self, img: np.ndarray, use_det=None, use_cls=None, use_rec=None, **kwargs):
+            h, w = img.shape[:2]
+            if use_det and not use_rec:
+                return [[[10.0, 10.0], [float(w - 10), 10.0], [float(w - 10), float(h - 10)], [10.0, float(h - 10)]]], [0.01]
+            return None, [0.0]
+
+    art_detector = ScreenFontInspectionDetector(
+        font_db_dir=empty_db,
+        matcher=matcher,
+        ocr_engine_factory=_ArtisticOnlyOCR,
+    )
+    work_art = tmp_path / "work_art" / "screen_font_inspect"
+    work_art.mkdir(parents=True, exist_ok=True)
+    art_raw = art_detector.detect_workspace(
+        [InventoryItem(asset=poster_asset, absolute_path=poster_path)],
+        RunContext(usage=usage, input_root=tmp_path, work_dir=work_art, network_allowed=False),
+    )
+    art_eval = art_detector.evaluate_with_context(art_raw, usage)
+    art_f = art_eval.findings_by_asset[poster_asset.asset_id][0]
+    assert art_f["method"] == "screen_artistic_text_detected"
+    assert art_f["status"] == "needs_information"
+    assert art_f["risk"] == "medium"
+    assert art_f["evidence"]["artistic_text_detected"] is True
+    assert art_f["evidence"]["crop_paths"]
+    assert (work_art / art_f["evidence"]["crop_paths"][0]).is_file()
+
+
+
+
