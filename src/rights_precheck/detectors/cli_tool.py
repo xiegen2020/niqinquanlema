@@ -62,6 +62,14 @@ KNOWN_EXTERNAL_TOOLS: tuple[dict[str, Any], ...] = (
         "install_hint": "uv tool install docling",
     },
     {
+        "id": "fpcalc",
+        "binaries": ("fpcalc",),
+        "env_var": "RIGHTS_PRECHECK_FPCALC",
+        "stage": "stage3-audio",
+        "license": "LGPL-2.1 (or GPL if built with FFTW3)",
+        "install_hint": "Install Chromaprint fpcalc (or use FFmpeg with --enable-chromaprint)",
+    },
+    {
         "id": "exiftool",
         "binaries": ("exiftool",),
         "env_var": "RIGHTS_PRECHECK_EXIFTOOL",
@@ -211,6 +219,15 @@ OPTIONAL_PYTHON_PACKAGES: tuple[dict[str, str], ...] = (
     {"id": "extruct", "import_name": "extruct", "stage": "stage2-articles", "license": "BSD-3-Clause"},
     {"id": "datasketch", "import_name": "datasketch", "stage": "stage2-articles", "license": "MIT"},
     {"id": "rapidfuzz", "import_name": "rapidfuzz", "stage": "stage2-articles", "license": "MIT"},
+    {"id": "faster-whisper", "import_name": "faster_whisper", "stage": "stage3-audio", "license": "MIT (check checkpoint card)"},
+    {"id": "imagehash", "import_name": "imagehash", "stage": "stage4-image", "license": "BSD-2-Clause"},
+    {"id": "Pillow", "import_name": "PIL", "stage": "stage4-image", "license": "MIT-CMU"},
+    {"id": "opencv-python", "import_name": "cv2", "stage": "stage4-image/stage5-video", "license": "Apache-2.0"},
+    {"id": "fonttools", "import_name": "fontTools", "stage": "stage4-font", "license": "MIT"},
+    {"id": "pysubs2", "import_name": "pysubs2", "stage": "stage5-video", "license": "MIT"},
+    {"id": "scenedetect", "import_name": "scenedetect", "stage": "stage5-video", "license": "BSD-3-Clause"},
+    {"id": "rapidocr-onnxruntime", "import_name": "rapidocr_onnxruntime", "stage": "stage5-video", "license": "Apache-2.0 (check OCR weights)"},
+    {"id": "scikit-learn", "import_name": "sklearn", "stage": "stage5-video", "license": "BSD-3-Clause"},
 )
 
 

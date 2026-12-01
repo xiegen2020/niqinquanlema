@@ -1,55 +1,54 @@
 ---
 name: rights-precheck
-description: Precheck local code repositories, articles, DOCX/HTML/Markdown documents, and public blog URLs for copyright, license declarations, citation gaps, and text near-duplicates using built-in checks plus ScanCode Toolkit, REUSE Tool, and optional Trafilatura/Extruct/Docling/datasketch/RapidFuzz. Use when users ask to check repository licenses, audit blog or document copyrights, find text overlap candidates, or generate a rights-precheck report.
+description: Cross-media copyright and license risk precheck for code repositories, articles/blogs, audio, images, fonts, and videos. Preserves SHA-256 evidence, occurrence locations, cross-media derived assets, authorization ledger verification, and review queues. Use when users ask to audit code licenses, check article citations/overlap, inspect audio/image/font/video rights, or generate a rights-precheck report.
 ---
 
 # 跨媒介版权与许可风险预检
 
-本技能调用本地 Python CLI 对代码仓库、文章/博客与本地素材做版权、许可证声明预检与证据整理。当前已覆盖**第 0 阶段共用底座**、**第 1 阶段项目代码检测**与**第 2 阶段文章与博客预检**：
+本技能调用本地 Python CLI 对**代码、文章/博客、声音、图片、字体和视频**执行统一素材盘点、风险预检与证据整理，输出 `assets.jsonl`、`findings.jsonl`、`raw/`、`report.md`、`review-queue.csv`（及可选 `spdx.json`）。
 
-- **项目代码检测**：
-  - `builtin_code_declarations`（零依赖内置）：`pyproject.toml`/`package.json`/`Cargo.toml`/`go.mod` 声明、文件头 SPDX/Copyright 行号、`LICENSE`/`NOTICE` 缺失与声明冲突；
-  - `scancode`（ScanCode Toolkit，已安装时 `auto` 自动启用）：文件级全文许可证、版权、包清单与行号匹配证据；
-  - `reuse`（REUSE Tool，已安装时 `auto` 自动启用）：逐文件 SPDX 声明、`LICENSES/` 全文、`.license` 与 `REUSE.toml` 校验。
-- **文章与博客预检**：
-  - `article_inspect`（内置 DOM/JSON-LD/Markdown/DOCX 拆包 + 可选 Trafilatura/Extruct/Docling）：正文与结构化声明提取、引文/转载缺出处检查，并将内嵌图片/音视频作为派生素材回流 `assets.jsonl`；
-  - `article_similarity`（内置 Shingle/difflib + 可选 datasketch/RapidFuzz）：本地多文档交叉查重、`--reference-corpus` 参考语料查重与双侧字符偏移对齐，支持在用户显式双授权后接入受控 SearXNG 候选检索。
-- 图片、字体、音频、视频素材进入统一素材清单并明确标为 `out_of_scope`（当前阶段未启用对应媒体内容检测器）。
+## 已集成模块（拓扑自动编排）
+
+1. **视频拆包与时间轴（`video_pipeline`）**：`ffprobe` 流盘点、导出并解析文本字幕（`pysubs2`/内置）、一次抽音轨、`PySceneDetect` + 周期并集采样、可选 `RapidOCR` + `scikit-learn` 样式聚类，并按 PTS 从原视频重取全分辨率代表帧，将音轨/字幕/帧自动流转给下游检测器。
+2. **文章与博客（`article_inspect`, `article_similarity`）**：HTML DOM/JSON-LD/Markdown/DOCX 拆包 + 可选 `Trafilatura`/`Extruct`/`Docling`；引用/署名核查与内嵌媒体派生回流；本地近重复与双侧字符偏移对齐（`datasketch`/`RapidFuzz` 或内置兜底），支持 `--reference-corpus` 与双授权受控 SearXNG。
+3. **项目代码（`builtin_code_declarations`, `scancode`, `reuse`）**：包清单与 SPDX 头零依赖预检 + 本机已安装时自动启用的 ScanCode Toolkit 与 REUSE Tool（独立外部进程）。
+4. **声音（`audio_inspect`）**：`ffprobe` 流/标签盘点、FFmpeg `-buildconf` 许可审计、可配置重叠分段、离线 Chromaprint 指纹、可选 `faster-whisper` 歌词辅助与受控 AcoustID，严格区分**录音制品权**与**词曲作品权**两层授权台账。
+5. **图片（`image_inspect`）**：`ExifTool`/内置 PNG/JPEG/SVG/XMP 元数据、`c2patool` 离线 C2PA 验证、`ImageHash` 近重复预分组、授权台账核验；可选本地 YuNet 仅输出人脸授权提醒（不识别身份、不存向量、不联网搜脸）。
+6. **字体（`font_inspect`）**：`fontTools`/内置 SFNT `name` 表解析（`nameID 0/1/4/8/9/11/13/14`）、按文件 SHA-256 逐字体白名单核验与 Reserved Font Name 提醒，提供已审核开放字体安全替换建议（禁用非商用识别权重）。
 
 ## 工作流程
 
-1. 确认用户要扫描的本地文件/目录，或公开的 `http://`/`https://` 博客 URL（不接受远程仓库克隆或私有加密压缩包拆包请求）。
-2. 只询问一次全局使用场景：商业使用、发布平台和地区、分发方式、是否修改、已有授权凭证、是否允许外部服务。用户不回答时，业务字段使用 `unknown`，不要反复追问。
-3. **外部服务默认关闭**：抓取远程博客 URL 或通过 SearXNG 外发文章特征句，都必须用户明确允许，并同时在使用场景 JSON 中设置 `allow_external_services: true` 且命令行传入 `--allow-network`。未公开私密文章默认严禁外发特征句。
-4. 将技能目录记为 `SKILL_DIR`，将本地输入解析为绝对路径 `TARGET`（URL 保持原样）。如有使用场景，写入 JSON 文件记为 `CONTEXT`。
-5. 如需查看本机外部开源工具与可选 Python 包状态，运行：
+1. 确认待检本地文件/目录，或公开 `http://`/`https://` 博客 URL。
+2. 只询问一次全局使用场景：商业使用、发布平台和地区、分发方式、是否修改、已有授权凭证（台账/字体白名单）、是否允许外部服务。未回答的业务字段填 `unknown`，不要反复追问。
+3. **外部服务默认关闭**：抓取远程 URL、调用 SearXNG 或 AcoustID，均必须用户明确同意，并同时在场景 JSON 中设 `allow_external_services: true` 且命令行加 `--allow-network`。
+4. 将技能目录记为 `SKILL_DIR`，本地输入解析为绝对路径 `TARGET`（URL 保持原样）。
+5. 可先执行环境与组件自检：
 
 ```bash
 python "$SKILL_DIR/scripts/rights_precheck.py" doctor
 ```
 
-6. 从用户希望保存结果的工作目录运行扫描（默认 `--detectors auto`）：
+6. 运行预检（默认 `--detectors auto`）：
 
 ```bash
 python "$SKILL_DIR/scripts/rights_precheck.py" scan "$TARGET" --output "$PWD/rights-precheck-output" --context "$CONTEXT"
 ```
 
-- 没有使用场景文件时省略 `--context "$CONTEXT"`。
-- 离线比对参考文章库时追加 `--reference-corpus "$REF_DIR"`。
-- 受控联网查重时，在取得用户明确同意后追加 `--allow-network --searxng-url "$SEARXNG_URL"`（且 `CONTEXT` 中 `allow_external_services` 为 `true`）。
-- 强制门禁模式可显式传 `--detectors code`、`--detectors articles` 或 `--detectors builtin,scancode,reuse,article_inspect,article_similarity`。
-- 路径必须作为完整参数传递，不要手动拼接未经引用的 shell 命令。
+可选参数按需追加：
+- `--rights-ledger "$LEDGER_JSON"`（音频两层授权/图片来源落地页授权台账）
+- `--font-whitelist "$FONT_WHITELIST_JSON"`（逐字体 SHA-256 白名单）
+- `--reference-corpus "$REF_DIR"`（离线文章参考库比对）
+- `--detectors code|articles|audio|images|fonts|video|all|none`（指定模块或强制门禁）
+- `--export-spdx`（额外导出 `spdx.json`）
+- `--allow-network --searxng-url "$SEARXNG_URL"`（仅在双授权通过后）
 
-7. 解析 stdout 的 JSON 摘要（含 `detectors_run` 和 `report_path`），再读取摘要中的 `report_path`。不要根据文件名猜测扫描结果。
-8. 向用户汇报报告路径、实际运行的检测器、素材与派生素材数量、主要发现（区分 `declared`/`detected`/`concluded` 以及双侧匹配片段）与覆盖限制。
-9. 退出码 `0` 表示执行完成，`4` 表示 `completed_with_errors`。退出码 `4` 时仍读取并展示部分报告，同时明确说明扫描不完整；不要自动重试。退出码 `2`、`3`、`5` 时报告对应参数、输入或内部错误。
+7. 解析 stdout 的 JSON 摘要（含 `detectors_run` 与 `report_path`），读取 `report.md` 向用户汇报报告位置、覆盖情况、高/中风险发现与待补证队列。
+8. 退出码 `0` 表示完成，`4` 表示 `completed_with_errors`（读取部分报告并明确说明扫描不完整，不自动重试），`2`/`3`/`5` 表示参数、输入或内部错误。
 
 ## 结论边界
 
-- 检测命中不构成侵权判定，未命中也不表示许可安全；相似度分数只表示字面接近程度，绝不自动等同于抄袭或侵权。
-- 页面级许可声明不自动覆盖文章内嵌的图片、音频或视频。
-- 不把 `out_of_scope`、内置声明匹配、或无外部搜索结果写成“许可已核验”。
-- 不把 GPL/AGPL 简单描述为“禁止商用”，应如实说明分发或网络交互触发的源码披露义务。
-- 不自行编造许可证、版权主体、授权来源或检测分数；`raw_score` 不得改名为版权置信度。
-- 建议用户结合 `review-queue.csv` 补充来源、引用授权、传递依赖与内嵌媒体凭证。
-- 不修改源文件，不自动删除扫描目录，不绕过登录、付费墙或反爬限制。
+- 检测命中不构成侵权判定，未命中也不表示许可安全；相似度与算法分数 `raw_score` 不得改名为版权置信度。
+- 页面级许可不自动覆盖文章内嵌的图片/音视频；C2PA 验证通过不等于授权完整；音频标签元数据不等于授权；字体 `nameID 13` 文本不替代 SHA-256 逐字体白名单。
+- 音频未命中曲库统一表述为“未识别／曲库未命中，版权状态未知”；视频不修改原文件、不擦除烧录文字、不把样式聚类说成字体鉴定。
+- 检测到人脸时仅提示：“检测到人脸，可能涉及人像授权，请确认素材授权是否覆盖当前用途。”
+- 不把 GPL/AGPL 简述为“禁止商用”，应如实说明分发/网络交互义务；不绕过登录、付费墙或反爬限制。

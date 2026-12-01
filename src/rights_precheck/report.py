@@ -70,6 +70,17 @@ def _format_evidence_summary(finding: Finding) -> str:
             parts.append(f"raw_score={raw_score}")
         if target:
             parts.append(f"match={target}")
+    elif not parts and finding.method == "image_near_duplicate":
+        parts.append(f"hamming={finding.evidence.get('raw_score')}")
+        if finding.candidate.get("title"):
+            parts.append(f"near={finding.candidate['title']}")
+    elif not parts and finding.method == "video_cross_media_dispatch":
+        ev = finding.evidence
+        parts.append(
+            f"audio={ev.get('derived_audio_count', 0)}, "
+            f"sub={ev.get('derived_subtitle_count', 0)}, "
+            f"frames={ev.get('derived_frame_count', 0)}"
+        )
     return " / ".join(parts) or "-"
 
 
@@ -86,13 +97,18 @@ def _markdown(
         coverage: sum(asset.coverage == coverage for asset in assets)
         for coverage in ("checked", "out_of_scope", "failed")
     }
+    derived_count = sum(asset.parent_asset_id is not None for asset in assets)
+    kind_counts: dict[str, int] = {}
+    for asset in assets:
+        kind_counts[asset.kind] = kind_counts.get(asset.kind, 0) + 1
+    kind_summary = "、".join(f"{k}:{v}" for k, v in sorted(kind_counts.items())) or "无"
     lines = [
         "# 跨媒介版权与许可风险预检报告",
         "",
         "> 本报告用于风险预检与证据整理，不构成侵权判定或许可安全保证。",
         "",
         f"- 运行状态：`{status}`",
-        f"- 素材出现位置：{len(assets)}",
+        f"- 素材出现位置：{len(assets)}（其中跨媒介派生子素材：{derived_count}；分布：{kind_summary}）",
         f"- 标准化发现：{len(findings)}",
         f"- 错误：{len(errors)}",
         "",

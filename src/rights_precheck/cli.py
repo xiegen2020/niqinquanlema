@@ -9,8 +9,10 @@ import sys
 
 from . import __version__
 from .detectors.cli_tool import probe_external_tools, probe_optional_python_packages
-from .detectors.registry import resolve_detectors
+from .detectors.ffmpeg_utils import inspect_ffmpeg_build
+from .detectors.registry import TOPOLOGICAL_ORDER, resolve_detectors
 from .engine import ScanEngine, ScanRunError
+from .ledger import FontWhitelist, RightsLedger
 from .models import SCHEMA_VERSION, UsageContext
 from .snapshot import is_http_url
 
@@ -25,7 +27,7 @@ def _parser() -> argparse.ArgumentParser:
     scan.add_argument(
         "--detectors",
         default="auto",
-        help="Detector selection: auto (default), none, code, articles, or comma-separated list",
+        help="Detector selection: auto (default), none, all, code, articles, audio, images, fonts, video, or comma-separated list",
     )
     scan.add_argument(
         "--reference-corpus",
@@ -35,10 +37,23 @@ def _parser() -> argparse.ArgumentParser:
         "--searxng-url",
         help="Optional controlled SearXNG instance URL for candidate discovery (requires dual network consent)",
     )
+    scan.add_argument(
+        "--rights-ledger",
+        help="Optional JSON authorization ledger for audio (recording + composition), image, and asset rights verification",
+    )
+    scan.add_argument(
+        "--font-whitelist",
+        help="Optional per-font SHA-256 open-license whitelist JSON for font file verification",
+    )
+    scan.add_argument(
+        "--export-spdx",
+        action="store_true",
+        help="Also export an optional SPDX 2.3 JSON supplement (spdx.json) alongside internal evidence files",
+    )
     scan.add_argument("--allow-network", action="store_true")
     subcommands.add_parser(
         "doctor",
-        help="Inspect local Python runtime, built-in detectors, optional packages, and external CLI availability",
+        help="Inspect local Python runtime, built-in detectors, optional packages, FFmpeg buildconf, and external CLI availability",
     )
     return parser
 
@@ -54,19 +69,33 @@ def _context(path: str | None) -> UsageContext:
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     if args.command == "doctor":
+        ffmpeg_build = inspect_ffmpeg_build()
         payload = {
             "schema_version": SCHEMA_VERSION,
             "package_version": __version__,
             "python_version": platform.python_version(),
             "platform": platform.platform(),
             "default_mode": "auto",
+            "topological_detectors": list(TOPOLOGICAL_ORDER),
             "builtin_detectors": [
                 "builtin_code_declarations",
                 "article_inspect",
                 "article_similarity",
+                "audio_inspect",
+                "image_inspect",
+                "font_inspect",
             ],
             "external_tools": probe_external_tools(),
             "optional_python_packages": probe_optional_python_packages(),
+            "ffmpeg_build_audit": {
+                "version": ffmpeg_build.get("version"),
+                "effective_license": ffmpeg_build.get("effective_license"),
+                "enable_gpl": ffmpeg_build.get("enable_gpl"),
+                "enable_version3": ffmpeg_build.get("enable_version3"),
+                "enable_nonfree": ffmpeg_build.get("enable_nonfree"),
+                "redistributable": ffmpeg_build.get("redistributable"),
+                "notable_external_libs": ffmpeg_build.get("notable_external_libs"),
+            },
             "searxng_configured": bool(os.environ.get("RIGHTS_PRECHECK_SEARXNG_URL", "").strip()),
         }
         print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
@@ -94,19 +123,34 @@ def main(argv: list[str] | None = None) -> int:
         print(f"input_not_found: reference corpus does not exist: {reference_corpus}", file=sys.stderr)
         return 3
 
+    ledger_path = Path(args.rights_ledger).expanduser().absolute() if args.rights_ledger else None
+    if ledger_path is not None and not ledger_path.is_file():
+        print(f"input_not_found: rights ledger does not exist: {ledger_path}", file=sys.stderr)
+        return 3
+
+    wl_path = Path(args.font_whitelist).expanduser().absolute() if args.font_whitelist else None
+    if wl_path is not None and not wl_path.is_file():
+        print(f"input_not_found: font whitelist does not exist: {wl_path}", file=sys.stderr)
+        return 3
+
     try:
         context = _context(args.context)
+        rights_ledger = RightsLedger.from_file(ledger_path) if ledger_path else None
+        font_whitelist = FontWhitelist.from_file(wl_path) if wl_path else None
         network_enabled = bool(args.allow_network and context.allow_external_services)
         detectors, optional_ids = resolve_detectors(
             args.detectors,
             reference_corpus=reference_corpus,
             searxng_url=args.searxng_url,
             network_enabled=network_enabled,
+            rights_ledger=rights_ledger,
+            font_whitelist=font_whitelist,
         )
         summary = ScanEngine(
             detectors=detectors,
             allow_network=args.allow_network,
             optional_detector_ids=optional_ids,
+            export_spdx=args.export_spdx,
         ).run(
             input_path=input_target,
             output_root=output_root,

@@ -21,6 +21,7 @@ from .inventory import InventoryItem, scan_inventory
 from .models import Asset, ErrorRecord, Finding, UsageContext, make_finding_id
 from .report import write_reports
 from .snapshot import SnapshotError, fetch_url_snapshot, is_http_url
+from .spdx_export import write_spdx_document
 
 
 class ScanRunError(RuntimeError):
@@ -166,10 +167,12 @@ class ScanEngine:
         *,
         allow_network: bool = False,
         optional_detector_ids: Iterable[str] = (),
+        export_spdx: bool = False,
     ) -> None:
         self.detectors = tuple(detectors)
         self.allow_network = allow_network
         self.optional_detector_ids = frozenset(optional_detector_ids)
+        self.export_spdx = bool(export_spdx)
 
     def run(
         self,
@@ -483,6 +486,16 @@ class ScanEngine:
                 status,
                 detectors_manifest=detectors_manifest,
             )
+            spdx_path: str | None = None
+            if self.export_spdx:
+                spdx_file = write_spdx_document(
+                    run_dir / "spdx.json",
+                    run_id=run_id,
+                    input_label=str(raw_input_label),
+                    assets=assets,
+                    findings=findings,
+                )
+                spdx_path = str(spdx_file)
             finished_at = _utc_now()
             _atomic_json(
                 run_dir / "run.json",
@@ -491,7 +504,7 @@ class ScanEngine:
                     assets, findings, errors, warnings, detectors_manifest, input_snapshot,
                 ),
             )
-            return {
+            summary: dict[str, Any] = {
                 "run_id": run_id,
                 "run_directory": str(run_dir),
                 "status": status,
@@ -505,6 +518,9 @@ class ScanEngine:
                 ],
                 "report_path": str(run_dir / "report.md"),
             }
+            if spdx_path:
+                summary["spdx_path"] = spdx_path
+            return summary
         except Exception as exc:
             code = "output_write_failed" if isinstance(exc, OSError) else "internal_error"
             errors.append(ErrorRecord(code, str(exc), str(raw_input_label)))
