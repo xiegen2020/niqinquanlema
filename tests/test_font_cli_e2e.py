@@ -702,3 +702,15 @@ def test_registry_aliases_rights_taxonomy_and_report_evidence_summary() -> None:
     assert "artistic=true" not in summary_low
     assert "crops=1" in summary_low
     assert "crops/poster_r1.png" in summary_low
+
+
+def test_cli_doctor_handles_invalid_font_db_env_override_gracefully(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("RIGHTS_PRECHECK_FONT_DB_DIR", r"\\evil-server\share\fonts")
+    rc = cli.main(["doctor"])
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["font_db"]["valid"] is False
+    assert payload["font_db"]["error"]

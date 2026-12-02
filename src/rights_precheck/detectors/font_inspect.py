@@ -609,23 +609,26 @@ class FontInspectionDetector(Detector):
                     out_list.append(_apply_conditional_free_result(template, label=label))
                     continue
 
+                local_indexed = ev.get("local_index_entry")
                 if (
                     not isinstance(matched_entry, dict)
-                    and not ev.get("local_index_entry")
-                    and catalog_match is not None
-                    and catalog_match.get("catalog_type") == "conditional_free_commercial"
-                ):
-                    out_list.append(
-                        _evaluate_unmatched_entry(
-                            template,
-                            usage,
-                            declared=declared,
-                            has_demo=has_demo,
-                            has_subset=has_subset,
-                            catalog_match=catalog_match,
-                            commercial_foundry_hit=commercial_foundry_hit,
+                    and (
+                        (
+                            isinstance(local_indexed, dict)
+                            and local_indexed.get("license_category") == "conditional_free_commercial"
+                        )
+                        or (
+                            catalog_match is not None
+                            and catalog_match.get("catalog_type") == "conditional_free_commercial"
                         )
                     )
+                ):
+                    label = str(
+                        (catalog_match.get("label") if catalog_match else None)
+                        or (local_indexed.get("display_name") if isinstance(local_indexed, dict) else None)
+                        or "conditional_free_commercial"
+                    )
+                    out_list.append(_apply_conditional_free_result(template, label=label))
                     continue
 
                 if (has_demo or cat == "non_commercial") and usage.commercial_use == "yes":

@@ -833,9 +833,9 @@ class FontCatalog:
                 return general_hit
 
         # Tier 3: commercial_risk_foundries across full probe text
-        for foundry, patterns in self._compiled_foundries:
-            if any(pat.search(full_probe) for pat in patterns):
-                return self._format_foundry_match(foundry)
+        foundry_hit = self.match_commercial_foundry(summary)
+        if foundry_hit is not None:
+            return foundry_hit
 
         # Optional fallback for any custom non-exact conditional entries
         if name_candidates and self._other_non_exact_entries:
@@ -845,6 +845,35 @@ class FontCatalog:
             if other_hit is not None:
                 return other_hit
 
+        return None
+
+    def match_commercial_foundry(
+        self,
+        summary: dict[str, str],
+        *,
+        fields: tuple[str, ...] = (
+            "family",
+            "full_name",
+            "postscript_name",
+            "manufacturer",
+            "designer",
+            "copyright",
+            "vendor_url",
+        ),
+    ) -> dict[str, Any] | None:
+        """Check whether selected SFNT metadata fields match any commercial_risk_foundries pattern."""
+        if not isinstance(summary, dict) or not summary:
+            return None
+        probe = " | ".join(
+            str(summary.get(k, "")).strip()
+            for k in fields
+            if str(summary.get(k, "")).strip()
+        )
+        if not probe:
+            return None
+        for foundry, patterns in self._compiled_foundries:
+            if any(pat.search(probe) for pat in patterns):
+                return self._format_foundry_match(foundry)
         return None
 
 
@@ -934,6 +963,14 @@ def _read_persisted_index_entries(index_path: Path) -> list[dict[str, Any]]:
             normalized["source_dir"] = source
         if normalized.get("provenance") not in ("official_sync", "local_name_indexed"):
             normalized["provenance"] = "legacy_unverified"
+        if normalized.get("provenance") == "official_sync":
+            # Official sync provenance is only trusted for files actually installed inside
+            # <cache_dir>/fonts/<catalog_font_id>/ (never an arbitrary external local path).
+            raw_fid = str(normalized.get("catalog_font_id", "")).strip()
+            fid_safe = bool(raw_fid) and "/" not in raw_fid and "\\" not in raw_fid and raw_fid not in {".", ".."}
+            expected_dir = (index_path.parent / "fonts" / raw_fid).resolve() if fid_safe else None
+            if expected_dir is None or not _is_within(path.resolve(), expected_dir):
+                normalized["provenance"] = "legacy_unverified"
         normalized.pop("live_verified", None)
         valid.append(normalized)
     return valid
@@ -968,8 +1005,6 @@ def _font_file_matches(entry: dict[str, Any]) -> bool:
         before = path.stat()
         if not stat.S_ISREG(before.st_mode) or before.st_size > MAX_FONT_BYTES:
             return False
-        if (entry.get("size"), entry.get("mtime_ns")) == (before.st_size, before.st_mtime_ns):
-            return True
         digest = sha256_file(path)
         after = path.stat()
         return digest == entry["sha256"] and (
@@ -1421,6 +1456,16 @@ def _verify_staged_font(
         raise _FontSyncError(
             "verification_failed", f"{path.name}: expected font_id {font_id!r}, matched {matched!r}",
         )
+    if not target_entry.get("exact_only"):
+        foundry_conflict = catalog.match_commercial_foundry(
+            meta["summary"],
+            fields=("manufacturer", "designer", "copyright", "vendor_url"),
+        )
+        if foundry_conflict is not None:
+            raise _FontSyncError(
+                "verification_failed",
+                f"{path.name}: contradictory commercial foundry metadata ({foundry_conflict.get('id')})",
+            )
 
     return _build_index_entry(
         font_path=path,

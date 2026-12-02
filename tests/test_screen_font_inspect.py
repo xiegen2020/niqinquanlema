@@ -2037,3 +2037,55 @@ def test_large_video_frame_crops_original_pixels_with_enclosing_dimensions(
 
 
 
+
+
+def test_malformed_timeline_pts_ms_never_aborts_workspace_cache_inputs(tmp_path: Path) -> None:
+    import json
+
+    from rights_precheck.detectors.base import RunContext
+    from rights_precheck.detectors.screen_font_inspect import ScreenFontInspectionDetector
+    from rights_precheck.inventory import Asset, InventoryItem
+    from rights_precheck.models import UsageContext
+
+    image = np.full((120, 320, 3), 245, dtype=np.uint8)
+    path = tmp_path / "frame_bad.png"
+    Image.fromarray(cv2.cvtColor(image, cv2.COLOR_BGR2RGB)).save(path)
+
+    work = tmp_path / "work" / "screen_font_inspect"
+    video_work = work.parent / "video_pipeline"
+    video_work.mkdir(parents=True)
+    bad_timeline = {
+        "frames": [
+            {
+                "frame_path": path.name,
+                "pts_ms": "not_a_number",
+                "ocr_events": [{"text": "测试", "bbox": [10, 10, 100, 40], "ocr_conf": 0.9}],
+            }
+        ]
+    }
+    (video_work / "video_timeline.json").write_text(json.dumps(bad_timeline), encoding="utf-8")
+
+    asset = Asset(
+        asset_id="asset_bad_frame",
+        content_id="sha256:" + "c" * 64,
+        kind="image",
+        path="demo.mp4#frame:bad",
+        mime="image/png",
+        size=path.stat().st_size,
+        source_path="demo.mp4",
+        parent_asset_id="asset_video",
+        location={"start_ms": 1000, "end_ms": 1000},
+    )
+
+    class EmptyOCR:
+        def __call__(self, _image, **_kwargs):
+            return None, [0.0]
+
+    detector = ScreenFontInspectionDetector(font_db_dir=tmp_path / "cache", ocr_engine_factory=EmptyOCR)
+    ctx = RunContext(usage=UsageContext(), input_root=tmp_path, work_dir=work, network_allowed=False)
+    items = [InventoryItem(asset=asset, absolute_path=path)]
+
+    cache_digest = detector.workspace_cache_inputs(items, ctx)
+    assert isinstance(cache_digest, str) and len(cache_digest) == 64
+    result = detector.detect_workspace(items, ctx)
+    assert not result.errors

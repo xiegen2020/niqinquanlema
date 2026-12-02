@@ -262,6 +262,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "doctor":
         ffmpeg_build = inspect_ffmpeg_build()
         whisper_path, whisper_label = find_local_whisper_model()
+        try:
+            font_db_status: dict[str, Any] = get_font_db_status()
+        except (ValueError, OSError) as exc:
+            font_db_status = {"valid": False, "error": str(exc)}
         payload = {
             "schema_version": SCHEMA_VERSION,
             "package_version": __version__,
@@ -278,7 +282,7 @@ def main(argv: list[str] | None = None) -> int:
                 "image_inspect",
                 "font_inspect",
             ],
-            "font_db": get_font_db_status(),
+            "font_db": font_db_status,
             "free_offline_policy": NETWORK_CAPABILITY_MATRIX,
             "search_providers": load_search_provider_config(None),
             "local_whisper_offline": {

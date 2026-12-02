@@ -1293,3 +1293,133 @@ def test_tier2_strict_boundaries_prevent_commercial_and_lookalike_bypass() -> No
 
 
 
+
+
+def test_persisted_official_sync_outside_cache_downgraded_and_same_size_mtime_swap_detected(
+    tmp_path: Path,
+) -> None:
+    import hashlib
+    import os
+
+    from rights_precheck.font_catalog import LOCAL_INDEX_FILENAME, LocalFontIndex
+
+    cache_dir = tmp_path / "cache"
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir(parents=True, exist_ok=True)
+    inside_dir = cache_dir / "fonts" / "smiley-sans"
+    inside_dir.mkdir(parents=True, exist_ok=True)
+
+    outside_font = outside_dir / "SmileySans-Oblique.ttf"
+    outside_bytes = _build_minimal_sfnt_ttf(
+        family="Smiley Sans",
+        subfamily="Oblique",
+        full_name="Smiley Sans Oblique",
+        postscript_name="SmileySans-Oblique",
+    )
+    outside_font.write_bytes(outside_bytes)
+    outside_sha = hashlib.sha256(outside_bytes).hexdigest()
+
+    inside_font = inside_dir / "SmileySans-Oblique.ttf"
+    inside_bytes = _build_minimal_sfnt_ttf(
+        family="Smiley Sans",
+        subfamily="Oblique",
+        full_name="Smiley Sans Oblique",
+        postscript_name="SmileySans-Oblique",
+        copyright_text="Copyright 2024 Smiley Sans Authors",
+    )
+    inside_font.write_bytes(inside_bytes)
+    inside_sha = hashlib.sha256(inside_bytes).hexdigest()
+    orig_stat = inside_font.stat()
+
+    index_payload = {
+        "schema_version": "1.0",
+        "entries": [
+            {
+                "sha256": outside_sha,
+                "path": str(outside_font),
+                "catalog_font_id": "smiley-sans",
+                "provenance": "official_sync",
+                "size": len(outside_bytes),
+                "mtime_ns": outside_font.stat().st_mtime_ns,
+            },
+            {
+                "sha256": inside_sha,
+                "path": str(inside_font),
+                "catalog_font_id": "smiley-sans",
+                "provenance": "official_sync",
+                "size": orig_stat.st_size,
+                "mtime_ns": orig_stat.st_mtime_ns,
+            },
+        ],
+    }
+    (cache_dir / LOCAL_INDEX_FILENAME).write_text(
+        json.dumps(index_payload), encoding="utf-8"
+    )
+
+    loaded_before = LocalFontIndex.load(cache_dir=cache_dir)
+    out_entry = loaded_before.lookup_sha256(outside_sha)
+    in_entry = loaded_before.lookup_sha256(inside_sha)
+    assert out_entry is not None
+    # Self-asserted official_sync outside <cache_dir>/fonts/<font_id>/ MUST be downgraded
+    assert out_entry["provenance"] == "legacy_unverified"
+    assert in_entry is not None
+    assert in_entry["provenance"] == "official_sync"
+    assert in_entry["live_verified"] is True
+    fp_before = loaded_before.fingerprint()
+
+    # Overwrite inside_font with SAME size and SAME mtime_ns (tamper bytes in place)
+    tampered = bytearray(inside_bytes)
+    tampered[-1] ^= 0xFF
+    assert len(tampered) == len(inside_bytes)
+    inside_font.write_bytes(bytes(tampered))
+    os.utime(inside_font, ns=(orig_stat.st_atime_ns, orig_stat.st_mtime_ns))
+
+    loaded_after = LocalFontIndex.load(cache_dir=cache_dir)
+    in_after = loaded_after.lookup_sha256(inside_sha)
+    assert in_after is not None
+    assert in_after["live_verified"] is False
+    assert all(e["sha256"] != inside_sha for e in loaded_after.renderable_fonts())
+    assert loaded_after.fingerprint() != fp_before
+
+
+def test_sync_rejects_contradictory_commercial_foundry_metadata(tmp_path: Path) -> None:
+    import io
+    import zipfile
+
+    from rights_precheck.font_catalog import FontCatalog, LocalFontIndex, sync_free_fonts
+
+    catalog = FontCatalog.load_builtin()
+    smiley = catalog.get_font("smiley-sans")
+    assert smiley is not None and smiley["sync_sources"]
+    sync_url = smiley["sync_sources"][0]["url"]
+
+    contradictory_ttf = _build_minimal_sfnt_ttf(
+        family="Smiley Sans",
+        subfamily="Oblique",
+        full_name="Smiley Sans Oblique",
+        postscript_name="SmileySans-Oblique",
+        copyright_text="Copyright Beijing Founder Electronics Co., Ltd.",
+    )
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("SmileySans-Oblique.ttf", contradictory_ttf)
+    archive_bytes = buf.getvalue()
+    cache_dir = tmp_path / "cache"
+
+    def _opener(url: str, _timeout: float) -> io.BytesIO:
+        assert url == sync_url
+        return io.BytesIO(archive_bytes)
+
+    res = sync_free_fonts(
+        families=["smiley-sans"],
+        cache_dir=cache_dir,
+        catalog=catalog,
+        opener=_opener,
+    )
+    assert res["indexed_files"] == 0
+    assert res["synced_fonts"] == []
+    assert any(
+        err.get("error") == "verification_failed" and "contradictory commercial foundry" in str(err.get("message", ""))
+        for err in res["errors"]
+    )
+    assert LocalFontIndex.load(cache_dir=cache_dir).entries == []

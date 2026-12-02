@@ -2542,6 +2542,18 @@ def _find_proxy_frame_dimensions(
         return None
 
 
+def _safe_pts_int(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        val = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(val):
+        return None
+    return int(round(val))
+
+
 def _extract_ocr_events_from_payload(
     payload: Any,
     *,
@@ -2611,20 +2623,21 @@ def _extract_ocr_events_from_payload(
                         isinstance(ev, dict)
                         and ev.get("source") == "representative_frame"
                         and asset_id in (ev.get("frame_refs") or [])
-                        and ev.get("pts_ms") is not None
                     ):
-                        resolved_pts = int(round(float(ev["pts_ms"])))
-                        break
+                        parsed_pts = _safe_pts_int(ev.get("pts_ms"))
+                        if parsed_pts is not None:
+                            resolved_pts = parsed_pts
+                            break
             for ev in t_events:
                 if not isinstance(ev, dict):
                     continue
                 if ev.get("source") != "ocr_frame":
                     continue
-                ev_pts = ev.get("pts_ms")
+                ev_pts_int = _safe_pts_int(ev.get("pts_ms"))
                 pts_match = (
                     resolved_pts is not None
-                    and ev_pts is not None
-                    and abs(int(round(float(ev_pts))) - int(resolved_pts)) <= 50
+                    and ev_pts_int is not None
+                    and abs(ev_pts_int - int(resolved_pts)) <= 50
                 )
                 if _entry_matches_frame(ev) or pts_match:
                     ev_copy = deepcopy(ev)
@@ -2642,10 +2655,10 @@ def _extract_ocr_events_from_payload(
                         proxy_dims = (
                             _find_proxy_frame_dimensions(
                                 work_root,
-                                int(round(float(ev_pts))),
+                                ev_pts_int,
                                 video_subdir_key=video_subdir_key,
                             )
-                            if ev_pts is not None
+                            if ev_pts_int is not None
                             else None
                         )
                         if proxy_dims is None:
@@ -2668,14 +2681,15 @@ def _extract_ocr_events_from_payload(
                     if isinstance(ev, dict):
                         matched_events.append(_with_dimensions(ev, payload))
             elif isinstance(fval, dict):
-                if resolved_pts is None and fval.get("pts_ms") is not None:
-                    resolved_pts = int(round(float(fval["pts_ms"])))
+                fval_pts = _safe_pts_int(fval.get("pts_ms"))
+                if resolved_pts is None and fval_pts is not None:
+                    resolved_pts = fval_pts
                 evs = fval.get("ocr_events") or fval.get("events") or []
                 for ev in evs:
                     if isinstance(ev, dict):
                         ev_copy = _with_dimensions(ev, fval)
-                        if "pts_ms" not in ev_copy and fval.get("pts_ms") is not None:
-                            ev_copy["pts_ms"] = int(round(float(fval["pts_ms"])))
+                        if "pts_ms" not in ev_copy and fval_pts is not None:
+                            ev_copy["pts_ms"] = fval_pts
                         matched_events.append(ev_copy)
         if matched_events:
             return matched_events, resolved_pts
@@ -2684,22 +2698,22 @@ def _extract_ocr_events_from_payload(
         for fentry in frames_obj:
             if not isinstance(fentry, dict):
                 continue
-            f_pts = fentry.get("pts_ms")
+            f_pts_int = _safe_pts_int(fentry.get("pts_ms"))
             pts_match = (
                 resolved_pts is not None
-                and f_pts is not None
-                and abs(int(round(float(f_pts))) - int(resolved_pts)) <= 50
+                and f_pts_int is not None
+                and abs(f_pts_int - int(resolved_pts)) <= 50
             )
             if not (_entry_matches_frame(fentry) or pts_match):
                 continue
-            if resolved_pts is None and f_pts is not None:
-                resolved_pts = int(round(float(f_pts)))
+            if resolved_pts is None and f_pts_int is not None:
+                resolved_pts = f_pts_int
             evs = fentry.get("ocr_events") or fentry.get("events") or []
             for ev in evs:
                 if isinstance(ev, dict):
                     ev_copy = _with_dimensions(ev, fentry)
-                    if "pts_ms" not in ev_copy and f_pts is not None:
-                        ev_copy["pts_ms"] = int(round(float(f_pts)))
+                    if "pts_ms" not in ev_copy and f_pts_int is not None:
+                        ev_copy["pts_ms"] = f_pts_int
                     matched_events.append(ev_copy)
         if matched_events:
             return matched_events, resolved_pts
@@ -2715,14 +2729,14 @@ def _extract_ocr_events_from_payload(
             src = ev.get("source")
             if src is not None and src != "ocr_frame":
                 continue
-            ev_pts = ev.get("pts_ms")
+            ev_pts_int = _safe_pts_int(ev.get("pts_ms"))
             ev_parent = ev.get("asset_id")
             parent_ok = (not ev_parent) or (not parent_asset_id) or (ev_parent == parent_asset_id)
             pts_match = (
                 parent_ok
                 and resolved_pts is not None
-                and ev_pts is not None
-                and abs(int(round(float(ev_pts))) - int(resolved_pts)) <= 50
+                and ev_pts_int is not None
+                and abs(ev_pts_int - int(resolved_pts)) <= 50
             )
             if _entry_matches_frame(ev) or pts_match:
                 matched_events.append(deepcopy(ev))
@@ -2738,14 +2752,15 @@ def _extract_ocr_events_from_payload(
                 if isinstance(ev, dict):
                     matched_events.append(_with_dimensions(ev, payload))
         elif isinstance(val, dict):
-            if resolved_pts is None and val.get("pts_ms") is not None:
-                resolved_pts = int(round(float(val["pts_ms"])))
+            val_pts = _safe_pts_int(val.get("pts_ms"))
+            if resolved_pts is None and val_pts is not None:
+                resolved_pts = val_pts
             evs = val.get("ocr_events") or val.get("events") or []
             for ev in evs:
                 if isinstance(ev, dict):
                     ev_copy = _with_dimensions(ev, val)
-                    if "pts_ms" not in ev_copy and val.get("pts_ms") is not None:
-                        ev_copy["pts_ms"] = int(round(float(val["pts_ms"])))
+                    if "pts_ms" not in ev_copy and val_pts is not None:
+                        ev_copy["pts_ms"] = val_pts
                     matched_events.append(ev_copy)
 
     if matched_events and resolved_pts is None:
@@ -2967,13 +2982,18 @@ class ScreenFontInspectionDetector(Detector):
         self, items: list["InventoryItem"], run_ctx: RunContext,
     ) -> str | None:
         timelines: dict[Path, Any] = {}
-        inputs = [
-            (item.asset.asset_id, self._load_video_timeline_for_item(item, run_ctx, timelines))
-            for item in items if item.asset.parent_asset_id
-        ]
+        inputs: list[tuple[str, Any]] = []
+        for item in items:
+            if not item.asset.parent_asset_id:
+                continue
+            try:
+                loaded = self._load_video_timeline_for_item(item, run_ctx, timelines)
+            except Exception as exc:
+                loaded = {"error": f"{type(exc).__name__}: {exc}"}
+            inputs.append((item.asset.asset_id, loaded))
         if not inputs:
             return None
-        return hashlib.sha256(json.dumps(inputs, sort_keys=True).encode("utf-8")).hexdigest()
+        return hashlib.sha256(json.dumps(inputs, sort_keys=True, default=str).encode("utf-8")).hexdigest()
 
     def _inspect_single_image(
         self,
