@@ -151,7 +151,7 @@ def _evaluate_matched_entry(
     missing: list[str] = []
     conditions: list[str] = ["retain_font_copyright_and_license"]
     is_local_index = entry.get("_entry_source") == "local_font_index"
-    source_label = "本地免费字体索引" if is_local_index else "字体白名单"
+    source_label = "官方同步字体索引" if is_local_index else "字体白名单"
 
     if not entry.get("source_url") or not entry.get("license"):
         missing.append(f"{source_label}记录不完整（缺少官方来源 URL 或逐字体 LICENSE 字段）")
@@ -248,7 +248,7 @@ def _evaluate_matched_entry(
         template["license"]["scope_checked"] = True
         template["missing_evidence"] = []
         recommendations = [
-            "字体文件 SHA-256 已匹配本地免费商用字体索引；对外使用或分发时请随附官方 LICENSE 与版权声明"
+            "字体文件 SHA-256 已匹配官方同步构件；对外使用或分发时请随附官方 LICENSE 与版权声明"
             if is_local_index
             else "字体文件哈希已匹配逐字体审核白名单；对外分发字体文件时请随附官方 LICENSE 与版权声明"
         ]
@@ -317,7 +317,7 @@ def _evaluate_unmatched_entry(
         template["risk"] = "medium"
         template["missing_evidence"] = missing_items
         template["recommendations"] = [
-            "如使用官方原版字体，请先运行 `rights-precheck font-db sync` 或 `rights-precheck font-db index <目录>` 建立本地 SHA-256 索引，或核验官方发布来源 URL、具体版本 SHA-256 与官方 LICENSE 后写入 --font-whitelist",
+            "请运行 `rights-precheck font-db sync` 核验官方构件，或核验官方来源、版本 SHA-256 与许可后写入 --font-whitelist",
             SAFE_OPEN_FONT_RECOMMENDATIONS,
         ]
         return template
@@ -347,10 +347,11 @@ class FontInspectionDetector(Detector):
         font_db_dir: Path | None = None,
         font_corpus_dirs: list[Path] | None = None,
         catalog: FontCatalog | None = None,
+        local_font_index: LocalFontIndex | None = None,
     ) -> None:
         self.font_whitelist = font_whitelist or FontWhitelist()
         self.catalog = catalog or FontCatalog.load_builtin()
-        self.local_index = LocalFontIndex.load(
+        self.local_index = local_font_index or LocalFontIndex.load(
             cache_dir=font_db_dir,
             extra_corpus_dirs=font_corpus_dirs,
             catalog=self.catalog,
@@ -367,7 +368,7 @@ class FontInspectionDetector(Detector):
                 "catalog_version": self.catalog.catalog_version,
                 "local_index_fingerprint": self.local_index.fingerprint(),
             },
-            rules_version="font-rules-2026-12-v6",
+            rules_version="font-rules-2026-12-v7",
         )
 
     def check_available(self) -> AvailabilityResult:
@@ -483,9 +484,20 @@ class FontInspectionDetector(Detector):
             if wl_entry is not None:
                 matched_entry = {**deepcopy(wl_entry), "_entry_source": "font_whitelist"}
                 coverage_db = "per-font-sha256-whitelist"
-            elif idx_entry is not None:
+            elif (
+                idx_entry is not None
+                and idx_entry["provenance"] == "official_sync"
+                and catalog_match is not None
+                and catalog_match.get("font_id") == idx_entry.get("catalog_font_id")
+                and not commercial_foundry_hit
+                and idx_entry.get("license_category") in {
+                    "open_source", "free_commercial_proprietary", "conditional_free_commercial"
+                }
+            ):
                 matched_entry = _normalize_local_index_entry(idx_entry, summary)
-                coverage_db = "local-free-font-sha256-index"
+                coverage_db = "official-font-sha256-index"
+            elif idx_entry is not None:
+                coverage_db = "local-font-candidate-index"
             elif catalog_match is not None:
                 coverage_db = "builtin-font-catalog+name-table"
             else:
@@ -495,6 +507,12 @@ class FontInspectionDetector(Detector):
             catalog_source_url = (
                 catalog_entry.get("source_url") if isinstance(catalog_entry, dict) else None
             )
+            reference_license = reference_name = None
+            if matched_entry is None:
+                reference_license = (idx_entry or {}).get("license_spdx") or (
+                    catalog_match or {}
+                ).get("reference_license")
+                reference_name = (idx_entry or {}).get("display_name") or (catalog_match or {}).get("label")
 
             findings_by_asset.setdefault(asset.asset_id, []).append(
                 {
@@ -513,13 +531,7 @@ class FontInspectionDetector(Detector):
                     "license": {
                         "declared": lic_desc
                         or (matched_entry.get("license") if matched_entry else None),
-                        "detected": (
-                            matched_entry.get("license")
-                            if matched_entry
-                            else (
-                                catalog_match.get("reference_license") if catalog_match else None
-                            )
-                        ),
+                        "detected": matched_entry.get("license") if matched_entry else None,
                         "concluded": None,
                         "license_url": lic_url
                         or (matched_entry.get("license_url") if matched_entry else None),
@@ -537,11 +549,13 @@ class FontInspectionDetector(Detector):
                         "has_subset_hint": has_subset_hint,
                         "builtin_font_catalog_match": catalog_match,
                         "commercial_foundry_hit": commercial_foundry_hit,
+                        "candidate_reference_license": reference_license,
+                        "candidate_reference_name": reference_name,
                     },
                     "coverage": {
                         "database": coverage_db,
                         "limitations": [
-                            "字体文件哈希命中仅证明与已审核官方构件一致，仍需核对嵌入/分发/修改与保留字体名（RFN）条款",
+                            "官方同步或审核白名单哈希命中后，仍需核对嵌入/分发/修改与保留字体名（RFN）条款",
                             "仅匹配 nameID 13 中的 OFL/Apache 字符串或内置开放字体参考词典不构成可商用放行依据",
                         ],
                     },
@@ -597,6 +611,7 @@ class FontInspectionDetector(Detector):
 
                 if (
                     not isinstance(matched_entry, dict)
+                    and not ev.get("local_index_entry")
                     and catalog_match is not None
                     and catalog_match.get("catalog_type") == "conditional_free_commercial"
                 ):
@@ -632,6 +647,19 @@ class FontInspectionDetector(Detector):
                             has_subset=has_subset,
                         )
                     )
+                    continue
+
+                if ev.get("local_index_entry") and not commercial_foundry_hit:
+                    indexed = ev["local_index_entry"]
+                    template["status"] = "candidate_match"
+                    template["risk"] = "medium"
+                    template["missing_evidence"] = [
+                        "该本地哈希缺少经当前目录核验的官方构件来源，需运行 font-db sync 或提供经人工审核的 --font-whitelist"
+                    ]
+                    template["recommendations"] = [SAFE_OPEN_FONT_RECOMMENDATIONS]
+                    if indexed.get("license_category") == "conditional_free_commercial":
+                        template["license"]["conditions"] = ["written_commercial_authorization_required"]
+                    out_list.append(template)
                     continue
 
                 out_list.append(

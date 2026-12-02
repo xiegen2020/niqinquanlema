@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
 from copy import deepcopy
 from datetime import datetime, timezone
 import fnmatch
@@ -14,20 +15,18 @@ import os
 from pathlib import Path, PurePosixPath
 import posixpath
 import re
-import shutil
-import ssl
 import stat
 import struct
 import tempfile
+import threading
 from typing import Any
-import urllib.error
 import urllib.parse
-import urllib.request
 import uuid
 import zipfile
 
 from . import __version__
 from .inventory import is_symlink_or_reparse, sha256_file
+from .search_providers import validate_local_path
 
 FONT_DB_ENV_VAR = "RIGHTS_PRECHECK_FONT_DB_DIR"
 LOCAL_INDEX_FILENAME = "local_font_index.json"
@@ -41,7 +40,6 @@ MAX_FONT_SINGLE_RECORD_BYTES = 8192
 MAX_ARCHIVE_BYTES = 120 * 1024 * 1024
 MAX_EXTRACTED_FILE_BYTES = 40 * 1024 * 1024
 MAX_TOTAL_EXTRACTED_BYTES = 500 * 1024 * 1024
-MAX_SYNC_REDIRECTS = 5
 _DOWNLOAD_CHUNK_BYTES = 64 * 1024
 
 TARGET_NAME_IDS: dict[int, str] = {
@@ -83,8 +81,11 @@ _WIN_RESERVED_STEMS = frozenset(
         "prn",
         "aux",
         "nul",
-        *(f"com{i}" for i in range(1, 10)),
-        *(f"lpt{i}" for i in range(1, 10)),
+        "conin$",
+        "conout$",
+        "clock$",
+        *(f"com{i}" for i in "123456789¹²³"),
+        *(f"lpt{i}" for i in "123456789¹²³"),
     }
 )
 
@@ -187,12 +188,46 @@ def _scripts_match(scripts: list[str], target_script: str | None) -> bool:
     return any(str(s).lower() == needle for s in scripts)
 
 
+def _validate_font_local_path(raw_path: str | Path, *, label: str) -> Path:
+    path = validate_local_path(str(raw_path), label=label)
+    if os.name == "nt" and _WIN_DRIVE_RE.match(path.drive):
+        import ctypes
+
+        if ctypes.windll.kernel32.GetDriveTypeW(str(path.anchor)) == 4:  # DRIVE_REMOTE
+            raise ValueError(f"{label} must not be on a mapped network drive: {path}")
+    normalized = Path(os.path.abspath(path))
+    for candidate in dict.fromkeys((path, normalized)):
+        for part in (*reversed(candidate.parents), candidate):
+            try:
+                part.lstat()
+            except FileNotFoundError:
+                break
+            if is_symlink_or_reparse(part):
+                raise ValueError(f"{label} contains a symlink or reparse point: {part}")
+    return normalized
+
+
+def _font_cache_child(cache_dir: Path, path: Path) -> Path:
+    path = _validate_font_local_path(path, label="font cache path")
+    if path == cache_dir or cache_dir not in path.parents:
+        raise ValueError(f"font cache path escapes cache directory: {path}")
+    return path
+
+
 def default_font_db_dir() -> Path:
     """Return the local font database cache directory."""
     override = os.environ.get(FONT_DB_ENV_VAR, "").strip()
-    if override:
-        return Path(override).expanduser()
-    return Path.home() / ".cache" / "rights-precheck" / "font-db"
+    path = override or Path.home() / ".cache" / "rights-precheck" / "font-db"
+    return _validate_font_local_path(path, label="font db dir")
+
+
+def _resolve_font_db_dir(cache_dir: Path | None) -> Path:
+    if cache_dir is None:
+        return default_font_db_dir()
+    path = _validate_font_local_path(cache_dir, label="font db dir")
+    if path.exists() and not path.is_dir():
+        raise ValueError(f"font db dir is not a directory: {path}")
+    return path
 
 
 # ---------------------------------------------------------------------------
@@ -567,8 +602,8 @@ class FontCatalog:
     def __init__(self, data: dict[str, Any]) -> None:
         self.schema_version: str = str(data.get("schema_version", "1.0"))
         self.catalog_version: str = str(data.get("catalog_version", "unknown"))
-        self.fonts: list[dict[str, Any]] = [deepcopy(entry) for entry in data.get("fonts", [])]
-        self.commercial_risk_foundries: list[dict[str, Any]] = [
+        self._fonts: list[dict[str, Any]] = [deepcopy(entry) for entry in data.get("fonts", [])]
+        self._commercial_risk_foundries: list[dict[str, Any]] = [
             deepcopy(entry) for entry in data.get("commercial_risk_foundries", [])
         ]
 
@@ -580,7 +615,7 @@ class FontCatalog:
         ] = []
         sync_urls: set[str] = set()
 
-        for entry in self.fonts:
+        for entry in self._fonts:
             fid = str(entry.get("font_id", "")).strip()
             if fid:
                 self._fonts_by_id[fid.lower()] = entry
@@ -611,12 +646,20 @@ class FontCatalog:
                 foundry,
                 [re.compile(str(pat), re.IGNORECASE) for pat in (foundry.get("patterns") or [])],
             )
-            for foundry in self.commercial_risk_foundries
+            for foundry in self._commercial_risk_foundries
         ]
 
     @classmethod
     def load_builtin(cls) -> FontCatalog:
-        return _load_builtin_catalog_cached()
+        return deepcopy(_load_builtin_catalog_cached())
+
+    @property
+    def fonts(self) -> list[dict[str, Any]]:
+        return deepcopy(self._fonts)
+
+    @property
+    def commercial_risk_foundries(self) -> list[dict[str, Any]]:
+        return deepcopy(self._commercial_risk_foundries)
 
     def get_font(self, font_id: str) -> dict[str, Any] | None:
         key = str(font_id or "").strip().lower()
@@ -629,7 +672,7 @@ class FontCatalog:
         category: str | None = None,
     ) -> list[dict[str, Any]]:
         results: list[dict[str, Any]] = []
-        for entry in self.fonts:
+        for entry in self._fonts:
             if category and entry.get("license_category") != category:
                 continue
             if not _scripts_match(entry.get("scripts") or [], script):
@@ -826,10 +869,15 @@ def _build_index_entry(
     catalog_entry: dict[str, Any],
     summary: dict[str, str],
     cmap_count: int,
+    file_stat: os.stat_result,
+    provenance: str,
 ) -> dict[str, Any]:
     return {
         "sha256": sha256_hex.lower(),
-        "path": str(font_path.resolve()),
+        "path": str(font_path),
+        "size": file_stat.st_size,
+        "mtime_ns": file_stat.st_mtime_ns,
+        "provenance": provenance,
         "catalog_font_id": catalog_entry["font_id"],
         "display_name": catalog_entry["display_name"],
         "family": summary.get("family") or catalog_entry["family_names"][0],
@@ -853,7 +901,7 @@ def _build_index_entry(
 
 
 def _read_persisted_index_entries(index_path: Path) -> list[dict[str, Any]]:
-    if not index_path.exists() or is_symlink_or_reparse(index_path) or not index_path.is_file():
+    if not index_path.is_file():
         return []
     try:
         payload = json.loads(index_path.read_text(encoding="utf-8"))
@@ -869,12 +917,66 @@ def _read_persisted_index_entries(index_path: Path) -> list[dict[str, Any]]:
         sha = str(item.get("sha256", "")).strip().lower()
         if len(sha) != 64 or not all(ch in "0123456789abcdef" for ch in sha):
             continue
-        if item.get("license_category") not in RENDERABLE_LICENSE_CATEGORIES:
+        if not isinstance(item.get("path"), str):
+            continue
+        try:
+            path = _validate_font_local_path(item.get("path", ""), label="indexed font path")
+            source = item.get("source_dir")
+            if source is not None:
+                if not isinstance(source, str):
+                    continue
+                source = str(_validate_font_local_path(source, label="indexed font source dir"))
+        except (OSError, ValueError):
             continue
         normalized = deepcopy(item)
-        normalized["sha256"] = sha
+        normalized.update(sha256=sha, path=str(path))
+        if source is not None:
+            normalized["source_dir"] = source
+        if normalized.get("provenance") not in ("official_sync", "local_name_indexed"):
+            normalized["provenance"] = "legacy_unverified"
+        normalized.pop("live_verified", None)
         valid.append(normalized)
     return valid
+
+
+_INDEX_THREAD_LOCK = threading.Lock()
+
+
+@contextmanager
+def _font_index_lock(cache_dir: Path):
+    """Serialize index read–merge–replace across threads and processes."""
+    with _INDEX_THREAD_LOCK:
+        lock_path = _font_cache_child(cache_dir, cache_dir / ".index.lock")
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+        with os.fdopen(os.open(lock_path, flags, 0o600), "r+b") as lock:
+            if os.name == "nt":
+                import msvcrt
+
+                msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            # Closing the descriptor releases the lock, including on exception.
+            yield
+
+
+def _font_file_matches(entry: dict[str, Any]) -> bool:
+    path = Path(entry["path"])
+    try:
+        before = path.stat()
+        if not stat.S_ISREG(before.st_mode) or before.st_size > MAX_FONT_BYTES:
+            return False
+        if (entry.get("size"), entry.get("mtime_ns")) == (before.st_size, before.st_mtime_ns):
+            return True
+        digest = sha256_file(path)
+        after = path.stat()
+        return digest == entry["sha256"] and (
+            before.st_size, before.st_mtime_ns, before.st_ctime_ns
+        ) == (after.st_size, after.st_mtime_ns, after.st_ctime_ns)
+    except OSError:
+        return False
 
 
 def _write_persisted_index(
@@ -882,19 +984,27 @@ def _write_persisted_index(
     entries: list[dict[str, Any]],
     *,
     catalog_version: str,
+    source_dir: Path | None = None,
 ) -> list[dict[str, Any]]:
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    index_path = cache_dir / LOCAL_INDEX_FILENAME
-    by_sha: dict[str, dict[str, Any]] = {
-        e["sha256"]: e for e in _read_persisted_index_entries(index_path)
-    }
+    """Replace the persisted index while the caller holds the index lock."""
+    index_path = _font_cache_child(cache_dir, cache_dir / LOCAL_INDEX_FILENAME)
+    by_key: dict[tuple[str, str], dict[str, Any]] = {}
+    new_digests = {entry["sha256"] for entry in entries}
+    for old in _read_persisted_index_entries(index_path):
+        owner = old.get("source_dir", "")
+        if source_dir is not None and old["provenance"] != "official_sync":
+            legacy_in_source = not owner and _is_within(Path(old["path"]), source_dir)
+            if legacy_in_source and old["sha256"] in new_digests:
+                continue
+            if (Path(owner) == source_dir or legacy_in_source) and not _font_file_matches(old):
+                continue
+        by_key[old["sha256"], owner] = old
     for entry in entries:
-        sha = str(entry["sha256"]).lower()
-        by_sha[sha] = deepcopy(entry)
+        by_key[entry["sha256"], entry.get("source_dir", "")] = entry
 
     merged = sorted(
-        by_sha.values(),
-        key=lambda e: (str(e.get("catalog_font_id", "")), str(e.get("sha256", ""))),
+        by_key.values(),
+        key=lambda e: (str(e.get("catalog_font_id", "")), e["sha256"], e["path"]),
     )
     payload = {
         "schema_version": INDEX_SCHEMA_VERSION,
@@ -902,14 +1012,12 @@ def _write_persisted_index(
         "updated_at": _utc_now_iso(),
         "entries": merged,
     }
-    tmp_path = index_path.with_name(
+    tmp_path = _font_cache_child(cache_dir, index_path.with_name(
         f"{index_path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
-    )
+    ))
     try:
-        tmp_path.write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True),
-            encoding="utf-8",
-        )
+        with tmp_path.open("x", encoding="utf-8") as stream:
+            json.dump(payload, stream, ensure_ascii=False, indent=2, sort_keys=True)
         tmp_path.replace(index_path)
     except Exception:
         try:
@@ -921,21 +1029,52 @@ def _write_persisted_index(
 
 
 class LocalFontIndex:
-    """In-memory view of persisted `local_font_index.json` + optional extra corpus dirs."""
+    """Verified snapshot of the local index and optional extra corpus directories."""
 
-    def __init__(self, entries: list[dict[str, Any]] | None = None) -> None:
+    def __init__(
+        self, entries: list[dict[str, Any]] | None = None, *, catalog: FontCatalog | None = None
+    ) -> None:
         by_sha: dict[str, dict[str, Any]] = {}
+        self._catalog_version = catalog.catalog_version if catalog else None
+        self._records: list[dict[str, Any]] = []
         for item in entries or []:
-            sha = str(item.get("sha256", "")).strip().lower()
-            if not sha:
+            entry = deepcopy(item)
+            entry.setdefault("provenance", "legacy_unverified")
+            try:
+                entry["path"] = str(_validate_font_local_path(entry.get("path", ""), label="indexed font path"))
+            except (OSError, ValueError):
                 continue
-            by_sha[sha] = deepcopy(item)
-        self.entries: list[dict[str, Any]] = sorted(
+            entry["live_verified"] = _font_file_matches(entry)
+            if catalog is not None:
+                current = catalog.get_font(entry.get("catalog_font_id", ""))
+                for field in (
+                    "display_name", "scripts", "style", "license_category", "license_spdx",
+                    "commercial_use", "redistribution_allowed", "embedding_allowed",
+                    "modification_allowed", "attribution_required", "reserved_font_name",
+                    "source_url", "notes",
+                ):
+                    entry[field] = current.get(field) if current is not None else None
+            self._records.append(entry)
+            sha = entry["sha256"]
+            existing = by_sha.get(sha)
+            if existing is None or (
+                entry["provenance"] == "official_sync", entry["live_verified"]
+            ) > (existing["provenance"] == "official_sync", existing["live_verified"]):
+                by_sha[sha] = entry
+        self._entries = sorted(
             by_sha.values(),
-            key=lambda e: (str(e.get("catalog_font_id", "")), str(e.get("sha256", ""))),
+            key=lambda e: (str(e.get("catalog_font_id", "")), e["sha256"]),
         )
-        self._by_sha256: dict[str, dict[str, Any]] = {e["sha256"]: e for e in self.entries}
+        self._by_sha256 = by_sha
         self._cmap_cache: dict[str, frozenset[int]] = {}
+
+    @property
+    def entries(self) -> list[dict[str, Any]]:
+        return deepcopy(self._entries)
+
+    @property
+    def indexed_records_count(self) -> int:
+        return len(self._records)
 
     @classmethod
     def load(
@@ -944,49 +1083,37 @@ class LocalFontIndex:
         extra_corpus_dirs: list[Path] | None = None,
         catalog: FontCatalog | None = None,
     ) -> LocalFontIndex:
-        resolved_cache_dir = Path(cache_dir) if cache_dir is not None else default_font_db_dir()
+        resolved_cache_dir = _resolve_font_db_dir(cache_dir)
         active_catalog = catalog or FontCatalog.load_builtin()
 
-        merged_by_sha: dict[str, dict[str, Any]] = {}
-        for entry in _read_persisted_index_entries(resolved_cache_dir / LOCAL_INDEX_FILENAME):
-            merged_by_sha[entry["sha256"]] = entry
+        index_path = _font_cache_child(resolved_cache_dir, resolved_cache_dir / LOCAL_INDEX_FILENAME)
+        entries = _read_persisted_index_entries(index_path)
 
         for corpus_dir in extra_corpus_dirs or []:
-            corpus_path = Path(corpus_dir)
-            if not corpus_path.exists() or is_symlink_or_reparse(corpus_path) or not corpus_path.is_dir():
-                continue
             scan_res = index_local_font_dir(
-                corpus_path,
+                corpus_dir,
                 cache_dir=resolved_cache_dir,
                 catalog=active_catalog,
                 persist=False,
             )
-            for entry in scan_res.get("entries") or []:
-                sha = str(entry["sha256"]).lower()
-                existing = merged_by_sha.get(sha)
-                if existing is None:
-                    merged_by_sha[sha] = entry
-                else:
-                    existing_path = Path(str(existing.get("path", "")))
-                    if not existing_path.is_file():
-                        merged_by_sha[sha] = entry
+            entries.extend(scan_res["entries"])
 
-        return cls(list(merged_by_sha.values()))
+        return cls(entries, catalog=active_catalog)
 
     def fingerprint(self) -> str | None:
-        if not self.entries:
+        if not self._records:
             return None
         canonical = [
             (
-                str(e.get("sha256", "")),
+                e["sha256"],
+                e["provenance"],
                 str(e.get("catalog_font_id", "")),
-                str(e.get("license_category", "")),
-                str(e.get("license_spdx", "")),
-                str(e.get("path", "")),
+                e["live_verified"],
+                e["path"],
             )
-            for e in sorted(self.entries, key=lambda item: str(item.get("sha256", "")))
+            for e in self._records
         ]
-        blob = json.dumps(canonical, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        blob = json.dumps([self._catalog_version, sorted(canonical)], ensure_ascii=False)
         return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
 
     def lookup_sha256(self, content_id: str) -> dict[str, Any] | None:
@@ -999,22 +1126,15 @@ class LocalFontIndex:
         return deepcopy(hit) if hit is not None else None
 
     def renderable_fonts(self, script: str | None = None) -> list[dict[str, Any]]:
-        results: list[dict[str, Any]] = []
-        for entry in self.entries:
+        results: dict[str, dict[str, Any]] = {}
+        for entry in (*self._entries, *self._records):
             if entry.get("license_category") not in RENDERABLE_LICENSE_CATEGORIES:
                 continue
             if not _scripts_match(entry.get("scripts") or [], script):
                 continue
-            raw_path = str(entry.get("path", "")).strip()
-            if not raw_path:
-                continue
-            font_path = Path(raw_path)
-            if font_path.suffix.lower() not in RENDERABLE_FONT_SUFFIXES:
-                continue
-            if is_symlink_or_reparse(font_path) or not font_path.is_file():
-                continue
-            results.append(deepcopy(entry))
-        return results
+            if entry["live_verified"] and Path(entry["path"]).suffix.lower() in RENDERABLE_FONT_SUFFIXES:
+                results.setdefault(entry["sha256"], entry)
+        return deepcopy(list(results.values()))
 
     def codepoints_for(self, path: str) -> frozenset[int]:
         key = str(path)
@@ -1078,9 +1198,9 @@ def index_local_font_dir(
     catalog: FontCatalog | None = None,
     persist: bool = True,
 ) -> dict[str, Any]:
-    """Scan `source_dir` for `.ttf/.otf` files and index verified free-commercial fonts."""
-    src_path = Path(source_dir)
-    resolved_cache_dir = Path(cache_dir) if cache_dir is not None else default_font_db_dir()
+    """Index local TTF/OTF files by catalog name for candidate comparison."""
+    src_path = _validate_font_local_path(source_dir, label="font source dir")
+    resolved_cache_dir = _resolve_font_db_dir(cache_dir)
     active_catalog = catalog or FontCatalog.load_builtin()
 
     scanned_files = 0
@@ -1092,6 +1212,12 @@ def index_local_font_dir(
 
     for font_path in _iter_safe_font_files(src_path):
         scanned_files += 1
+        try:
+            font_path = _validate_font_local_path(font_path, label="local font")
+            before = font_path.stat()
+        except (OSError, ValueError):
+            parse_failed_count += 1
+            continue
         meta = read_font_name_summary(font_path)
         if meta.get("failed") or not meta.get("summary"):
             parse_failed_count += 1
@@ -1113,18 +1239,27 @@ def index_local_font_dir(
 
         try:
             digest = sha256_file(font_path)
+            cmap_count = len(_read_cmap_codepoints(font_path))
+            after = font_path.stat()
         except OSError:
             parse_failed_count += 1
             continue
+        if (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
+            after.st_size, after.st_mtime_ns, after.st_ctime_ns
+        ):
+            parse_failed_count += 1
+            continue
 
-        cmap_count = len(_read_cmap_codepoints(font_path))
         entry = _build_index_entry(
             font_path=font_path,
             sha256_hex=digest,
             catalog_entry=match["entry"],
             summary=meta["summary"],
             cmap_count=cmap_count,
+            file_stat=after,
+            provenance="local_name_indexed",
         )
+        entry["source_dir"] = str(src_path)
         entries_by_sha[digest] = entry
 
     indexed_entries = sorted(
@@ -1133,11 +1268,14 @@ def index_local_font_dir(
     )
 
     if persist:
-        merged = _write_persisted_index(
-            resolved_cache_dir,
-            indexed_entries,
-            catalog_version=active_catalog.catalog_version,
-        )
+        with _font_index_lock(resolved_cache_dir):
+            indexed_entries = [entry for entry in indexed_entries if _font_file_matches(entry)]
+            merged = _write_persisted_index(
+                resolved_cache_dir,
+                indexed_entries,
+                catalog_version=active_catalog.catalog_version,
+                source_dir=src_path,
+            )
         total_index_entries = len(merged)
     else:
         total_index_entries = len(indexed_entries)
@@ -1161,53 +1299,9 @@ def index_local_font_dir(
 # ---------------------------------------------------------------------------
 
 
-class _HTTPSOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
-    max_redirections = MAX_SYNC_REDIRECTS
-
-    def redirect_request(self, req: Any, fp: Any, code: int, msg: Any, headers: Any, newurl: str) -> Any:
-        resolved = urllib.parse.urljoin(req.full_url, newurl)
-        parsed = urllib.parse.urlparse(resolved)
-        if (
-            parsed.scheme.lower() != "https"
-            or not parsed.hostname
-            or parsed.username is not None
-            or parsed.password is not None
-        ):
-            raise urllib.error.URLError(
-                f"Blocked redirect to non-HTTPS or unsafe URL: {resolved}"
-            )
-        return super().redirect_request(req, fp, code, msg, headers, resolved)
-
-
-def _default_https_opener(url: str, timeout: float) -> Any:
-    parsed = urllib.parse.urlparse(url)
-    if (
-        not url.startswith("https://")
-        or parsed.scheme.lower() != "https"
-        or not parsed.hostname
-        or parsed.username is not None
-        or parsed.password is not None
-    ):
-        raise ValueError(f"Refusing non-HTTPS or unsafe sync URL: {url}")
-
-    director = urllib.request.OpenerDirector()
-    director.add_handler(urllib.request.ProxyHandler())
-    director.add_handler(urllib.request.HTTPSHandler(context=ssl.create_default_context()))
-    director.add_handler(_HTTPSOnlyRedirectHandler())
-    director.add_handler(urllib.request.HTTPErrorProcessor())
-    director.add_handler(urllib.request.HTTPDefaultErrorHandler())
-    director.add_handler(urllib.request.UnknownHandler())
-    request = urllib.request.Request(
-        url,
-        headers={"User-Agent": f"rights-precheck/{__version__}"},
-    )
-    return director.open(request, timeout=timeout)
-
-
 def _is_trusted_sync_url(
     url: str,
     *,
-    catalog: FontCatalog,
     builtin_urls: frozenset[str],
 ) -> tuple[bool, str | None]:
     if not isinstance(url, str) or not url or any(ch.isspace() or ord(ch) < 32 for ch in url):
@@ -1219,8 +1313,8 @@ def _is_trusted_sync_url(
         return False, f"invalid HTTPS URL host: {url}"
     if parsed.username is not None or parsed.password is not None:
         return False, f"sync URL must not embed credentials: {url}"
-    if url not in builtin_urls or url not in catalog.allowed_sync_urls:
-        return False, f"sync URL is not present in built-in catalog sync_sources: {url}"
+    if url not in builtin_urls:
+        return False, f"sync URL is not present in the requested font's built-in sync_sources: {url}"
     return True, None
 
 
@@ -1234,7 +1328,7 @@ def _sanitize_font_filename(raw_name: str, *, fallback_stem: str) -> str | None:
     if suffix not in RENDERABLE_FONT_SUFFIXES:
         return None
     stem = Path(base).stem.strip(" .")
-    if not stem or stem.lower() in _WIN_RESERVED_STEMS:
+    if not stem or stem.split(".", 1)[0].rstrip().lower() in _WIN_RESERVED_STEMS:
         stem = fallback_stem
     return f"{stem}{suffix}"
 
@@ -1285,7 +1379,7 @@ def _download_bounded_stream(
     stream = opener(url, timeout_seconds)
     total = 0
     try:
-        with dest_file.open("wb") as out:
+        with dest_file.open("xb") as out:
             while True:
                 chunk = stream.read(_DOWNLOAD_CHUNK_BYTES)
                 if not chunk:
@@ -1306,63 +1400,151 @@ def _download_bounded_stream(
     return total
 
 
-def _verify_and_install_synced_font(
-    *,
-    staging_file: Path,
-    dest_dir: Path,
-    safe_filename: str,
-    target_entry: dict[str, Any],
-    catalog: FontCatalog,
-) -> tuple[dict[str, Any] | None, str | None]:
-    meta = read_font_name_summary(staging_file)
+class _FontSyncError(ValueError):
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+def _verify_staged_font(
+    path: Path, target_entry: dict[str, Any], catalog: FontCatalog,
+) -> dict[str, Any]:
+    meta = read_font_name_summary(path)
     if meta.get("failed") or not meta.get("summary"):
-        return None, f"SFNT metadata verification failed: {meta.get('failure_reason') or 'empty name table'}"
+        reason = meta.get("failure_reason") or "empty name table"
+        raise _FontSyncError("verification_failed", f"{path.name}: {reason}")
 
     match = catalog.match_metadata(meta["summary"])
-    if match is not None:
-        is_exact_target = bool(target_entry.get("exact_only")) and (
-            match.get("font_id") == target_entry["font_id"]
+    font_id = target_entry["font_id"]
+    if match is None or match.get("font_id") != font_id or match.get("commercial_foundry_hit"):
+        matched = match.get("id") if match else None
+        raise _FontSyncError(
+            "verification_failed", f"{path.name}: expected font_id {font_id!r}, matched {matched!r}",
         )
-        if match.get("commercial_foundry_hit") and not is_exact_target:
-            return (
-                None,
-                f"extracted font matched commercial risk foundry ({match.get('id')}); rejected",
-            )
-        if match.get("catalog_type") == "conditional_free_commercial":
-            return (
-                None,
-                f"extracted font matched conditional_free_commercial ({match.get('font_id')}); rejected",
-            )
 
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    resolved_dest_dir = dest_dir.resolve()
-    dest_path = (dest_dir / safe_filename).resolve()
-    if not _is_within(dest_path, resolved_dest_dir) or dest_path.parent != resolved_dest_dir:
-        return None, f"destination path escaped font directory: {safe_filename!r}"
-
-    tmp_dest = dest_path.with_name(
-        f"{dest_path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
-    )
-    try:
-        shutil.copy2(staging_file, tmp_dest)
-        tmp_dest.replace(dest_path)
-    except Exception as exc:
-        try:
-            tmp_dest.unlink(missing_ok=True)
-        except OSError:
-            pass
-        return None, f"failed to install synced font: {exc}"
-
-    digest = sha256_file(dest_path)
-    cmap_count = len(_read_cmap_codepoints(dest_path))
-    index_entry = _build_index_entry(
-        font_path=dest_path,
-        sha256_hex=digest,
+    return _build_index_entry(
+        font_path=path,
+        sha256_hex=sha256_file(path),
         catalog_entry=target_entry,
         summary=meta["summary"],
-        cmap_count=cmap_count,
+        cmap_count=len(_read_cmap_codepoints(path)),
+        file_stat=path.stat(),
+        provenance="official_sync",
     )
-    return index_entry, None
+
+
+def _stage_zip_fonts(
+    payload: Path, stage_dir: Path, include_globs: list[str], font_id: str,
+) -> list[Path]:
+    try:
+        archive = zipfile.ZipFile(payload)
+    except (zipfile.BadZipFile, OSError) as exc:
+        raise _FontSyncError("invalid_zip", str(exc)) from exc
+
+    with archive:
+        members = archive.infolist()
+        declared_total = 0
+        for member in members:
+            violation = _validate_zip_member_safety(member)
+            if violation:
+                raise _FontSyncError("unsafe_zip_archive", violation)
+            if member.is_dir():
+                continue
+            if member.file_size > MAX_EXTRACTED_FILE_BYTES:
+                raise _FontSyncError(
+                    "unsafe_zip_archive", f"zip member {member.filename!r} exceeds single-file limit",
+                )
+            declared_total += member.file_size
+            if declared_total > MAX_TOTAL_EXTRACTED_BYTES:
+                raise _FontSyncError("unsafe_zip_archive", "zip archive exceeds total extracted limit")
+
+        staged: list[Path] = []
+        used_names: set[str] = set()
+        total_read = 0
+        for member_idx, member in enumerate(members):
+            posix_name = member.filename.replace("\\", "/")
+            path = PurePosixPath(posix_name)
+            if (
+                member.is_dir()
+                or "__MACOSX" in path.parts
+                or path.name.startswith("._")
+                or path.suffix.lower() not in RENDERABLE_FONT_SUFFIXES
+                or not _matches_include_globs(posix_name, include_globs)
+            ):
+                continue
+            name = _sanitize_font_filename(posix_name, fallback_stem=f"{font_id}_{member_idx}")
+            if not name:
+                raise _FontSyncError("invalid_filename", f"Invalid font filename: {posix_name!r}")
+            while name.lower() in used_names:
+                parsed_name = Path(name)
+                name = f"{parsed_name.stem}_{member_idx}{parsed_name.suffix}"
+            used_names.add(name.lower())
+            destination = stage_dir / name
+            member_read = 0
+            try:
+                with archive.open(member) as source, destination.open("xb") as out:
+                    while chunk := source.read(_DOWNLOAD_CHUNK_BYTES):
+                        member_read += len(chunk)
+                        total_read += len(chunk)
+                        if member_read > MAX_EXTRACTED_FILE_BYTES:
+                            raise ValueError("exceeded single-file extraction limit")
+                        if total_read > MAX_TOTAL_EXTRACTED_BYTES:
+                            raise ValueError("exceeded total extraction limit")
+                        out.write(chunk)
+            except Exception as exc:
+                raise _FontSyncError("extract_failed", f"{member.filename!r}: {exc}") from exc
+            staged.append(destination)
+    if not staged:
+        raise _FontSyncError("no_matching_fonts", f"No fonts matched include_globs {include_globs}")
+    return staged
+
+
+def _publish_synced_fonts(
+    cache_dir: Path, font_dir: Path, entries: list[dict[str, Any]], catalog_version: str
+) -> set[str]:
+    """Publish validated files and commit the index last."""
+    with _font_index_lock(cache_dir):
+        font_dir = _font_cache_child(cache_dir, font_dir)
+        created_dirs: list[Path] = []
+        created_files: list[Path] = []
+        published: dict[str, dict[str, Any]] = {}
+        try:
+            for directory in (font_dir.parent, font_dir):
+                if not directory.is_dir():
+                    directory.mkdir()
+                    created_dirs.append(directory)
+            for entry in entries:
+                digest = entry["sha256"]
+                if digest in published:
+                    continue
+                staged = Path(entry["path"])
+                name = staged.name
+                destination = _font_cache_child(cache_dir, font_dir / name)
+                if destination.exists() and sha256_file(destination) != digest:
+                    destination = _font_cache_child(
+                        cache_dir, font_dir / f"{staged.stem}_{digest}{staged.suffix}"
+                    )
+                if destination.exists():
+                    if sha256_file(destination) != digest:
+                        raise ValueError(f"Conflicting font cache file: {destination}")
+                else:
+                    staged.replace(destination)
+                    created_files.append(destination)
+                file_stat = destination.stat()
+                published[digest] = {
+                    **entry,
+                    "path": str(destination),
+                    "size": file_stat.st_size,
+                    "mtime_ns": file_stat.st_mtime_ns,
+                }
+            _write_persisted_index(cache_dir, list(published.values()), catalog_version=catalog_version)
+        except Exception:
+            for path in reversed(created_files):
+                path.unlink()
+            for path in reversed(created_dirs):
+                path.rmdir()
+            raise
+        return set(published)
 
 
 def _select_sync_targets(
@@ -1376,10 +1558,12 @@ def _select_sync_targets(
     errors: list[dict[str, Any]] = []
 
     if families is not None:
+        seen: set[str] = set()
         for raw_fid in families:
-            fid = str(raw_fid).strip()
-            if not fid:
+            fid = str(raw_fid).strip().lower()
+            if not fid or fid in seen:
                 continue
+            seen.add(fid)
             requested.append(fid)
             entry = catalog.get_font(fid)
             if entry is None:
@@ -1438,21 +1622,24 @@ def sync_free_fonts(
     timeout_seconds: float = 60.0,
 ) -> dict[str, Any]:
     """Download, safely extract, verify, and index whitelisted official free-commercial fonts."""
-    active_catalog = catalog or FontCatalog.load_builtin()
-    builtin_urls = FontCatalog.load_builtin().allowed_sync_urls
-    resolved_cache_dir = Path(cache_dir) if cache_dir is not None else default_font_db_dir()
-    active_opener = opener if opener is not None else _default_https_opener
+    builtin_catalog = FontCatalog.load_builtin()
+    active_catalog = catalog or builtin_catalog
+    resolved_cache_dir = _resolve_font_db_dir(cache_dir)
+    if opener is None:
+        from .font_sync_http import open_https_font_source
+
+        opener = open_https_font_source
 
     targets, requested_fonts, errors = _select_sync_targets(
         active_catalog, profile=profile, families=families
     )
     synced_fonts: list[str] = []
     skipped_no_sync_source: list[str] = []
-    newly_indexed_entries: list[dict[str, Any]] = []
+    committed_digests: set[str] = set()
 
     for entry in targets:
         fid = str(entry["font_id"])
-        if not _SAFE_FONT_ID_RE.match(fid):
+        if not _SAFE_FONT_ID_RE.fullmatch(fid) or fid in _WIN_RESERVED_STEMS:
             errors.append(
                 {
                     "font_id": fid,
@@ -1479,266 +1666,78 @@ def sync_free_fonts(
             skipped_no_sync_source.append(fid)
             continue
 
-        font_indexed_count = 0
+        font_committed = False
         font_dir = resolved_cache_dir / "fonts" / fid
+        official = builtin_catalog.get_font(fid) or {}
+        official_sources = {
+            str(source.get("url", "")).strip(): source
+            for source in official.get("sync_sources") or []
+        }
 
-        for src in sync_sources:
-            url = str(src.get("url", "")).strip()
-            archive = str(src.get("archive", "none")).strip().lower()
-            include_globs = [str(g) for g in (src.get("include_globs") or [])]
+        for source in sync_sources:
+            url = str(source.get("url", "")).strip()
+            archive = str(source.get("archive", "none")).strip().lower()
+            include_globs = [str(g) for g in source.get("include_globs") or []]
+            try:
+                ok_url, reason = _is_trusted_sync_url(url, builtin_urls=frozenset(official_sources))
+                if not ok_url:
+                    raise _FontSyncError("untrusted_url", reason or "untrusted URL")
+                if archive not in {"zip", "none"}:
+                    raise _FontSyncError("unsupported_archive", f"Unsupported archive format: {archive!r}")
 
-            ok_url, url_reason = _is_trusted_sync_url(
-                url, catalog=active_catalog, builtin_urls=builtin_urls
-            )
-            if not ok_url:
-                errors.append(
-                    {
-                        "font_id": fid,
-                        "url": url,
-                        "error": "untrusted_url",
-                        "message": url_reason or "untrusted URL",
-                    }
-                )
-                continue
-
-            if archive not in {"zip", "none"}:
-                errors.append(
-                    {
-                        "font_id": fid,
-                        "url": url,
-                        "error": "unsupported_archive",
-                        "message": f"Unsupported archive format: {archive!r}",
-                    }
-                )
-                continue
-
-            resolved_cache_dir.mkdir(parents=True, exist_ok=True)
-            with tempfile.TemporaryDirectory(prefix="rights_precheck_sync_") as tmp_dir_str:
-                tmp_dir = Path(tmp_dir_str)
-                download_path = tmp_dir / "payload.bin"
-                max_dl = MAX_ARCHIVE_BYTES if archive == "zip" else min(MAX_ARCHIVE_BYTES, MAX_EXTRACTED_FILE_BYTES)
-                try:
-                    _download_bounded_stream(
-                        active_opener,
-                        url,
-                        timeout_seconds,
-                        download_path,
-                        max_bytes=max_dl,
-                    )
-                except Exception as exc:
-                    errors.append(
-                        {
-                            "font_id": fid,
-                            "url": url,
-                            "error": "download_failed",
-                            "message": str(exc),
-                        }
-                    )
-                    continue
-
-                if archive == "none":
-                    raw_name = PurePosixPath(urllib.parse.urlparse(url).path).name
-                    safe_name = _sanitize_font_filename(raw_name, fallback_stem=fid)
-                    if not safe_name:
-                        errors.append(
-                            {
-                                "font_id": fid,
-                                "url": url,
-                                "error": "invalid_filename",
-                                "message": f"Direct sync URL does not end with .ttf/.otf: {url}",
-                            }
+                staging_root = _font_cache_child(resolved_cache_dir, resolved_cache_dir / ".staging")
+                staging_root.mkdir(parents=True, exist_ok=True)
+                with tempfile.TemporaryDirectory(dir=staging_root) as staging:
+                    stage_dir = Path(staging)
+                    payload = stage_dir / "payload.bin"
+                    max_download = MAX_ARCHIVE_BYTES
+                    if archive == "none":
+                        max_download = min(max_download, MAX_EXTRACTED_FILE_BYTES)
+                    try:
+                        _download_bounded_stream(
+                            opener, url, timeout_seconds, payload, max_bytes=max_download,
                         )
-                        continue
-                    staged = tmp_dir / safe_name
-                    download_path.replace(staged)
-                    idx_entry, verify_err = _verify_and_install_synced_font(
-                        staging_file=staged,
-                        dest_dir=font_dir,
-                        safe_filename=safe_name,
-                        target_entry=entry,
-                        catalog=active_catalog,
-                    )
-                    if verify_err or idx_entry is None:
-                        errors.append(
-                            {
-                                "font_id": fid,
-                                "url": url,
-                                "error": "verification_failed",
-                                "message": verify_err or "verification failed",
-                            }
-                        )
+                    except Exception as exc:
+                        raise _FontSyncError("download_failed", str(exc)) from exc
+
+                    pins = [
+                        item["sha256"] for item in (official_sources[url], source) if "sha256" in item
+                    ]
+                    if pins:
+                        actual_digest = sha256_file(payload)
+                        if any(actual_digest != str(pin).lower() for pin in pins):
+                            raise _FontSyncError("digest_mismatch", "Downloaded SHA-256 did not match its pin")
+
+                    if archive == "zip":
+                        staged = _stage_zip_fonts(payload, stage_dir, include_globs, fid)
                     else:
-                        newly_indexed_entries.append(idx_entry)
-                        font_indexed_count += 1
-                    continue
+                        raw_name = PurePosixPath(urllib.parse.urlparse(url).path).name
+                        name = _sanitize_font_filename(raw_name, fallback_stem=fid)
+                        if not name:
+                            raise _FontSyncError("invalid_filename", "Direct font URL must end in .ttf/.otf")
+                        staged = [payload.rename(stage_dir / name)]
 
-                # archive == "zip"
-                try:
-                    zf_ctx = zipfile.ZipFile(download_path, "r")
-                except (zipfile.BadZipFile, OSError) as exc:
-                    errors.append(
-                        {
-                            "font_id": fid,
-                            "url": url,
-                            "error": "invalid_zip",
-                            "message": str(exc),
-                        }
-                    )
-                    continue
+                    verified = [_verify_staged_font(path, entry, active_catalog) for path in staged]
+                    committed_digests.update(_publish_synced_fonts(
+                        resolved_cache_dir, font_dir, verified, active_catalog.catalog_version,
+                    ))
+                    font_committed = True
+            except (OSError, ValueError) as exc:
+                errors.append({
+                    "font_id": fid, "url": url,
+                    "error": exc.code if isinstance(exc, _FontSyncError) else "sync_failed",
+                    "message": str(exc),
+                })
 
-                with zf_ctx as zf:
-                    members = zf.infolist()
-                    # Gate 1: validate EVERY ZipInfo member BEFORE extracting anything
-                    security_violation: str | None = None
-                    declared_total = 0
-                    for info in members:
-                        violation = _validate_zip_member_safety(info)
-                        if violation is not None:
-                            security_violation = violation
-                            break
-                        if not info.is_dir():
-                            if info.file_size > MAX_EXTRACTED_FILE_BYTES:
-                                security_violation = (
-                                    f"zip member {info.filename!r} exceeds single-file limit "
-                                    f"({info.file_size} > {MAX_EXTRACTED_FILE_BYTES})"
-                                )
-                                break
-                            declared_total += info.file_size
-                            if declared_total > MAX_TOTAL_EXTRACTED_BYTES:
-                                security_violation = (
-                                    f"zip archive exceeds total extracted limit "
-                                    f"({MAX_TOTAL_EXTRACTED_BYTES} bytes)"
-                                )
-                                break
-
-                    if security_violation is not None:
-                        errors.append(
-                            {
-                                "font_id": fid,
-                                "url": url,
-                                "error": "unsafe_zip_archive",
-                                "message": security_violation,
-                            }
-                        )
-                        continue
-
-                    # Gate 2: stream-extract only matching .ttf/.otf members with runtime byte bounds
-                    total_extracted = 0
-                    used_filenames: set[str] = set()
-                    matched_members = 0
-                    had_extract_error = False
-                    for member_idx, info in enumerate(members):
-                        if info.is_dir():
-                            continue
-                        norm_posix = info.filename.replace("\\", "/")
-                        parts = PurePosixPath(norm_posix).parts
-                        if "__MACOSX" in parts or (parts and parts[-1].startswith("._")):
-                            continue
-                        if Path(norm_posix).suffix.lower() not in RENDERABLE_FONT_SUFFIXES:
-                            continue
-                        if not _matches_include_globs(norm_posix, include_globs):
-                            continue
-                        matched_members += 1
-
-                        safe_name = _sanitize_font_filename(
-                            norm_posix, fallback_stem=f"{fid}_{member_idx}"
-                        )
-                        if not safe_name:
-                            continue
-                        if safe_name.lower() in used_filenames:
-                            stem = Path(safe_name).stem
-                            ext = Path(safe_name).suffix
-                            safe_name = f"{stem}_{member_idx}{ext}"
-                        used_filenames.add(safe_name.lower())
-
-                        staged = tmp_dir / f"staged_{member_idx}_{safe_name}"
-                        member_read = 0
-                        size_error: str | None = None
-                        try:
-                            with zf.open(info, "r") as zsrc, staged.open("wb") as zout:
-                                while True:
-                                    buf = zsrc.read(_DOWNLOAD_CHUNK_BYTES)
-                                    if not buf:
-                                        break
-                                    member_read += len(buf)
-                                    total_extracted += len(buf)
-                                    if member_read > MAX_EXTRACTED_FILE_BYTES:
-                                        size_error = (
-                                            f"extracted member {info.filename!r} exceeded "
-                                            f"{MAX_EXTRACTED_FILE_BYTES} bytes"
-                                        )
-                                        break
-                                    if total_extracted > MAX_TOTAL_EXTRACTED_BYTES:
-                                        size_error = (
-                                            f"total extracted size exceeded "
-                                            f"{MAX_TOTAL_EXTRACTED_BYTES} bytes"
-                                        )
-                                        break
-                                    zout.write(buf)
-                        except Exception as exc:
-                            size_error = f"failed extracting {info.filename!r}: {exc}"
-
-                        if size_error is not None:
-                            had_extract_error = True
-                            errors.append(
-                                {
-                                    "font_id": fid,
-                                    "url": url,
-                                    "error": "extract_failed",
-                                    "message": size_error,
-                                }
-                            )
-                            break
-
-                        idx_entry, verify_err = _verify_and_install_synced_font(
-                            staging_file=staged,
-                            dest_dir=font_dir,
-                            safe_filename=safe_name,
-                            target_entry=entry,
-                            catalog=active_catalog,
-                        )
-                        if verify_err or idx_entry is None:
-                            errors.append(
-                                {
-                                    "font_id": fid,
-                                    "url": url,
-                                    "member": info.filename,
-                                    "error": "verification_failed",
-                                    "message": verify_err or "verification failed",
-                                }
-                            )
-                        else:
-                            newly_indexed_entries.append(idx_entry)
-                            font_indexed_count += 1
-
-                    if matched_members == 0 and not had_extract_error:
-                        errors.append(
-                            {
-                                "font_id": fid,
-                                "url": url,
-                                "error": "no_matching_fonts",
-                                "message": (
-                                    f"No .ttf/.otf members matched include_globs {include_globs}"
-                                ),
-                            }
-                        )
-
-        if font_indexed_count > 0:
+        if font_committed:
             synced_fonts.append(fid)
-
-    if newly_indexed_entries:
-        _write_persisted_index(
-            resolved_cache_dir,
-            newly_indexed_entries,
-            catalog_version=active_catalog.catalog_version,
-        )
 
     return {
         "cache_dir": str(resolved_cache_dir),
         "profile": profile,
         "requested_fonts": requested_fonts,
         "synced_fonts": synced_fonts,
-        "indexed_files": len(newly_indexed_entries),
+        "indexed_files": len(committed_digests),
         "skipped_no_sync_source": skipped_no_sync_source,
         "errors": errors,
     }
@@ -1756,7 +1755,7 @@ def get_font_db_status(
 ) -> dict[str, Any]:
     """Return structured status summary of built-in catalog and local font DB cache."""
     active_catalog = catalog or FontCatalog.load_builtin()
-    resolved_cache_dir = Path(cache_dir) if cache_dir is not None else default_font_db_dir()
+    resolved_cache_dir = _resolve_font_db_dir(cache_dir)
     index = LocalFontIndex.load(cache_dir=resolved_cache_dir, catalog=active_catalog)
 
     by_category: dict[str, int] = {
@@ -1768,9 +1767,10 @@ def get_font_db_status(
         cat = str(font.get("license_category", "unknown"))
         by_category[cat] = by_category.get(cat, 0) + 1
 
+    renderable = index.renderable_fonts()
     synced_font_ids = {
         str(e.get("catalog_font_id", ""))
-        for e in index.entries
+        for e in renderable
         if str(e.get("catalog_font_id", "")).strip()
     }
 
@@ -1819,7 +1819,9 @@ def get_font_db_status(
         "catalog_total": len(active_catalog.fonts),
         "by_category": by_category,
         "synced_font_ids_count": len(synced_font_ids),
-        "synced_files_count": len(index.entries),
+        "synced_files_count": len(renderable),
+        "live_renderable_files_count": len(renderable),
+        "indexed_records_count": index.indexed_records_count,
         "renderable_zh_count": len(index.renderable_fonts(script="zh")),
         "renderable_latin_count": len(index.renderable_fonts(script="latin")),
         "local_index_fingerprint": index.fingerprint(),

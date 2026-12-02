@@ -777,7 +777,6 @@ def _find_three_distinct_ttf_fonts() -> tuple[list[Path], str]:
 def _make_mock_index_entry(
     *,
     font_path: Path,
-    sha_seed: str,
     font_id: str,
     display_name: str,
     subfamily: str = "Regular",
@@ -786,11 +785,10 @@ def _make_mock_index_entry(
     license_spdx: str = "OFL-1.1",
     attribution_required: bool = False,
 ) -> dict[str, Any]:
-    import hashlib
+    from rights_precheck.inventory import sha256_file
 
-    sha = hashlib.sha256(f"{sha_seed}:{font_path}".encode("utf-8")).hexdigest()
     return {
-        "sha256": sha,
+        "sha256": sha256_file(font_path),
         "path": str(font_path.resolve()),
         "catalog_font_id": font_id,
         "display_name": display_name,
@@ -844,7 +842,7 @@ def test_det_only_subfragment_contained_in_recognized_headline_skipped() -> None
     assert failed_regions[0].bbox[1] >= 480.0
 
 
-def test_coarse_to_fine_matcher_distinguishes_distinct_fonts() -> None:
+def test_coarse_to_fine_matcher_distinguishes_distinct_fonts(tmp_path: Path) -> None:
     from rights_precheck.detectors.screen_font_inspect import (
         LocalFreeFontGlyphMatcher,
         normalize_to_square,
@@ -873,18 +871,20 @@ def test_coarse_to_fine_matcher_distinguishes_distinct_fonts() -> None:
     assert max(int(ys.max() - ys.min() + 1), int(xs.max() - xs.min() + 1)) == 60
 
     # Register 3 distinct catalog_font_ids (plus a duplicate weight entry for font_a to verify margin dedup!)
+    font_a_duplicate = tmp_path / "duplicate-weight.ttf"
+    font_a_duplicate.write_bytes(font_a.read_bytes() + b"duplicate fixture")
     entries = [
         _make_mock_index_entry(
-            font_path=font_a, sha_seed="a_reg", font_id="font_a", display_name="Mock Font A", subfamily="Regular", scripts=scripts
+            font_path=font_a, font_id="font_a", display_name="Mock Font A", subfamily="Regular", scripts=scripts
         ),
         _make_mock_index_entry(
-            font_path=font_a, sha_seed="a_bold_dup", font_id="font_a", display_name="Mock Font A", subfamily="Bold", scripts=scripts
+            font_path=font_a_duplicate, font_id="font_a", display_name="Mock Font A", subfamily="Bold", scripts=scripts
         ),
         _make_mock_index_entry(
-            font_path=font_b, sha_seed="b_reg", font_id="font_b", display_name="Mock Font B", subfamily="Regular", scripts=scripts
+            font_path=font_b, font_id="font_b", display_name="Mock Font B", subfamily="Regular", scripts=scripts
         ),
         _make_mock_index_entry(
-            font_path=font_c, sha_seed="c_reg", font_id="font_c", display_name="Mock Font C", subfamily="Regular", scripts=scripts
+            font_path=font_c, font_id="font_c", display_name="Mock Font C", subfamily="Regular", scripts=scripts
         ),
     ]
     local_index = LocalFontIndex(entries)
@@ -1200,7 +1200,7 @@ def test_screen_font_detector_saves_crops_and_reuses_video_timeline(tmp_path: Pa
     )
     detector = ScreenFontInspectionDetector(font_db_dir=empty_db)
     assert detector.detector_id == "screen_font_inspect"
-    assert detector.rules_version == "screen-font-2026-12-v1"
+    assert detector.rules_version == "screen-font-2026-12-v2"
     for required_cfg in ("catalog_version", "local_index_fingerprint", "rapidocr_models_digest", "rules_version"):
         assert required_cfg in detector.config
     comp_names = {c.name for c in detector.components()}
@@ -1497,7 +1497,6 @@ def test_screen_font_detector_end_to_end_match_artistic_svg_and_cache_roundtrip(
     entries = [
         _make_mock_index_entry(
             font_path=font_a,
-            sha_seed="e2e_a",
             font_id="misans",
             display_name="MiSans",
             scripts=scripts,
@@ -1507,7 +1506,6 @@ def test_screen_font_detector_end_to_end_match_artistic_svg_and_cache_roundtrip(
         ),
         _make_mock_index_entry(
             font_path=font_b,
-            sha_seed="e2e_b",
             font_id="source-han-serif-sc",
             display_name="思源宋体",
             scripts=scripts,
@@ -1516,7 +1514,6 @@ def test_screen_font_detector_end_to_end_match_artistic_svg_and_cache_roundtrip(
         ),
         _make_mock_index_entry(
             font_path=font_c,
-            sha_seed="e2e_c",
             font_id="lxgw-wenkai",
             display_name="霞鹜文楷",
             scripts=scripts,
@@ -1609,6 +1606,9 @@ def test_screen_font_detector_end_to_end_match_artistic_svg_and_cache_roundtrip(
     assert len(findings) == 1
     f = findings[0]
     assert f["method"] == "screen_font_glyph_match"
+    assert f["license"]["concluded"] is None
+    assert f["license"]["detected"] is None
+    assert f["evidence"]["candidate_reference_license"] == "LicenseRef-Xiaomi-MiSans"
     # Rendered graphic using MiSans (free_commercial_proprietary) MUST still yield candidate_match / low
     # even under commercial_use="yes", distribution="distribution", modifications="yes"
     assert f["status"] == "candidate_match"
@@ -1934,6 +1934,104 @@ def test_unmatched_low_score_cluster_clears_candidate_and_detected_license(tmp_p
     # Evidence still retains low-scoring top_candidates for human review
     assert finding["evidence"]["top_candidates"][0]["font_id"] == "source-han-sans-sc"
     assert finding["evidence"]["top_candidates"][0]["raw_score"] == 0.45
+
+
+@pytest.mark.parametrize("mixed_script", [False, True], ids=["single-font", "missing-cjk"])
+def test_glyph_matcher_caps_single_font_and_incomplete_mixed_script(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mixed_script: bool,
+) -> None:
+    from rights_precheck.detectors import screen_font_inspect as sfi
+    from rights_precheck.font_catalog import LocalFontIndex
+    from rights_precheck.models import UsageContext
+
+    entries = []
+    for index in range(2 if mixed_script else 1):
+        path = tmp_path / f"font-{index}.ttf"
+        path.write_bytes(f"fixture {index}".encode())
+        entries.append(_make_mock_index_entry(
+            font_path=path, font_id=f"font-{index}", display_name=f"Font {index}", scripts=["latin"],
+        ))
+    local_index = LocalFontIndex(entries)
+    matcher = sfi.LocalFreeFontGlyphMatcher(local_index)
+    mask = np.zeros((16, 16), dtype=np.uint8)
+    mask[2:13, 5:9] = 255
+    text = "GPT模型开放" if mixed_script else "GPT"
+    crops = [ExtractedCharCrop(ch, mask, 0.5, 16, 1.0, 0) for ch in text]
+    coarse = sfi._build_coarse_features(mask, 0.5)
+    monkeypatch.setattr(local_index, "codepoints_for", lambda _path: frozenset(map(ord, "GPT")))
+    monkeypatch.setattr(matcher, "_get_ref_coarse", lambda _path, _char: coarse)
+    monkeypatch.setattr(matcher, "_get_ref_fine", lambda path, _char: 1.0 if Path(path).stem == "font-0" else 0.75)
+    monkeypatch.setattr(sfi, "_fine_similarity", lambda _crop, ref, _ssim: ref)
+    result = matcher.match_crops(crops)
+    assert result["top1_score"] >= 0.82
+    assert result["matched_chars"] == 3
+    assert result["coverage_ratio"] == pytest.approx(3 / len(text), abs=0.0001)
+    if mixed_script:
+        assert result["margin"] >= 0.04
+        assert result["cjk_total"] == 4
+        assert result["top_candidates"][0]["cjk_matched"] == 0
+    else:
+        assert result["distinct_fonts_compared"] == 1
+        assert result["margin"] is None
+    status, risk, _conditions, missing, _recommendations = sfi.evaluate_screen_font_cluster(
+        result, artistic_text_detected=False, rec_failed=False,
+        has_local_corpus=True, usage=UsageContext(commercial_use="yes"),
+    )
+    assert (status, risk) == ("candidate_match", "medium")
+    reason = "中日韩文字字形证据不足" if mixed_script else "第二个候选字体"
+    assert any(reason in item for item in missing)
+
+
+@pytest.mark.parametrize("schema", [2, 4])
+def test_large_video_frame_crops_original_pixels_with_enclosing_dimensions(
+    tmp_path: Path, schema: int,
+) -> None:
+    import json
+
+    from rights_precheck.detectors.base import RunContext
+    from rights_precheck.detectors.screen_font_inspect import ScreenFontInspectionDetector
+    from rights_precheck.inventory import Asset, InventoryItem
+    from rights_precheck.models import UsageContext
+
+    height, width = 401, 3001
+    image = np.full((height, width, 3), 240, dtype=np.uint8)
+    image[40:120, 640:1000:2] = (20, 30, 40)
+    path = tmp_path / "frame_00_2500ms.png"
+    Image.fromarray(cv2.cvtColor(image, cv2.COLOR_BGR2RGB)).save(path)
+    frame = {
+        "frame_path": path.name, "pts_ms": 2500, "frame_width": 480, "frame_height": 64,
+        "ocr_events": [{"text": "GPT", "bbox": [100, 8, 180, 25], "ocr_conf": 0.98}],
+    }
+    timeline = {"frames": [frame]} if schema == 2 else {path.name: frame}
+    work = tmp_path / "work" / "screen_font_inspect"
+    video_work = work.parent / "video_pipeline"
+    video_work.mkdir(parents=True)
+    (video_work / "video_timeline.json").write_text(json.dumps(timeline), encoding="utf-8")
+    asset = Asset(
+        asset_id="asset_frame", content_id="sha256:" + "b" * 64, kind="image",
+        path="demo.mp4#frame:pts_2500ms", mime="image/png", size=path.stat().st_size,
+        source_path="demo.mp4",
+        parent_asset_id="asset_video", location={"start_ms": 2500, "end_ms": 2500},
+    )
+
+    class EmptyOCR:
+        def __call__(self, _image, **_kwargs):
+            return None, [0.0]
+
+    detector = ScreenFontInspectionDetector(font_db_dir=tmp_path / "cache", ocr_engine_factory=EmptyOCR)
+    ctx = RunContext(usage=UsageContext(), input_root=tmp_path, work_dir=work, network_allowed=False)
+    result = detector.detect_workspace([InventoryItem(asset=asset, absolute_path=path)], ctx)
+    assert not result.errors
+    raw = result.raw["images"][0]
+    assert raw["reused_video_timeline"] is True
+    assert raw["detection_image_size"][0] == 2400
+    region = raw["regions"][0]
+    assert region["bbox"] == pytest.approx([100 * width / 480, 8 * height / 64, 180 * width / 480, 25 * height / 64], abs=0.1)
+    x1, y1, x2, y2 = region["crop_box"]
+    with Image.open(work / region["crop_path"]) as crop:
+        crop_bgr = cv2.cvtColor(np.array(crop), cv2.COLOR_RGB2BGR)
+    np.testing.assert_array_equal(crop_bgr, image[y1:y2, x1:x2])
+
 
 
 

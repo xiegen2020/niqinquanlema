@@ -401,6 +401,7 @@ class ScanEngine:
                     target_path=target_path,
                     input_is_file=input_is_file,
                     on_network_event=cli_network_operations.append,
+                    run_dir=run_dir,
                 )
 
                 if detector.scope in {"workspace", "batch"}:
@@ -450,6 +451,9 @@ class ScanEngine:
                     raw_path.parent.mkdir(parents=True, exist_ok=True)
                     relative_raw_path = raw_path.relative_to(run_dir).as_posix()
                     try:
+                        workspace_inputs = detector.workspace_cache_inputs(applicable_items, run_ctx)
+                        if workspace_inputs is not None:
+                            extra_id["workspace_inputs"] = workspace_inputs
                         cached = cache.load(
                             bundle_id,
                             detector,

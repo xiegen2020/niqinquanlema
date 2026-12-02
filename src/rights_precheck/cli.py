@@ -16,6 +16,7 @@ from .engine import ScanEngine, ScanRunError
 from .font_catalog import (
     FontCatalog,
     LocalFontIndex,
+    _validate_font_local_path,
     default_font_db_dir,
     get_font_db_status,
     index_local_font_dir,
@@ -166,7 +167,7 @@ def _run_font_db(args: argparse.Namespace) -> int:
     subcmd = args.font_db_command
     try:
         if subcmd == "status":
-            cache_dir = validate_local_path(args.dir, label="font db dir") if args.dir else None
+            cache_dir = _validate_font_local_path(args.dir, label="font db dir") if args.dir else None
             if cache_dir is not None and cache_dir.exists() and not cache_dir.is_dir():
                 print(f"font_db_error: font db dir is not a directory: {cache_dir}", file=sys.stderr)
                 return 3
@@ -175,15 +176,16 @@ def _run_font_db(args: argparse.Namespace) -> int:
             return 0
 
         if subcmd == "list":
-            cache_dir = validate_local_path(args.dir, label="font db dir") if args.dir else None
+            cache_dir = _validate_font_local_path(args.dir, label="font db dir") if args.dir else None
             if cache_dir is not None and cache_dir.exists() and not cache_dir.is_dir():
                 print(f"font_db_error: font db dir is not a directory: {cache_dir}", file=sys.stderr)
                 return 3
             catalog = FontCatalog.load_builtin()
             index = LocalFontIndex.load(cache_dir=cache_dir, catalog=catalog)
+            renderable = index.renderable_fonts()
             synced_ids = {
                 str(entry.get("catalog_font_id", "")).strip().lower()
-                for entry in index.entries
+                for entry in renderable
                 if str(entry.get("catalog_font_id", "")).strip()
             }
             fonts_out: list[dict[str, object]] = []
@@ -199,13 +201,15 @@ def _run_font_db(args: argparse.Namespace) -> int:
                 "catalog_version": catalog.catalog_version,
                 "cache_dir": str(resolved_dir),
                 "count": len(fonts_out),
+                "live_renderable_files_count": len(renderable),
+                "indexed_records_count": index.indexed_records_count,
                 "fonts": fonts_out,
             }
             print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
             return 0
 
         if subcmd == "sync":
-            cache_dir = validate_local_path(args.dir, label="font db dir") if args.dir else None
+            cache_dir = _validate_font_local_path(args.dir, label="font db dir") if args.dir else None
             if cache_dir is not None and cache_dir.exists() and not cache_dir.is_dir():
                 print(f"font_db_error: font db dir is not a directory: {cache_dir}", file=sys.stderr)
                 return 3
@@ -221,12 +225,12 @@ def _run_font_db(args: argparse.Namespace) -> int:
                 cache_dir=cache_dir,
             )
             print(json.dumps(result, ensure_ascii=False, sort_keys=True))
-            if result.get("errors") and result.get("indexed_files", 0) == 0:
+            if result.get("errors"):
                 return 4
             return 0
 
         if subcmd == "index":
-            source_dir = validate_local_path(args.dir, label="font source dir")
+            source_dir = _validate_font_local_path(args.dir, label="font source dir")
             if not source_dir.exists() or not source_dir.is_dir():
                 print(
                     f"input_not_found: font source dir does not exist or is not a directory: {source_dir}",
@@ -234,7 +238,7 @@ def _run_font_db(args: argparse.Namespace) -> int:
                 )
                 return 3
             cache_dir = (
-                validate_local_path(args.cache_dir, label="font db cache dir")
+                _validate_font_local_path(args.cache_dir, label="font db cache dir")
                 if args.cache_dir
                 else None
             )
@@ -339,7 +343,7 @@ def main(argv: list[str] | None = None) -> int:
             return 3
 
         font_corpus_dir = (
-            validate_local_path(args.font_corpus_dir, label="font corpus dir")
+            _validate_font_local_path(args.font_corpus_dir, label="font corpus dir")
             if args.font_corpus_dir
             else None
         )

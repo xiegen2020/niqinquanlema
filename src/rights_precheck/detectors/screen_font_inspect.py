@@ -3,30 +3,33 @@ from __future__ import annotations
 from collections import OrderedDict
 from copy import deepcopy
 from dataclasses import dataclass, field
+import hashlib
 import importlib
 from importlib import metadata as importlib_metadata
 import io
 import json
 import math
+import os
 from pathlib import Path
 import re
+import tempfile
 import threading
 from typing import TYPE_CHECKING, Any, Callable, Protocol
 import unicodedata
 
 try:
     import cv2
-except ModuleNotFoundError:
+except (ImportError, OSError):
     cv2 = None  # type: ignore[assignment]
 
 try:
     import numpy as np
-except ModuleNotFoundError:
+except (ImportError, OSError):
     np = None  # type: ignore[assignment]
 
 try:
     from PIL import Image, ImageDraw, ImageFont
-except ModuleNotFoundError:
+except (ImportError, OSError):
     Image = None  # type: ignore[assignment]
     ImageDraw = None  # type: ignore[assignment]
     ImageFont = None  # type: ignore[assignment]
@@ -191,11 +194,19 @@ def _composite_alpha_to_bgr(img: np.ndarray) -> np.ndarray:
     return img[:, :, :3]
 
 
-def load_image_bounded(path: Path, *, max_dim: int = 2400) -> tuple[np.ndarray, float]:
-    """Load an image safely across Unicode Windows paths and bound its max side length."""
+def _decode_image_bgr(path: Path) -> np.ndarray:
+    """Decode a raster image within the source pixel budget."""
     file_path = Path(path)
     if not file_path.is_file():
         raise FileNotFoundError(f"Image file not found: {file_path}")
+
+    try:
+        with Image.open(file_path) as source:
+            source_pixels = source.width * source.height
+    except (OSError, ValueError):
+        source_pixels = None
+    if source_pixels is not None and source_pixels > 40_000_000:
+        raise ValueError(f"Image exceeds the 40 million pixel budget: {file_path}")
 
     img: np.ndarray | None = None
     try:
@@ -219,10 +230,16 @@ def load_image_bounded(path: Path, *, max_dim: int = 2400) -> tuple[np.ndarray, 
         except Exception as exc:
             raise ValueError(f"Failed to decode image: {file_path}") from exc
 
+    if img.shape[0] * img.shape[1] > 40_000_000:
+        raise ValueError(f"Image exceeds the 40 million pixel budget: {file_path}")
     bgr = _composite_alpha_to_bgr(img)
     if bgr is None or bgr.size == 0:
         raise ValueError(f"Decoded empty image: {file_path}")
 
+    return bgr
+
+
+def _resize_detection_canvas(bgr: np.ndarray, max_dim: int) -> tuple[np.ndarray, float]:
     h, w = bgr.shape[:2]
     max_side = max(h, w)
     if max_dim > 0 and max_side > max_dim:
@@ -233,6 +250,11 @@ def load_image_bounded(path: Path, *, max_dim: int = 2400) -> tuple[np.ndarray, 
         scale_to_orig = float(max_side) / float(max(new_h, new_w))
         return resized, scale_to_orig
     return bgr, 1.0
+
+
+def load_image_bounded(path: Path, *, max_dim: int = 2400) -> tuple[np.ndarray, float]:
+    """Load an image safely across Unicode Windows paths and bound its max side length."""
+    return _resize_detection_canvas(_decode_image_bgr(path), max_dim)
 
 
 def _order_quad_points(poly: list[list[float]] | np.ndarray) -> np.ndarray:
@@ -560,11 +582,6 @@ def _convert_precomputed_ocr(
         poly_arr = _try_coerce_poly(entry.get("poly"))
         if poly_arr is not None:
             poly = _scale_poly(poly_arr, sx, sy, img_w, img_h)
-        elif isinstance(entry.get("bbox"), (list, tuple, np.ndarray)) and len(entry["bbox"]) == 4:
-            x1, y1, x2, y2 = [float(v) for v in entry["bbox"]]
-            poly = _scale_poly(
-                [[x1, y1], [x2, y1], [x2, y2], [x1, y2]], sx, sy, img_w, img_h
-            )
         elif isinstance(entry.get("bbox_norm"), (list, tuple, np.ndarray)) and len(entry["bbox_norm"]) == 4:
             nx1, ny1, nx2, ny2 = [float(v) for v in entry["bbox_norm"]]
             poly = _scale_poly(
@@ -573,6 +590,11 @@ def _convert_precomputed_ocr(
                 float(img_h),
                 img_w,
                 img_h,
+            )
+        elif isinstance(entry.get("bbox"), (list, tuple, np.ndarray)) and len(entry["bbox"]) == 4:
+            x1, y1, x2, y2 = [float(v) for v in entry["bbox"]]
+            poly = _scale_poly(
+                [[x1, y1], [x2, y1], [x2, y2], [x1, y2]], sx, sy, img_w, img_h
             )
         if poly is None:
             continue
@@ -1675,7 +1697,7 @@ def select_discriminative_chars(
 # Part 2: Coarse-to-Fine Glyph Matcher, Multi-Char Voter & Detector
 # ---------------------------------------------------------------------------
 
-SCREEN_FONT_RULES_VERSION = "screen-font-2026-12-v1"
+SCREEN_FONT_RULES_VERSION = "screen-font-2026-12-v2"
 _FONT_HANDLE_CACHE_MAX = 64
 _GLYPH_FEATURE_CACHE_MAX = 4096
 _NOTDEF_PROBE_CHAR = "\U0010fffe"
@@ -1705,6 +1727,11 @@ def _is_cjk_char(ch: str) -> bool:
         or 0x4E00 <= cp <= 0x9FFF
         or 0xF900 <= cp <= 0xFAFF
         or 0x20000 <= cp <= 0x2FA1F
+        or unicodedata.name(ch[0], "").startswith((
+            "HIRAGANA LETTER ", "KATAKANA LETTER ", "HALFWIDTH KATAKANA LETTER ",
+            "HANGUL LETTER ", "HANGUL SYLLABLE ", "HANGUL CHOSEONG ",
+            "HANGUL JUNGSEONG ", "HANGUL JONGSEONG ",
+        ))
     )
 
 
@@ -1954,8 +1981,17 @@ def _entry_supports_cjk_fast_filter(entry: dict[str, Any]) -> bool:
 class LocalFreeFontGlyphMatcher:
     """Two-stage pure-CPU Pillow/FreeType glyph matcher (32x32 coarse -> 64x64 fine) with multi-char voting."""
 
-    def __init__(self, local_index: LocalFontIndex, *, coarse_top_n: int = 15) -> None:
+    def __init__(
+        self,
+        local_index: LocalFontIndex,
+        *,
+        coarse_top_n: int = 15,
+        renderable_fonts: list[dict[str, Any]] | None = None,
+    ) -> None:
         self.local_index = local_index
+        self._renderable_fonts = (
+            local_index.renderable_fonts() if renderable_fonts is None else renderable_fonts
+        )
         self.coarse_top_n = max(1, int(coarse_top_n))
         self._coarse_cache: OrderedDict[tuple[str, str], tuple[np.ndarray, np.ndarray, float] | None] = OrderedDict()
         self._fine_cache: OrderedDict[
@@ -2017,6 +2053,11 @@ class LocalFreeFontGlyphMatcher:
             and np.count_nonzero(c.glyph_mask) > 0
         ]
         total_attempted = len(valid_crops)
+        cjk_indices = {i for i, crop in enumerate(valid_crops) if _is_cjk_char(crop.char)}
+        latin_indices = {
+            i for i, crop in enumerate(valid_crops)
+            if crop.char.isdecimal() or unicodedata.name(crop.char, "").startswith("LATIN ")
+        }
         empty_res: dict[str, Any] = {
             "matched_chars": 0,
             "total_chars_attempted": total_attempted,
@@ -2030,7 +2071,7 @@ class LocalFreeFontGlyphMatcher:
         if not valid_crops:
             return empty_res
 
-        renderable = self.local_index.renderable_fonts()
+        renderable = self._renderable_fonts
         if not renderable:
             return empty_res
 
@@ -2045,7 +2086,7 @@ class LocalFreeFontGlyphMatcher:
 
         for crop_idx, crop in enumerate(valid_crops):
             cp = ord(crop.char)
-            is_cjk = _is_cjk_char(crop.char)
+            is_cjk = crop_idx in cjk_indices
             char_scores: list[tuple[float, int, str]] = []
             eligible_set: set[int] = set()
 
@@ -2135,8 +2176,6 @@ class LocalFreeFontGlyphMatcher:
             empty_res["distinct_fonts_compared"] = len(compared_font_ids)
             return empty_res
 
-        chars_with_matches = len(per_char_fontid_best)
-
         # Multi-char voter: aggregate per file, then deduplicate by catalog_font_id (best weight wins)
         best_by_font_id: dict[str, tuple[float, int, int, dict[int, float]]] = {}
         for e_idx, char_score_map in per_file_char_scores.items():
@@ -2144,7 +2183,7 @@ class LocalFreeFontGlyphMatcher:
             if not scores:
                 continue
             agg = _aggregate_char_scores(scores)
-            coverage = float(len(scores)) / float(max(1, chars_with_matches))
+            coverage = len(scores) / total_attempted
             if coverage < 0.70:
                 agg *= 0.85 + 0.15 * (coverage / 0.70)
             entry = renderable[e_idx]
@@ -2160,7 +2199,7 @@ class LocalFreeFontGlyphMatcher:
         )
 
         candidates_out: list[dict[str, Any]] = []
-        for fid, (agg_score, char_cnt, e_idx, _cmap_scores) in ordered_fids:
+        for fid, (agg_score, char_cnt, e_idx, char_scores) in ordered_fids:
             entry = renderable[e_idx]
             candidates_out.append(
                 {
@@ -2176,17 +2215,20 @@ class LocalFreeFontGlyphMatcher:
                     "notes": str(entry.get("notes") or ""),
                     "raw_score": round(float(agg_score), 4),
                     "char_matches": int(char_cnt),
+                    "coverage_ratio": round(char_cnt / total_attempted, 4),
+                    "cjk_matched": len(cjk_indices.intersection(char_scores)),
+                    "latin_matched": len(latin_indices.intersection(char_scores)),
                 }
             )
 
         top1_fid, (top1_raw, top1_matches, _top1_eidx, top1_char_map) = ordered_fids[0]
-        if len(ordered_fids) >= 2:
+        if len(compared_font_ids) >= 2 and len(ordered_fids) >= 2:
             top2_raw = ordered_fids[1][1][0]
             top2_score = round(float(top2_raw), 4)
             margin = round(max(0.0, float(top1_raw - top2_raw)), 4)
         else:
-            top2_score = 0.0
-            margin = round(float(top1_raw), 4)
+            top2_score = None
+            margin = None
 
         # Consensus ratio: fraction of matched_chars where top-1 font_id ranked in Top-2
         top2_hits = 0
@@ -2203,6 +2245,9 @@ class LocalFreeFontGlyphMatcher:
 
         return {
             "matched_chars": int(top1_matches),
+            "coverage_ratio": round(top1_matches / total_attempted, 4),
+            "cjk_total": len(cjk_indices),
+            "latin_total": len(latin_indices),
             "total_chars_attempted": int(total_attempted),
             "distinct_fonts_compared": int(len(compared_font_ids)),
             "top1_score": round(float(top1_raw), 4),
@@ -2234,11 +2279,6 @@ def evaluate_screen_font_cluster(
     top1_score = float(raw_top1) if raw_top1 is not None else None
 
     raw_margin = match_result.get("margin")
-    if raw_margin is None and top1_score is not None:
-        if len(candidates) >= 2 and candidates[1].get("raw_score") is not None:
-            raw_margin = max(0.0, top1_score - float(candidates[1]["raw_score"]))
-        else:
-            raw_margin = top1_score
     margin = float(raw_margin) if raw_margin is not None else None
 
     raw_cons = match_result.get("consensus_ratio")
@@ -2299,6 +2339,12 @@ def evaluate_screen_font_cluster(
     attribution_required = bool(top1.get("attribution_required", False))
     reserved_font_name = top1.get("reserved_font_name")
     notes = str(top1.get("notes") or "")
+    missing_scripts = []
+    for script, label in (("cjk", "中日韩文字"), ("latin", "拉丁字母或数字")):
+        total = int(match_result.get(f"{script}_total") or 0)
+        matched = int(top1.get(f"{script}_matched") or 0)
+        if total >= 2 and matched < max(2, math.ceil(0.5 * total)):
+            missing_scripts.append(f"{label}字形证据不足（已比对 {matched}/{total}）")
 
     conditions: list[str] = []
     if attribution_required:
@@ -2336,6 +2382,7 @@ def evaluate_screen_font_cluster(
         and margin is not None
         and margin >= 0.04
         and consensus_ratio >= 0.60
+        and not missing_scripts
         and license_category in {"open_source", "free_commercial_proprietary"}
     )
     if is_high_confidence:
@@ -2360,21 +2407,23 @@ def evaluate_screen_font_cluster(
             recs.append(prop_note)
         if reserved_font_name:
             recs.append(
-                f"该开源字体含保留字体名（Reserved Font Name: {reserved_font_name}），如涉及字库修改或子集化不得沿用保留名"
+                f"该字体含保留字体名（RFN：{reserved_font_name}），如涉及字库修改或子集化不得沿用保留名"
             )
         return "candidate_match", "low", conditions, missing, recs
 
     # 6. Medium-confidence / insufficient chars (< 3, including single-char) / small margin / low consensus
-    missing = []
+    missing = list(missing_scripts)
     if matched_chars < 3:
         missing.append(
             f"有效可比对单字数不足（{matched_chars} < 3，单字或极少字符易与商业字体撞脸，按存疑处理）"
         )
     if top1_score < 0.82:
         missing.append(f"最高候选得分处于中等区间（{top1_score:.3f} < 0.82）")
-    if margin is None or margin < 0.04:
+    if margin is None:
+        missing.append("缺少可比较的第二个候选字体，无法计算候选分差")
+    elif margin < 0.04:
         missing.append(
-            f"Top-1 与 Top-2 分差过小（{0.0 if margin is None else margin:.3f} < 0.04），存在字体混淆风险"
+            f"Top-1 与 Top-2 分差过小（{margin:.3f} < 0.04），存在字体混淆风险"
         )
     if consensus_ratio < 0.60:
         missing.append(f"多字投票一致性不足（{consensus_ratio:.2f} < 0.60）")
@@ -2397,17 +2446,31 @@ def evaluate_screen_font_cluster(
     return "candidate_match", "medium", conditions, missing, recs
 
 
-def _save_png_unicode(path: Path, image: np.ndarray) -> bool:
-    """Write a PNG image safely across arbitrary Unicode Windows paths."""
+def _save_crop_png(
+    crops_dir: Path, asset_short: str, image: np.ndarray, report_dir: Path,
+) -> str | None:
+    """Publish a content-addressed PNG and return its report-relative path."""
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
         ok, buf = cv2.imencode(".png", image)
         if not ok:
-            return False
-        path.write_bytes(buf.tobytes())
-        return True
+            return None
+        data = buf.tobytes()
+        digest = hashlib.sha256(data).hexdigest()[:12]
+        path = crops_dir / f"{asset_short}_{digest}.png"
+        if not path.is_file():
+            crops_dir.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(dir=crops_dir, delete=False) as stream:
+                temporary = Path(stream.name)
+                try:
+                    stream.write(data)
+                    stream.close()
+                    temporary.replace(path)
+                finally:
+                    stream.close()
+                    temporary.unlink(missing_ok=True)
+        return os.path.relpath(path, report_dir).replace("\\", "/")
     except OSError:
-        return False
+        return None
 
 
 def _pad_quad_for_rectification(
@@ -2496,6 +2559,15 @@ def _extract_ocr_events_from_payload(
 
     resolved_pts = frame_pts_ms
     matched_events: list[dict[str, Any]] = []
+
+    def _with_dimensions(ev: dict[str, Any], frame: dict[str, Any]) -> dict[str, Any]:
+        result = deepcopy(ev)
+        for field in ("frame_width", "frame_height"):
+            if field not in result:
+                dimension = frame.get(field) or payload.get(field)
+                if dimension:
+                    result[field] = dimension
+        return result
 
     def _entry_matches_frame(ev: dict[str, Any]) -> bool:
         for k in ("frame_path", "path", "frame_basename", "basename", "frame_asset_id", "frame_id"):
@@ -2594,20 +2666,16 @@ def _extract_ocr_events_from_payload(
             if isinstance(fval, list):
                 for ev in fval:
                     if isinstance(ev, dict):
-                        matched_events.append(deepcopy(ev))
+                        matched_events.append(_with_dimensions(ev, payload))
             elif isinstance(fval, dict):
                 if resolved_pts is None and fval.get("pts_ms") is not None:
                     resolved_pts = int(round(float(fval["pts_ms"])))
                 evs = fval.get("ocr_events") or fval.get("events") or []
                 for ev in evs:
                     if isinstance(ev, dict):
-                        ev_copy = deepcopy(ev)
+                        ev_copy = _with_dimensions(ev, fval)
                         if "pts_ms" not in ev_copy and fval.get("pts_ms") is not None:
                             ev_copy["pts_ms"] = int(round(float(fval["pts_ms"])))
-                        if "frame_width" not in ev_copy and fval.get("frame_width"):
-                            ev_copy["frame_width"] = fval["frame_width"]
-                        if "frame_height" not in ev_copy and fval.get("frame_height"):
-                            ev_copy["frame_height"] = fval["frame_height"]
                         matched_events.append(ev_copy)
         if matched_events:
             return matched_events, resolved_pts
@@ -2629,7 +2697,7 @@ def _extract_ocr_events_from_payload(
             evs = fentry.get("ocr_events") or fentry.get("events") or []
             for ev in evs:
                 if isinstance(ev, dict):
-                    ev_copy = deepcopy(ev)
+                    ev_copy = _with_dimensions(ev, fentry)
                     if "pts_ms" not in ev_copy and f_pts is not None:
                         ev_copy["pts_ms"] = int(round(float(f_pts)))
                     matched_events.append(ev_copy)
@@ -2668,14 +2736,14 @@ def _extract_ocr_events_from_payload(
         if isinstance(val, list):
             for ev in val:
                 if isinstance(ev, dict):
-                    matched_events.append(deepcopy(ev))
+                    matched_events.append(_with_dimensions(ev, payload))
         elif isinstance(val, dict):
             if resolved_pts is None and val.get("pts_ms") is not None:
                 resolved_pts = int(round(float(val["pts_ms"])))
             evs = val.get("ocr_events") or val.get("events") or []
             for ev in evs:
                 if isinstance(ev, dict):
-                    ev_copy = deepcopy(ev)
+                    ev_copy = _with_dimensions(ev, val)
                     if "pts_ms" not in ev_copy and val.get("pts_ms") is not None:
                         ev_copy["pts_ms"] = int(round(float(val["pts_ms"])))
                     matched_events.append(ev_copy)
@@ -2704,18 +2772,22 @@ class ScreenFontInspectionDetector(Detector):
         font_db_dir: Path | None = None,
         font_corpus_dirs: list[Path] | None = None,
         catalog: FontCatalog | None = None,
+        local_font_index: LocalFontIndex | None = None,
         matcher: ScreenFontMatcher | None = None,
         ocr_engine_factory: Callable[..., Any] | None = None,
     ) -> None:
         self.catalog = catalog or FontCatalog.load_builtin()
-        self.local_index = LocalFontIndex.load(
+        self.local_index = local_font_index or LocalFontIndex.load(
             cache_dir=font_db_dir,
             extra_corpus_dirs=font_corpus_dirs,
             catalog=self.catalog,
         )
         self._custom_matcher = matcher
+        self._renderable_fonts = self.local_index.renderable_fonts()
         self.matcher: ScreenFontMatcher = (
-            matcher if matcher is not None else LocalFreeFontGlyphMatcher(self.local_index)
+            matcher if matcher is not None else LocalFreeFontGlyphMatcher(
+                self.local_index, renderable_fonts=self._renderable_fonts,
+            )
         )
         self._ocr_engine_factory = ocr_engine_factory
 
@@ -2771,7 +2843,7 @@ class ScreenFontInspectionDetector(Detector):
             build_info={
                 "rapidocr_engine": mod_name,
                 "rapidocr_models_digest": fp.get("models_digest"),
-                "renderable_free_fonts": len(self.local_index.renderable_fonts()),
+                "renderable_free_fonts": len(self._renderable_fonts),
             },
         )
 
@@ -2891,6 +2963,18 @@ class ScreenFontInspectionDetector(Detector):
                 return events, resolved_pts
         return [], resolved_pts
 
+    def workspace_cache_inputs(
+        self, items: list["InventoryItem"], run_ctx: RunContext,
+    ) -> str | None:
+        timelines: dict[Path, Any] = {}
+        inputs = [
+            (item.asset.asset_id, self._load_video_timeline_for_item(item, run_ctx, timelines))
+            for item in items if item.asset.parent_asset_id
+        ]
+        if not inputs:
+            return None
+        return hashlib.sha256(json.dumps(inputs, sort_keys=True).encode("utf-8")).hexdigest()
+
     def _inspect_single_image(
         self,
         item: "InventoryItem",
@@ -2901,9 +2985,13 @@ class ScreenFontInspectionDetector(Detector):
         timeline_json_cache: dict[Path, Any],
     ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         asset = item.asset
-        image_bgr, scale_to_orig = load_image_bounded(item.absolute_path, max_dim=2400)
+        original_bgr = _decode_image_bgr(item.absolute_path)
+        image_bgr, scale_to_orig = _resize_detection_canvas(original_bgr, 2400)
 
         img_h, img_w = image_bgr.shape[:2]
+        orig_h, orig_w = original_bgr.shape[:2]
+        scale_x, scale_y = orig_w / img_w, orig_h / img_h
+        report_dir = run_ctx.run_dir or run_ctx.work_dir
         precomputed_ocr: list[dict[str, Any]] | None = None
         video_pts_ms: int | None = None
         if asset.parent_asset_id:
@@ -2912,6 +3000,9 @@ class ScreenFontInspectionDetector(Detector):
             )
             if loaded_events:
                 precomputed_ocr = loaded_events
+                for event in precomputed_ocr:
+                    event.setdefault("frame_width", orig_w)
+                    event.setdefault("frame_height", orig_h)
 
         regions = detect_text_regions_multiscale(
             image_bgr,
@@ -2924,12 +3015,23 @@ class ScreenFontInspectionDetector(Detector):
 
         region_crops_map: dict[int, list[ExtractedCharCrop]] = {}
         raw_region_records: list[dict[str, Any]] = []
+        full_bboxes: list[list[float]] = []
 
         for r_idx, region in enumerate(regions):
             crop_bgr, crop_box = expand_and_crop_region(image_bgr, region.poly)
-            crop_file = crops_dir / f"{asset_short}_r{r_idx}.png"
-            if _save_png_unicode(crop_file, crop_bgr):
-                region.crop_path = crop_file.relative_to(run_ctx.work_dir).as_posix()
+            x1, y1, x2, y2 = crop_box
+            full_box = [
+                math.floor(x1 * scale_x), math.floor(y1 * scale_y),
+                min(orig_w, math.ceil(x2 * scale_x)), min(orig_h, math.ceil(y2 * scale_y)),
+            ]
+            fx1, fy1, fx2, fy2 = full_box
+            region.crop_path = _save_crop_png(
+                crops_dir, asset_short, original_bgr[fy1:fy2, fx1:fx2], report_dir
+            )
+            full_bbox = [
+                v * scale for v, scale in zip(region.bbox, (scale_x, scale_y, scale_x, scale_y))
+            ]
+            full_bboxes.append(full_bbox)
 
             art_flag, art_reasons, _cleaned_mask = analyze_artistic_effects(
                 crop_bgr,
@@ -2968,8 +3070,8 @@ class ScreenFontInspectionDetector(Detector):
             raw_region_records.append(
                 {
                     "region_index": r_idx,
-                    "bbox": [round(float(v), 1) for v in region.bbox],
-                    "crop_box": crop_box,
+                    "bbox": [round(float(v), 1) for v in full_bbox],
+                    "crop_box": full_box,
                     "text": region.text,
                     "ocr_conf": round(float(region.ocr_conf), 4),
                     "scale": region.scale,
@@ -2995,7 +3097,7 @@ class ScreenFontInspectionDetector(Detector):
 
         cluster_summaries: list[dict[str, Any]] = []
         asset_findings: list[dict[str, Any]] = []
-        for c_idx, (cluster_id, members) in enumerate(all_clusters):
+        for cluster_id, members in all_clusters:
             cluster_crops: list[ExtractedCharCrop] = []
             for reg in members:
                 r_idx = region_to_idx[id(reg)]
@@ -3003,7 +3105,7 @@ class ScreenFontInspectionDetector(Detector):
 
             selected_crops = select_discriminative_chars(cluster_crops, max_chars=10)
             char_crop_paths: list[str] = []
-            for k, ch_crop in enumerate(selected_crops[:3]):
+            for ch_crop in selected_crops[:3]:
                 char_img = cv2.copyMakeBorder(
                     255 - ch_crop.glyph_mask,
                     4,
@@ -3013,9 +3115,8 @@ class ScreenFontInspectionDetector(Detector):
                     cv2.BORDER_CONSTANT,
                     value=255,
                 )
-                ch_file = crops_dir / f"{asset_short}_c{c_idx}_ch{k}.png"
-                if _save_png_unicode(ch_file, char_img):
-                    rel_ch = ch_file.relative_to(run_ctx.work_dir).as_posix()
+                rel_ch = _save_crop_png(crops_dir, asset_short, char_img, report_dir)
+                if rel_ch is not None:
                     ch_crop.crop_path = rel_ch
                     char_crop_paths.append(rel_ch)
 
@@ -3066,10 +3167,11 @@ class ScreenFontInspectionDetector(Detector):
                     cluster_pts_ms = int(round(meta_pts))
                     break
 
-            bx1 = round(min(r.bbox[0] for r in members), 1)
-            by1 = round(min(r.bbox[1] for r in members), 1)
-            bx2 = round(max(r.bbox[2] for r in members), 1)
-            by2 = round(max(r.bbox[3] for r in members), 1)
+            member_boxes = [full_bboxes[region_to_idx[id(r)]] for r in members]
+            bx1 = round(min(box[0] for box in member_boxes), 1)
+            by1 = round(min(box[1] for box in member_boxes), 1)
+            bx2 = round(max(box[2] for box in member_boxes), 1)
+            by2 = round(max(box[3] for box in member_boxes), 1)
             location: dict[str, Any] = {"bbox": [bx1, by1, bx2, by2]}
             if cluster_pts_ms is not None:
                 location["pts_ms"] = cluster_pts_ms
@@ -3094,7 +3196,7 @@ class ScreenFontInspectionDetector(Detector):
             )
             license_info: dict[str, Any] = {
                 "declared": None,
-                "detected": top1.get("license_spdx") if isinstance(top1, dict) else None,
+                "detected": None,
                 "concluded": None,
                 "license_url": (top1.get("source_url") or None) if isinstance(top1, dict) else None,
                 "conditions": [],
@@ -3102,12 +3204,17 @@ class ScreenFontInspectionDetector(Detector):
             }
             evidence: dict[str, Any] = {
                 "raw_score": match_result.get("top1_score"),
+                "candidate_reference_license": top1.get("license_spdx") if isinstance(top1, dict) else None,
+                "candidate_reference_name": candidate.get("title"),
                 "calibrated_confidence": None,
                 "style_cluster_id": cluster_id,
                 "region_count": len(members),
                 "ocr_text_sample": ocr_text_sample,
                 "selected_chars": [c.char for c in selected_crops],
                 "matched_chars": match_result.get("matched_chars", 0),
+                "coverage_ratio": match_result.get("coverage_ratio"),
+                "cjk_total": match_result.get("cjk_total", 0),
+                "latin_total": match_result.get("latin_total", 0),
                 "total_chars_attempted": match_result.get("total_chars_attempted", 0),
                 "distinct_fonts_compared": match_result.get("distinct_fonts_compared", 0),
                 "top1_score": match_result.get("top1_score"),
@@ -3164,7 +3271,8 @@ class ScreenFontInspectionDetector(Detector):
         raw_record = {
             "asset_id": asset.asset_id,
             "path": asset.path,
-            "image_size": [img_w, img_h],
+            "image_size": [orig_w, orig_h],
+            "detection_image_size": [img_w, img_h],
             "scale_to_orig": round(float(scale_to_orig), 4),
             "reused_video_timeline": bool(precomputed_ocr),
             "video_pts_ms": video_pts_ms,
@@ -3185,10 +3293,9 @@ class ScreenFontInspectionDetector(Detector):
         errors: list[dict[str, Any]] = []
         timeline_json_cache: dict[Path, Any] = {}
 
-        has_local_corpus = bool(self.local_index.renderable_fonts()) or (
-            self._custom_matcher is not None
-        )
-        crops_dir = run_ctx.work_dir / "crops"
+        has_local_corpus = bool(self._renderable_fonts) or self._custom_matcher is not None
+        # The engine already namespaces derived_dir by detector ID.
+        crops_dir = (run_ctx.derived_dir or run_ctx.work_dir) / "crops"
 
         for item in items:
             asset = item.asset
@@ -3247,7 +3354,7 @@ class ScreenFontInspectionDetector(Detector):
         return WorkspaceDetectorResult(
             raw={
                 "has_local_corpus": has_local_corpus,
-                "renderable_free_fonts": len(self.local_index.renderable_fonts()),
+                "renderable_free_fonts": len(self._renderable_fonts),
                 "images": raw_images,
             },
             findings_by_asset=findings_by_asset,
@@ -3274,6 +3381,8 @@ class ScreenFontInspectionDetector(Detector):
                 match_result = {
                     "matched_chars": ev.get("matched_chars", 0),
                     "total_chars_attempted": ev.get("total_chars_attempted", 0),
+                    "cjk_total": ev.get("cjk_total", 0),
+                    "latin_total": ev.get("latin_total", 0),
                     "distinct_fonts_compared": ev.get("distinct_fonts_compared", 0),
                     "top1_score": ev.get("top1_score"),
                     "top2_score": ev.get("top2_score"),

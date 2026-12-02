@@ -221,6 +221,7 @@ def test_builtin_catalog_schema_and_safety_boundaries() -> None:
         assert all(isinstance(x, str) and x.strip() for x in entry["postscript_prefixes"])
         assert isinstance(entry["exact_only"], bool)
         assert isinstance(entry["scripts"], list) and entry["scripts"]
+        assert all(isinstance(script, str) and script.strip() for script in entry["scripts"])
         assert entry["style"] in ALLOWED_STYLES, f"invalid style for {fid}: {entry['style']}"
         assert entry["license_category"] in ALLOWED_CATEGORIES
         assert isinstance(entry["license_spdx"], str) and entry["license_spdx"].strip()
@@ -254,10 +255,11 @@ def test_builtin_catalog_schema_and_safety_boundaries() -> None:
 
         if entry["license_category"] in {"open_source", "free_commercial_proprietary"}:
             blob = " ".join(
-                [entry["display_name"], *entry["family_names"], *entry["postscript_prefixes"]]
+                [entry["font_id"], entry["display_name"], *entry["family_names"], *entry["postscript_prefixes"]]
             ).lower()
             for banned in forbidden_in_free:
                 assert banned not in blob, f"proprietary font leaked into free list: {fid}"
+                assert banned.replace(" ", "") not in fid.replace("-", "")
 
         if entry["license_category"] == "conditional_free_commercial":
             assert entry["commercial_use"] is False
@@ -306,6 +308,7 @@ def test_builtin_catalog_schema_and_safety_boundaries() -> None:
         assert isinstance(foundry["risk_note"], str) and foundry["risk_note"].strip()
         patterns = foundry["patterns"]
         assert isinstance(patterns, list) and patterns, f"{fid} patterns must be non-empty"
+        assert all(isinstance(pattern, str) and pattern.strip() for pattern in patterns)
         compiled_patterns[fid] = [re.compile(p, re.IGNORECASE) for p in patterns]
 
     assert not (EXPECTED_FOUNDRY_IDS - seen_foundry_ids), (
@@ -727,7 +730,7 @@ def test_sync_free_fonts_safe_zip_and_rejects_zip_slip_and_untrusted_url(
         opener=lambda url, timeout: io.BytesIO(symlink_zip_bytes),
     )
     assert res_sym["indexed_files"] == 0
-    assert len(res_sym["errors"]) >= 1
+    assert res_sym["errors"][0]["error"] == "unsafe_zip_archive"
 
     # Tampered commercial font inside official zip MUST be rejected before indexing
     ms_ttf = _build_minimal_sfnt_ttf(
@@ -906,6 +909,7 @@ def test_sync_security_bounds_stdlib_fallback_and_stale_index_handling(
     import urllib.request
 
     from rights_precheck import font_catalog as fc
+    from rights_precheck.font_sync_http import _HTTPSOnlyRedirectHandler
 
     # 1. Pure stdlib SFNT fallback works identically when fontTools is absent
     ttf_path = tmp_path / "SmileySans-Oblique.ttf"
@@ -933,13 +937,16 @@ def test_sync_security_bounds_stdlib_fallback_and_stale_index_handling(
     monkeypatch.setattr(fc.importlib, "import_module", real_import)
 
     # 2. HTTPS-only redirect handler blocks http:// and file:// downgrades
-    handler = fc._HTTPSOnlyRedirectHandler()
+    handler = _HTTPSOnlyRedirectHandler()
     req = urllib.request.Request("https://github.com/example/archive.zip")
     ok_req = handler.redirect_request(
         req, None, 302, "Found", {}, "https://objects.githubusercontent.com/file.zip"
     )
     assert ok_req.full_url.startswith("https://")
-    for unsafe_target in ("http://example.com/downgrade.zip", "file:///etc/passwd"):
+    for unsafe_target in (
+        "http://example.com/downgrade.zip", "file:///etc/passwd",
+        "https://evil.example.com/file.zip", "https://release-assets.githubusercontent.com.evil.example/file.zip",
+    ):
         with pytest.raises(urllib.error.URLError):
             handler.redirect_request(req, None, 302, "Found", {}, unsafe_target)
 
@@ -1004,6 +1011,213 @@ def test_sync_security_bounds_stdlib_fallback_and_stale_index_handling(
     idx_corrupt = fc.LocalFontIndex.load(cache_dir=corrupt_cache)
     assert idx_corrupt.entries == []
     assert idx_corrupt.fingerprint() is None
+
+
+def _smiley_archive(*members: tuple[str, bytes]) -> bytes:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        for name, data in members:
+            archive.writestr(name, data)
+    return buffer.getvalue()
+
+
+def test_sync_rolls_back_entire_archive_after_late_stream_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from rights_precheck import font_catalog as fc
+
+    cache = tmp_path / "cache"
+    smiley = _build_minimal_sfnt_ttf(family="Smiley Sans")
+    original = _smiley_archive(("Existing.ttf", smiley))
+    assert not fc.sync_free_fonts(
+        families=["smiley-sans"], cache_dir=cache,
+        opener=lambda _url, _timeout: io.BytesIO(original),
+    )["errors"]
+    index = cache / fc.LOCAL_INDEX_FILENAME
+    before = index.read_bytes()
+    fonts = cache / "fonts" / "smiley-sans"
+    old_open = zipfile.ZipFile.open
+
+    def broken_stream(self, member, *args, **kwargs):
+        if getattr(member, "filename", member) == "Second.ttf":
+            raise zipfile.BadZipFile("late member CRC failure")
+        return old_open(self, member, *args, **kwargs)
+
+    update = _smiley_archive(("First.ttf", smiley + b"1"), ("Second.ttf", smiley + b"2"))
+    monkeypatch.setattr(zipfile.ZipFile, "open", broken_stream)
+    result = fc.sync_free_fonts(
+        families=["smiley-sans"], cache_dir=cache,
+        opener=lambda _url, _timeout: io.BytesIO(update),
+    )
+    assert result["indexed_files"] == 0
+    assert result["errors"][0]["error"] == "extract_failed"
+    assert index.read_bytes() == before
+    assert {path.name: path.read_bytes() for path in fonts.iterdir()} == {"Existing.ttf": smiley}
+    assert list((cache / ".staging").iterdir()) == []
+
+
+@pytest.mark.parametrize("wrong_family", ["Lato", "Unknown Fixture Font"])
+def test_sync_rejects_wrong_or_unmatched_family_in_archive(tmp_path: Path, wrong_family: str) -> None:
+    from rights_precheck import font_catalog as fc
+
+    bundle = _smiley_archive(
+        ("First.ttf", _build_minimal_sfnt_ttf(family="Smiley Sans")),
+        ("Second.ttf", _build_minimal_sfnt_ttf(family=wrong_family)),
+    )
+    result = fc.sync_free_fonts(
+        families=["smiley-sans"], cache_dir=tmp_path,
+        opener=lambda _url, _timeout: io.BytesIO(bundle),
+    )
+    assert result["indexed_files"] == 0
+    assert result["errors"][0]["error"] == "verification_failed"
+    assert not (tmp_path / fc.LOCAL_INDEX_FILENAME).exists()
+    assert not (tmp_path / "fonts" / "smiley-sans").exists()
+
+
+@pytest.mark.parametrize("limit", ["MAX_EXTRACTED_FILE_BYTES", "MAX_TOTAL_EXTRACTED_BYTES"])
+@pytest.mark.parametrize("runtime", [False, True])
+def test_sync_extraction_limits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limit: str, runtime: bool,
+) -> None:
+    from rights_precheck import font_catalog as fc
+
+    data = _build_minimal_sfnt_ttf(family="Smiley Sans")
+    bound = len(data) + (len(data) // 2 if limit == "MAX_TOTAL_EXTRACTED_BYTES" else 0)
+    second = data[:4] if runtime else data + b"overflow"
+    payload = _smiley_archive(("First.ttf", data), ("Second.ttf", second))
+    monkeypatch.setattr(fc, limit, bound)
+    if runtime:
+        open_member = zipfile.ZipFile.open
+
+        def oversized_member(self, member, *args, **kwargs):
+            if getattr(member, "filename", member) == "Second.ttf":
+                return io.BytesIO(data + b"overflow")
+            return open_member(self, member, *args, **kwargs)
+
+        monkeypatch.setattr(zipfile.ZipFile, "open", oversized_member)
+    result = fc.sync_free_fonts(
+        families=["smiley-sans"], cache_dir=tmp_path,
+        opener=lambda _url, _timeout: io.BytesIO(payload),
+    )
+    assert result["indexed_files"] == 0
+    assert result["errors"][0]["error"] == ("extract_failed" if runtime else "unsafe_zip_archive")
+    assert not (tmp_path / fc.LOCAL_INDEX_FILENAME).exists()
+    assert not (tmp_path / "fonts").exists()
+
+
+def test_sync_pins_archive_and_binds_source_to_font_id(tmp_path: Path) -> None:
+    from rights_precheck import font_catalog as fc
+
+    builtin = fc.FontCatalog.load_builtin()
+    smiley = builtin.get_font("smiley-sans")
+    lato = builtin.get_font("lato")
+    assert smiley is not None and lato is not None
+    data = _build_minimal_sfnt_ttf(family="Smiley Sans")
+    bundle = _smiley_archive(("One.ttf", data), ("Two.ttf", data))
+
+    source = smiley["sync_sources"][0]
+    source["sha256"] = "0" * 64
+    calls = []
+
+    def opener(url, _timeout):
+        calls.append(url)
+        return io.BytesIO(bundle)
+
+    def sync():
+        return fc.sync_free_fonts(
+            families=[" SMILEY-SANS ", "smiley-sans"], cache_dir=tmp_path,
+            catalog=fc.FontCatalog({"fonts": [smiley]}), opener=opener,
+        )
+
+    assert sync()["errors"][0]["error"] == "digest_mismatch"
+    source["sha256"] = hashlib.sha256(bundle).hexdigest()
+    good = sync()
+    assert good["errors"] == []
+    assert good["indexed_files"] == 1
+    assert good["requested_fonts"] == ["smiley-sans"]
+    assert calls == [source["url"], source["url"]]
+    smiley["sync_sources"] = lato["sync_sources"]
+    assert sync()["errors"][0]["error"] == "untrusted_url"
+    assert len(calls) == 2
+
+
+def test_font_catalog_defensive_copies() -> None:
+    from rights_precheck.font_catalog import FontCatalog
+
+    catalog = FontCatalog.load_builtin()
+    catalog.catalog_version = "modified"
+    catalog.fonts.clear()
+    catalog.get_font("lato")["family_names"].clear()
+    catalog.match_metadata({"family": "Lato"})["entry"]["scripts"].clear()
+    assert catalog.get_font("lato")["family_names"]
+    assert catalog.get_font("lato")["scripts"]
+    assert FontCatalog.load_builtin().catalog_version != "modified"
+
+
+def test_reserved_names_and_network_font_db_override(monkeypatch: pytest.MonkeyPatch) -> None:
+    from rights_precheck import font_catalog as fc
+
+    for name, expected in (
+        ("CON.foo.ttf", "safe.ttf"), ("NUL.bar.otf", "safe.otf"), ("CONIN$.font.ttf", "safe.ttf"),
+        ("CONOUT$.font.ttf", "safe.ttf"), ("CLOCK$.font.otf", "safe.otf"),
+    ):
+        assert fc._sanitize_font_filename(name, fallback_stem="safe") == expected
+    monkeypatch.setenv(fc.FONT_DB_ENV_VAR, "//server/share/fonts")
+    with pytest.raises(ValueError, match="local filesystem path"):
+        fc.default_font_db_dir()
+
+
+def test_index_skips_linked_font_files_and_directories(tmp_path: Path) -> None:
+    from rights_precheck import font_catalog as fc
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    font = outside / "Lato.ttf"
+    font.write_bytes(_build_minimal_sfnt_ttf(family="Lato"))
+    corpus = tmp_path / "corpus"
+    corpus.mkdir()
+    try:
+        (corpus / "link.ttf").symlink_to(font)
+        (corpus / "linked-dir").symlink_to(outside, target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"This host cannot create symlinks: {exc}")
+
+    assert fc.index_local_font_dir(corpus, cache_dir=tmp_path / "db")["scanned_files"] == 0
+    with pytest.raises(ValueError, match="symlink or reparse point"):
+        fc.LocalFontIndex.load(cache_dir=corpus / "linked-dir" / "cache")
+
+
+def test_index_live_state_and_concurrent_source_reconciliation(tmp_path: Path) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    from rights_precheck import font_catalog as fc
+
+    cache = tmp_path / "cache"
+    sources = [tmp_path / "one", tmp_path / "two"]
+    for source, name in zip(sources, ["Lato", "Inter"]):
+        source.mkdir()
+        (source / "font.ttf").write_bytes(_build_minimal_sfnt_ttf(family=name))
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        counts = list(pool.map(lambda path: fc.index_local_font_dir(path, cache_dir=cache)["indexed_count"], sources))
+    assert counts == [1, 1]
+    before = fc.LocalFontIndex.load(cache_dir=cache)
+    assert len(before.renderable_fonts()) == 2
+    before.entries[0]["live_verified"] = False
+    assert all(entry["live_verified"] for entry in before.entries)
+
+    inter = sources[1] / "font.ttf"
+    inter.write_bytes(inter.read_bytes() + b"changed")
+    changed = fc.LocalFontIndex.load(cache_dir=cache)
+    assert changed.fingerprint() != before.fingerprint()
+    assert len(changed.renderable_fonts()) == 1
+    status = fc.get_font_db_status(cache_dir=cache)
+    assert status["indexed_records_count"] == 2
+    assert status["live_renderable_files_count"] == 1
+
+    inter.unlink()
+    fc.index_local_font_dir(sources[1], cache_dir=cache)
+    assert fc.LocalFontIndex.load(cache_dir=cache).indexed_records_count == 1
 
 
 def test_tier2_strict_boundaries_prevent_commercial_and_lookalike_bypass() -> None:

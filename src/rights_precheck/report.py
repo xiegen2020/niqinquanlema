@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 from typing import Any
 import uuid
+from urllib.parse import quote
 
 from .models import Asset, ErrorRecord, Finding
 from .rights_taxonomy import format_rights_summary
@@ -79,15 +80,25 @@ def _format_location(path_text: str, location: dict[str, Any] | None) -> str:
 def _format_evidence_summary(finding: Finding) -> str:
     parts: list[str] = []
     license_info = finding.license
+    ev = finding.evidence or {}
+    reference_license = ev.get("candidate_reference_license")
+    if reference_license:
+        reference_name = ev.get("candidate_reference_name") or finding.candidate.get("title")
+        parts.append(f"candidate_ref={reference_name or 'unknown'}({reference_license})")
     if finding.detector == "screen_font_inspect":
-        ev = finding.evidence or {}
-        top_candidates = ev.get("top_candidates")
+        top_candidates = ev.get("top_candidates") or []
         top_font = (finding.candidate or {}).get("title")
-        if not top_font and isinstance(top_candidates, list) and top_candidates:
-            first_cand = top_candidates[0]
-            if isinstance(first_cand, dict):
-                top_font = first_cand.get("display_name") or first_cand.get("family")
-        if top_font:
+        candidates = []
+        for candidate in top_candidates[:5]:
+            if not isinstance(candidate, dict):
+                continue
+            name = candidate.get("display_name") or candidate.get("family") or candidate.get("font_id")
+            score = candidate.get("raw_score")
+            if name:
+                candidates.append(f"{name}({score:.2f})" if isinstance(score, (float, int)) else str(name))
+        if candidates:
+            parts.append(f"candidates={', '.join(candidates)}")
+        elif top_font:
             parts.append(f"font={top_font}")
         top1_score = ev.get("top1_score")
         if top1_score is None:
@@ -98,7 +109,11 @@ def _format_evidence_summary(finding: Finding) -> str:
             parts.append("artistic=true")
         crop_paths = ev.get("crop_paths")
         if isinstance(crop_paths, list) and crop_paths:
-            parts.append(f"crops={len(crop_paths)} ({crop_paths[0]})")
+            links = [
+                f"[{number}]({quote(path, safe='/')})"
+                for number, path in enumerate(crop_paths, start=1)
+            ]
+            parts.append(f"crops={len(crop_paths)} ({', '.join(links)})")
         if license_info.get("detected"):
             parts.append(f"detected={license_info['detected']}")
         return " / ".join(parts) or "-"

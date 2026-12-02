@@ -7,6 +7,7 @@ from importlib import metadata as importlib_metadata
 import os
 from pathlib import Path
 import re
+import struct
 from typing import TYPE_CHECKING, Any
 import uuid
 
@@ -303,6 +304,15 @@ def _try_rapidocr_on_frame(frame_path: Path) -> tuple[list[dict[str, Any]], str 
         return [], None
 
 
+def _png_frame_dimensions(path: Path) -> tuple[int, int]:
+    # FFmpeg writes PNG proxy frames. Read their IHDR without decoding the image again.
+    with path.open("rb") as frame:
+        header = frame.read(24)
+    if len(header) != 24 or header[:16] != b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR":
+        raise ValueError(f"Invalid proxy frame PNG header: {path}")
+    return struct.unpack(">II", header[16:])
+
+
 def _cluster_ocr_styles(ocr_events: list[dict[str, Any]]) -> str | None:
     """Assign visual style cluster IDs via scikit-learn if available (never equates to font identification)."""
     if len(ocr_events) < 2:
@@ -532,7 +542,7 @@ class VideoPipelineDetector(Detector):
                 "demucs_fingerprint": _demucs_capability_fingerprint(self.enable_stem_separation),
                 "max_video_audio_streams": MAX_VIDEO_AUDIO_STREAMS,
             },
-            rules_version="video-pipeline-2026-12-v6",
+            rules_version="video-pipeline-2026-12-v7",
         )
 
     def _get_build_info(self) -> dict[str, Any]:
@@ -1168,6 +1178,12 @@ class VideoPipelineDetector(Detector):
                     boxes, engine_name = _try_rapidocr_on_frame(proxy_frame)
                     if engine_name:
                         ocr_engine_used = engine_name
+                    if not boxes:
+                        continue
+                    try:
+                        proxy_w, proxy_h = _png_frame_dimensions(proxy_frame)
+                    except (OSError, ValueError):
+                        continue
                     for b_idx, box in enumerate(boxes):
                         if not box["text_norm"]:
                             continue
@@ -1183,6 +1199,8 @@ class VideoPipelineDetector(Detector):
                             "text_raw": box["text_raw"],
                             "text_norm": box["text_norm"],
                             "bbox": box["bbox"],
+                            "frame_width": proxy_w,
+                            "frame_height": proxy_h,
                             "ocr_conf": box["ocr_conf"],
                             "style_cluster_id": None,
                         })

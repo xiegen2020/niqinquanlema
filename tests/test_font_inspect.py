@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import io
 import json
 from pathlib import Path
 import re
 import struct
 import sys
+import zipfile
 
 _SRC_DIR = str(Path(__file__).resolve().parents[1] / "src")
 if _SRC_DIR not in sys.path:
@@ -20,7 +22,7 @@ from rights_precheck.detectors.font_inspect import (
     parse_font_metadata,
     parse_sfnt_name_table_stdlib,
 )
-from rights_precheck.font_catalog import LOCAL_INDEX_FILENAME, index_local_font_dir
+from rights_precheck.font_catalog import LOCAL_INDEX_FILENAME, index_local_font_dir, sync_free_fonts
 from rights_precheck.inventory import Asset, InventoryItem, sha256_file
 from rights_precheck.ledger import FontWhitelist
 from rights_precheck.models import UsageContext, make_asset_id
@@ -140,7 +142,6 @@ def _scan_one(
 
 
 def test_synced_open_source_font_auto_verifies_via_local_index(tmp_path: Path) -> None:
-    corpus_dir = tmp_path / "corpus"
     cache_dir = tmp_path / "cache"
     font_bytes = _build_minimal_sfnt_ttf(
         family="Source Han Sans SC",
@@ -149,10 +150,15 @@ def test_synced_open_source_font_auto_verifies_via_local_index(tmp_path: Path) -
         postscript_name="SourceHanSansSC-Regular",
         version="Version 2.004",
     )
-    corpus_dir.mkdir(parents=True, exist_ok=True)
-    (corpus_dir / "SourceHanSansSC-Regular.ttf").write_bytes(font_bytes)
-    idx_res = index_local_font_dir(corpus_dir, cache_dir=cache_dir)
-    assert idx_res["indexed_count"] == 1
+    archive = io.BytesIO()
+    with zipfile.ZipFile(archive, "w") as bundle:
+        bundle.writestr("SourceHanSansSC-Regular.otf", font_bytes)
+    result = sync_free_fonts(
+        families=["source-han-sans-sc"], cache_dir=cache_dir,
+        opener=lambda _url, _timeout: io.BytesIO(archive.getvalue()),
+    )
+    assert result["errors"] == []
+    assert result["indexed_files"] == 1
 
     item = _write_font_item(tmp_path / "project", "SourceHanSansSC-Regular.ttf", font_bytes)
     detector = FontInspectionDetector(font_db_dir=cache_dir)
@@ -162,7 +168,16 @@ def test_synced_open_source_font_auto_verifies_via_local_index(tmp_path: Path) -
     assert finding["risk"] == "low"
     assert finding["license"]["concluded"] == "OFL-1.1"
     assert finding["license"]["scope_checked"] is True
-    assert finding["coverage"]["database"] == "local-free-font-sha256-index"
+    assert finding["coverage"]["database"] == "official-font-sha256-index"
+
+    # Stored terms can lag the current catalog. Revalidate the official hash against it.
+    index_file = cache_dir / LOCAL_INDEX_FILENAME
+    payload = json.loads(index_file.read_text(encoding="utf-8"))
+    payload["entries"][0].update(commercial_use=False, attribution_required=True, license_spdx="stale")
+    index_file.write_text(json.dumps(payload), encoding="utf-8")
+    current = _scan_one(FontInspectionDetector(font_db_dir=cache_dir), item, UsageContext(commercial_use="yes"), tmp_path)
+    assert current["license"]["concluded"] == "OFL-1.1"
+    assert "attribution_required" not in current["license"]["conditions"]
 
 
 def test_free_commercial_proprietary_allows_commercial_but_blocks_modification(tmp_path: Path) -> None:
@@ -181,7 +196,34 @@ def test_free_commercial_proprietary_allows_commercial_but_blocks_modification(t
     assert idx_res["indexed_count"] == 1
 
     item = _write_font_item(tmp_path / "project", "AlibabaPuHuiTi.ttf", font_bytes)
-    detector = FontInspectionDetector(font_db_dir=cache_dir)
+    usage = UsageContext(commercial_use="yes", modifications="no", distribution="public")
+    indexed = _scan_one(FontInspectionDetector(font_db_dir=cache_dir), item, usage, tmp_path)
+    assert (indexed["status"], indexed["risk"]) == ("candidate_match", "medium")
+    assert indexed["license"]["detected"] is None
+    assert indexed["license"]["concluded"] is None
+    assert indexed["evidence"]["candidate_reference_license"] == "Proprietary-Free-Commercial"
+    index_file = cache_dir / LOCAL_INDEX_FILENAME
+    payload = json.loads(index_file.read_text(encoding="utf-8"))
+    del payload["entries"][0]["provenance"]
+    index_file.write_text(json.dumps(payload), encoding="utf-8")
+    legacy = _scan_one(FontInspectionDetector(font_db_dir=cache_dir), item, usage, tmp_path)
+    assert legacy["evidence"]["local_index_entry"]["provenance"] == "legacy_unverified"
+    assert (legacy["status"], legacy["risk"]) == ("candidate_match", "medium")
+    assert legacy["license"]["concluded"] is None
+
+    whitelist = FontWhitelist([{
+        "sha256": item.asset.content_id,
+        "license": "Proprietary-Free-Commercial",
+        "source_url": "https://www.alibabafonts.com/",
+        "version": "2.0",
+        "checked_at": "2026-12-02",
+        "commercial_use": True,
+        "modification_allowed": False,
+        "redistribution_allowed": False,
+        "regions": ["global"],
+        "platforms": ["all"],
+    }])
+    detector = FontInspectionDetector(font_whitelist=whitelist, font_db_dir=cache_dir)
 
     ok_finding = _scan_one(
         detector,
@@ -228,7 +270,18 @@ def test_misans_carries_attribution_required_condition(tmp_path: Path) -> None:
     assert idx_res["indexed_count"] == 1
 
     item = _write_font_item(tmp_path / "project", "MiSans-Regular.ttf", font_bytes)
-    detector = FontInspectionDetector(font_db_dir=cache_dir)
+    whitelist = FontWhitelist([{
+        "sha256": item.asset.content_id,
+        "license": "Proprietary-Free-Commercial",
+        "source_url": "https://hyperos.mi.com/font/",
+        "version": "4.0",
+        "checked_at": "2026-12-02",
+        "commercial_use": True,
+        "attribution_required": True,
+        "regions": ["global"],
+        "platforms": ["all"],
+    }])
+    detector = FontInspectionDetector(font_whitelist=whitelist, font_db_dir=cache_dir)
     finding = _scan_one(detector, item, UsageContext(commercial_use="yes"), tmp_path)
 
     assert finding["status"] == "verified_license"
@@ -341,6 +394,9 @@ def test_unindexed_open_source_metadata_stays_candidate_medium(tmp_path: Path) -
     assert finding["status"] == "candidate_match"
     assert finding["risk"] == "medium"
     assert finding["license"]["concluded"] is None
+    assert finding["license"]["detected"] is None
+    assert finding["license"]["declared"] == "SIL Open Font License 1.1"
+    assert finding["evidence"]["candidate_reference_license"] == "OFL-1.1"
     assert finding["coverage"]["database"] == "builtin-font-catalog+name-table"
     assert any("font-db sync" in rec for rec in finding["recommendations"])
 
@@ -408,10 +464,11 @@ def test_backward_compatible_exports_and_conditional_index_guard(tmp_path: Path)
                         "sha256": sha_hex,
                         "path": str(item.absolute_path),
                         "catalog_font_id": "founder-free-four",
+                        "provenance": "official_sync",
                         "display_name": "方正免费商用四款",
-                        "license_category": "conditional_free_commercial",
-                        "license_spdx": "Conditional-Free-Commercial",
-                        "commercial_use": False,
+                        "license_category": "open_source",
+                        "license_spdx": "OFL-1.1",
+                        "commercial_use": True,
                         "redistribution_allowed": False,
                         "embedding_allowed": False,
                         "modification_allowed": False,

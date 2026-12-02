@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from ..font_catalog import FontCatalog, LocalFontIndex
 from ..ledger import FontWhitelist, LyricsCorpus, RightsLedger
 from .article_extract import ArticleInspectionDetector
 from .article_similarity import ArticleSimilarityDetector
@@ -67,9 +68,8 @@ CANONICAL_NAMES: dict[str, str] = {
     "video_pipeline": "video_pipeline",
 }
 
-OPTIONAL_IN_AUTO: frozenset[str] = frozenset(
-    {"scancode", "reuse", "video_pipeline", "screen_font_inspect"}
-)
+OPTIONAL_IN_GROUP_ALIASES = frozenset({"screen_font_inspect"})
+OPTIONAL_IN_AUTO = frozenset({"scancode", "reuse", "video_pipeline"}) | OPTIONAL_IN_GROUP_ALIASES
 
 
 def _build_detector(
@@ -83,10 +83,9 @@ def _build_detector(
     lyrics_corpus: LyricsCorpus | None,
     allow_lyrics_search: bool,
     enable_stem_separation: bool,
-    font_corpus_dir: Path | None = None,
-    font_db_dir: Path | None = None,
+    font_catalog: FontCatalog | None,
+    local_font_index: LocalFontIndex | None,
 ) -> Detector:
-    extra_dirs = [font_corpus_dir] if font_corpus_dir is not None else None
     if canonical == "builtin_code_declarations":
         return BuiltinCodeDeclarationDetector()
     if canonical == "icon_inspect":
@@ -115,13 +114,13 @@ def _build_detector(
     if canonical == "font_inspect":
         return FontInspectionDetector(
             font_whitelist=font_whitelist,
-            font_db_dir=font_db_dir,
-            font_corpus_dirs=extra_dirs,
+            catalog=font_catalog,
+            local_font_index=local_font_index,
         )
     if canonical == "screen_font_inspect":
         return ScreenFontInspectionDetector(
-            font_db_dir=font_db_dir,
-            font_corpus_dirs=extra_dirs,
+            catalog=font_catalog,
+            local_font_index=local_font_index,
         )
     if canonical == "video_pipeline":
         return VideoPipelineDetector(enable_stem_separation=enable_stem_separation)
@@ -144,36 +143,24 @@ def resolve_detectors(
 ) -> tuple[list[Detector], frozenset[str]]:
     """Resolve CLI --detectors specification into topologically ordered (detectors, optional_ids)."""
     cleaned = spec.strip().lower()
-    if not cleaned or cleaned == "auto":
-        detectors = [
-            _build_detector(
-                name,
-                reference_corpus=reference_corpus,
-                searxng_url=searxng_url,
-                network_enabled=network_enabled,
-                rights_ledger=rights_ledger,
-                font_whitelist=font_whitelist,
-                lyrics_corpus=lyrics_corpus,
-                allow_lyrics_search=allow_lyrics_search,
-                enable_stem_separation=enable_stem_separation,
-                font_corpus_dir=font_corpus_dir,
-                font_db_dir=font_db_dir,
-            )
-            for name in TOPOLOGICAL_ORDER
-        ]
-        return detectors, OPTIONAL_IN_AUTO
+    automatic = not cleaned or cleaned == "auto"
+    if automatic:
+        cleaned = "all"
     if cleaned == "none":
         return [], frozenset()
 
     requested: set[str] = set()
+    explicit: set[str] = set()
     for raw_token in cleaned.split(","):
         token = raw_token.strip()
         if not token:
             continue
-        if token in GROUP_ALIASES:
+        if token in CANONICAL_NAMES:
+            canonical = CANONICAL_NAMES[token]
+            requested.add(canonical)
+            explicit.add(canonical)
+        elif token in GROUP_ALIASES:
             requested.update(GROUP_ALIASES[token])
-        elif token in CANONICAL_NAMES:
-            requested.add(CANONICAL_NAMES[token])
         else:
             supported = ", ".join(
                 [
@@ -186,6 +173,14 @@ def resolve_detectors(
             raise ValueError(f"unknown detector '{token}' (supported: {supported})")
 
     ordered_names = [name for name in TOPOLOGICAL_ORDER if name in requested]
+    font_catalog = local_font_index = None
+    if requested & {"font_inspect", "screen_font_inspect"}:
+        font_catalog = FontCatalog.load_builtin()
+        local_font_index = LocalFontIndex.load(
+            cache_dir=font_db_dir,
+            extra_corpus_dirs=[font_corpus_dir] if font_corpus_dir is not None else None,
+            catalog=font_catalog,
+        )
     detectors = [
         _build_detector(
             name,
@@ -197,9 +192,10 @@ def resolve_detectors(
             lyrics_corpus=lyrics_corpus,
             allow_lyrics_search=allow_lyrics_search,
             enable_stem_separation=enable_stem_separation,
-            font_corpus_dir=font_corpus_dir,
-            font_db_dir=font_db_dir,
+            font_catalog=font_catalog,
+            local_font_index=local_font_index,
         )
         for name in ordered_names
     ]
-    return detectors, frozenset()
+    optional = OPTIONAL_IN_AUTO if automatic else (OPTIONAL_IN_GROUP_ALIASES & requested) - explicit
+    return detectors, optional

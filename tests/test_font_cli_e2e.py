@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+import hashlib
+import io
 import json
 from pathlib import Path
 import re
 import struct
+import subprocess
 import sys
+import zipfile
 
-from PIL import Image, ImageDraw, ImageFont
 import pytest
 
 _SRC_DIR = str(Path(__file__).resolve().parents[1] / "src")
@@ -21,6 +24,7 @@ from rights_precheck.detectors.registry import (
     TOPOLOGICAL_ORDER,
     resolve_detectors,
 )
+from rights_precheck.font_catalog import sync_free_fonts
 from rights_precheck.models import Finding
 from rights_precheck.report import _format_evidence_summary
 from rights_precheck.rights_taxonomy import (
@@ -239,7 +243,7 @@ def test_cli_scan_font_file_with_corpus_dir_and_cache_invalidation(
     assert findings1[0]["risk"] == "medium"
     assert findings1[0]["evidence"]["cache_hit"] is False
 
-    # Scan 2: SAME input & SAME output, WITH --font-corpus-dir -> cache invalidated & upgraded!
+    # Adding an unverified corpus changes the cache key without granting a license.
     rc2 = cli.main(
         [
             "scan",
@@ -252,21 +256,28 @@ def test_cli_scan_font_file_with_corpus_dir_and_cache_invalidation(
             "font_inspect",
             "--font-corpus-dir",
             str(corpus_dir),
+            "--export-spdx",
         ]
     )
     assert rc2 == 0
     summary2 = json.loads(capsys.readouterr().out)
-    findings2 = _read_jsonl(Path(summary2["run_directory"]) / "findings.jsonl")
+    run2 = Path(summary2["run_directory"])
+    findings2 = _read_jsonl(run2 / "findings.jsonl")
     assert len(findings2) == 1
     assert findings2[0]["detector"] == "font_inspect"
     assert findings2[0]["evidence"]["cache_hit"] is False
-    assert findings2[0]["status"] == "verified_license"
-    assert findings2[0]["risk"] == "low"
-    assert findings2[0]["license"]["concluded"] == "OFL-1.1"
+    assert findings2[0]["status"] == "candidate_match"
+    assert findings2[0]["risk"] == "medium"
+    assert findings2[0]["license"]["concluded"] is None
+    assert findings2[0]["license"]["detected"] is None
+    assert findings2[0]["evidence"]["local_index_entry"]["provenance"] == "local_name_indexed"
+    assert findings2[0]["evidence"]["candidate_reference_license"] == "OFL-1.1"
+    assert "candidate_ref=" in (run2 / "report.md").read_text(encoding="utf-8")
+    spdx = json.loads((run2 / "spdx.json").read_text(encoding="utf-8"))
+    assert spdx["files"][0]["licenseConcluded"] == "NOASSERTION"
+    assert spdx["files"][0]["licenseInfoInFiles"] == ["NOASSERTION"]
 
-    # Scan 3: index from a distinct local directory into RIGHTS_PRECHECK_FONT_DB_DIR and scan
-    # WITHOUT --font-corpus-dir -> local_index_fingerprint changes (invalidating both Scan 1 and
-    # Scan 2 cache keys) and upgrades to verified_license / low without stale cache hits!
+    # The persisted name index applies the same candidate-only policy.
     indexed_source_dir = tmp_path / "indexed_source"
     indexed_source_dir.mkdir(parents=True, exist_ok=True)
     (indexed_source_dir / "SourceHanSansSC-Regular.ttf").write_bytes(ttf_bytes)
@@ -294,8 +305,46 @@ def test_cli_scan_font_file_with_corpus_dir_and_cache_invalidation(
     findings3 = _read_jsonl(Path(summary3["run_directory"]) / "findings.jsonl")
     assert len(findings3) == 1
     assert findings3[0]["evidence"]["cache_hit"] is False
-    assert findings3[0]["status"] == "verified_license"
-    assert findings3[0]["risk"] == "low"
+    assert findings3[0]["status"] == "candidate_match"
+    assert findings3[0]["risk"] == "medium"
+    assert findings3[0]["license"]["concluded"] is None
+
+    archive = io.BytesIO()
+    with zipfile.ZipFile(archive, "w") as bundle:
+        bundle.writestr("SourceHanSansSC-Regular.otf", ttf_bytes)
+    sync = sync_free_fonts(
+        families=["source-han-sans-sc"], cache_dir=empty_db,
+        opener=lambda _url, _timeout: io.BytesIO(archive.getvalue()),
+    )
+    assert sync["errors"] == []
+
+    args = [
+        "scan", str(input_dir), "--output", str(out_dir), "--context", str(ctx_file),
+        "--detectors", "font_inspect",
+    ]
+    assert cli.main(args) == 0
+    run = Path(json.loads(capsys.readouterr().out)["run_directory"])
+    official, = _read_jsonl(run / "findings.jsonl")
+    assert (official["status"], official["risk"]) == ("verified_license", "low")
+    assert official["license"]["concluded"] == "OFL-1.1"
+    assert official["evidence"]["local_index_entry"]["provenance"] == "official_sync"
+
+    whitelist = tmp_path / "reviewed.json"
+    whitelist.write_text(json.dumps([{
+        "sha256": hashlib.sha256(ttf_bytes).hexdigest(),
+        "license": "Reviewed-Commercial-License",
+        "source_url": "https://example.org/font-license",
+        "version": "2.004",
+        "checked_at": "2026-12-02",
+        "commercial_use": True,
+        "platforms": ["all"],
+        "regions": ["global"],
+    }]), encoding="utf-8")
+    assert cli.main(args + ["--font-whitelist", str(whitelist)]) == 0
+    run = Path(json.loads(capsys.readouterr().out)["run_directory"])
+    reviewed, = _read_jsonl(run / "findings.jsonl")
+    assert (reviewed["status"], reviewed["risk"]) == ("verified_license", "low")
+    assert reviewed["license"]["concluded"] == "Reviewed-Commercial-License"
 
 
 def test_cli_scan_image_with_screen_font_inspect_and_report_rendering(
@@ -303,8 +352,19 @@ def test_cli_scan_image_with_screen_font_inspect_and_report_rendering(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    import socket
+    import urllib.request
+
+    from rights_precheck.detectors.screen_font_inspect import ScreenFontInspectionDetector
+
+    pytest.importorskip("PIL")
+    from PIL import Image, ImageDraw, ImageFont
+
     empty_db = tmp_path / "empty_db"
     monkeypatch.setenv("RIGHTS_PRECHECK_FONT_DB_DIR", str(empty_db))
+    availability = ScreenFontInspectionDetector(font_db_dir=empty_db).check_available()
+    if not availability.available:
+        pytest.skip(availability.reason)
 
     font_path, poster_text = _find_local_render_font()
     if font_path is None:
@@ -319,21 +379,28 @@ def test_cli_scan_image_with_screen_font_inspect_and_report_rendering(
     font = ImageFont.truetype(str(font_path), 56)
     draw.text((48, 92), poster_text, font=font, fill=(18, 18, 22))
     img.save(input_dir / "poster.png")
+    (input_dir / "Inter.ttf").write_bytes(_build_minimal_sfnt_ttf(family="Inter"))
+    ctx = tmp_path / "network-context.json"
+    ctx.write_text(json.dumps({"allow_external_services": True}), encoding="utf-8")
 
-    rc = cli.main(
-        [
-            "scan",
-            str(input_dir),
-            "--output",
-            str(out_dir),
-            "--detectors",
-            "screen_font",
-        ]
-    )
+    calls = []
+
+    def forbid_network(*args, **kwargs):
+        calls.append(args)
+        raise AssertionError("Font scans must never make network requests")
+
+    monkeypatch.setattr(urllib.request, "urlopen", forbid_network)
+    monkeypatch.setattr(socket, "create_connection", forbid_network)
+    args = [
+        "scan", str(input_dir), "--output", str(out_dir), "--detectors", "font_inspect,screen_font",
+        "--context", str(ctx), "--allow-network", "--export-spdx",
+    ]
+    rc = cli.main(args)
     assert rc == 0
     summary = json.loads(capsys.readouterr().out)
     run_dir = Path(summary["run_directory"])
     findings = _read_jsonl(run_dir / "findings.jsonl")
+    assert any(f["detector"] == "font_inspect" for f in findings)
     screen_findings = [f for f in findings if f["detector"] == "screen_font_inspect"]
     assert len(screen_findings) >= 1
 
@@ -348,14 +415,29 @@ def test_cli_scan_image_with_screen_font_inspect_and_report_rendering(
 
     crop_paths = sf["evidence"].get("crop_paths") or []
     assert len(crop_paths) >= 1
-    for rel_crop in crop_paths:
-        assert (run_dir / "work" / "screen_font_inspect" / rel_crop).is_file()
+    assert cli.main(args) == 0
+    rerun_dir = Path(json.loads(capsys.readouterr().out)["run_directory"])
+    assert rerun_dir != run_dir
+    assert calls == []
 
-    report_md = (run_dir / "report.md").read_text(encoding="utf-8")
-    assert "screen_font_inspect" in report_md
-    assert f"crops={len(crop_paths)}" in report_md
-    assert crop_paths[0] in report_md
-    assert "美术作品著作权与字体许可合同义务" in report_md
+    for path, hit in [(run_dir, False), (rerun_dir, True)]:
+        report = (path / "report.md").read_text(encoding="utf-8")
+        assert "美术作品著作权与字体许可合同义务" in report
+        assert f"crops={len(crop_paths)}" in report
+        for finding in _read_jsonl(path / "findings.jsonl"):
+            if finding["detector"] != "screen_font_inspect":
+                continue
+            assert finding["evidence"]["cache_hit"] is hit
+            for relative in finding["evidence"]["crop_paths"]:
+                assert relative.startswith("../../derived/screen_font_inspect/crops/")
+                assert f"]({relative})" in report
+                with Image.open(path / relative) as crop:
+                    assert crop.format == "PNG"
+                    crop.verify()
+        spdx = json.loads((path / "spdx.json").read_text(encoding="utf-8"))
+        poster = next(file for file in spdx["files"] if file["fileName"] == "./poster.png")
+        assert poster["licenseInfoInFiles"] == ["NOASSERTION"]
+        assert poster["licenseConcluded"] == "NOASSERTION"
 
 
 def test_cli_doctor_includes_font_db_and_screen_font_inspect(
@@ -380,6 +462,71 @@ def test_cli_doctor_includes_font_db_and_screen_font_inspect(
     )
     assert "font-db" in font_cap["summary"]
     assert "screen_font_inspect" in font_cap["summary"]
+
+
+def test_cli_startup_without_optional_python_dependencies(tmp_path: Path) -> None:
+    import base64
+
+    code_dir = tmp_path / "code"
+    code_dir.mkdir()
+    (code_dir / "hello.py").write_text("# SPDX-License-Identifier: MIT\nprint('hello')\n", encoding="utf-8")
+    image_dir = tmp_path / "images"
+    image_dir.mkdir()
+    (image_dir / "pixel.png").write_bytes(base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jIh0AAAAASUVORK5CYII="
+    ))
+    script = """
+import contextlib
+import importlib.abc
+import io
+import json
+import os
+from pathlib import Path
+import sys
+from unittest.mock import patch
+
+class BlockOptional(importlib.abc.MetaPathFinder):
+    blocked = {"cv2", "numpy", "PIL", "skimage", "fontTools", "rapidocr_onnxruntime"}
+
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname.partition(".")[0] in self.blocked:
+            raise ModuleNotFoundError(fullname, name=fullname)
+
+sys.meta_path.insert(0, BlockOptional())
+root = Path(sys.argv[1])
+os.environ["RIGHTS_PRECHECK_FONT_DB_DIR"] = str(root / "font-db")
+from rights_precheck.cli import main
+from rights_precheck.detectors.base import AvailabilityResult, WorkspaceDetectorResult
+from rights_precheck.detectors.reuse import ReuseDetector
+from rights_precheck.detectors.scancode import ScanCodeDetector
+
+def run(args):
+    stdout = io.StringIO()
+    with contextlib.redirect_stdout(stdout):
+        assert main(args) == 0, (args, stdout.getvalue())
+    return json.loads(stdout.getvalue())
+
+assert run(["doctor"])["font_db"]["catalog_total"] > 0
+assert run(["font-db", "status", "--dir", str(root / "font-db")])["catalog_total"] > 0
+# Simulate the pre-existing external executable adapters independently of Python imports.
+with contextlib.ExitStack() as stack:
+    for detector in (ScanCodeDetector, ReuseDetector):
+        stack.enter_context(patch.object(detector, "check_available", return_value=AvailabilityResult(True)))
+        stack.enter_context(patch.object(
+            detector, "detect_workspace", return_value=WorkspaceDetectorResult(raw={}, findings_by_asset={}),
+        ))
+    run(["scan", str(root / "code"), "--detectors", "code", "--output", str(root / "code-out")])
+summary = run(["scan", str(root / "images"), "--detectors", "images", "--output", str(root / "image-out")])
+assert summary["failure_count"] == 0
+log = (Path(summary["run_directory"]) / "errors.log").read_text(encoding="utf-8")
+assert "tool_missing" not in log
+assert "optional_tool_unavailable" in log
+"""
+    completed = subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path)], capture_output=True, text=True,
+        encoding="utf-8", timeout=90,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
 
 
 def test_cli_font_db_sync_and_path_validation(
@@ -424,7 +571,7 @@ def test_cli_font_db_sync_and_path_validation(
             "profile": profile,
             "requested_fonts": ["source-han-sans-sc"],
             "synced_fonts": [],
-            "indexed_files": 0,
+            "indexed_files": 1,
             "skipped_no_sync_source": [],
             "errors": [{"font_id": "source-han-sans-sc", "error": "download_failed"}],
         }
@@ -473,6 +620,10 @@ def test_registry_aliases_rights_taxonomy_and_report_evidence_summary() -> None:
     dets, opt = resolve_detectors("auto")
     assert "screen_font_inspect" in opt
     assert [d.detector_id for d in dets][-2:] == ["font_inspect", "screen_font_inspect"]
+    for group in ("all", "images", "fonts", "video"):
+        assert "screen_font_inspect" in resolve_detectors(group)[1]
+    for required in ("screen_font", "screen_font_inspect", "images,screen_font"):
+        assert "screen_font_inspect" not in resolve_detectors(required)[1]
 
     with pytest.raises(ValueError, match="screen_font_inspect"):
         resolve_detectors("totally_unknown_detector")
@@ -492,7 +643,7 @@ def test_registry_aliases_rights_taxonomy_and_report_evidence_summary() -> None:
     assert "字体署名声明义务" in rights[0]["specific_rights"]
     assert "画面字形比对仅作候选预检，不替代原始字库文件核验" in rights[0]["legal_or_license_basis"]
 
-    # Case 1: candidate_match with detected license, score, artistic, crops
+    # Case 1: candidate reference, Top-5 scores, artistic marker, and crop links.
     f_match = Finding(
         finding_id="f1",
         asset_id="a1",
@@ -502,15 +653,26 @@ def test_registry_aliases_rights_taxonomy_and_report_evidence_summary() -> None:
         status="candidate_match",
         risk="low",
         candidate={"title": "思源黑体 SC"},
-        license={"declared": None, "detected": "OFL-1.1", "concluded": None},
+        license={"declared": None, "detected": None, "concluded": None},
         evidence={
             "top1_score": 0.912,
+            "top_candidates": [
+                {"display_name": name, "raw_score": score}
+                for name, score in zip(
+                    ["思源黑体 SC", "Font B", "Font C", "Font D", "Font E", "Font F"],
+                    [0.912, 0.83, 0.79, 0.76, 0.74, 0.72],
+                )
+            ],
+            "candidate_reference_license": "OFL-1.1",
             "artistic_text_detected": True,
             "crop_paths": ["crops/poster_r0.png", "crops/poster_c0_ch0.png"],
         },
     )
     summary_match = _format_evidence_summary(f_match)
     assert "思源黑体 SC" in summary_match
+    assert "candidate_ref=思源黑体 SC(OFL-1.1)" in summary_match
+    assert "candidates=思源黑体 SC(0.91), Font B(0.83)" in summary_match
+    assert "Font E(0.74)" in summary_match and "Font F" not in summary_match
     assert "score=0.912" in summary_match
     assert "artistic=true" in summary_match
     assert "crops=2" in summary_match

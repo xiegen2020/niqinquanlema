@@ -22,6 +22,7 @@ class RunContext:
     target_path: Path | None = None
     input_is_file: bool = False
     on_network_event: Callable[[str], None] | None = None
+    run_dir: Path | None = None
 
     def record_network_event(self, operation: str) -> None:
         if self.on_network_event is not None:
@@ -186,6 +187,12 @@ class Detector(ABC):
         run_ctx: RunContext,
     ) -> WorkspaceDetectorResult:
         raise NotImplementedError(f"{self.detector_id} does not implement detect_workspace()")
+
+    def workspace_cache_inputs(
+        self, items: list["InventoryItem"], run_ctx: RunContext,
+    ) -> Any:
+        """Describe inputs from earlier detectors that affect this workspace result."""
+        return None
 
     def evaluate_with_context(
         self,

@@ -142,16 +142,18 @@ python "$SKILL_DIR/scripts/rights_precheck.py" scan "$TARGET" --output "$PWD/rig
 python "$SKILL_DIR/scripts/rights_precheck.py" font-db status
 python "$SKILL_DIR/scripts/rights_precheck.py" font-db list --script zh
 python "$SKILL_DIR/scripts/rights_precheck.py" font-db index --dir "$LOCAL_FREE_FONTS_DIR"
-# 仅在显式执行 font-db sync 时从内置目录白名单官方 HTTPS 源同步开源免费字体（scan 始终 100% 离线）
+# 仅在显式执行 font-db sync 时访问内置目录白名单中的官方 HTTPS 字体源
 python "$SKILL_DIR/scripts/rights_precheck.py" font-db sync --profile zh-core
 ```
+
+`scan` 中的字库文件核验（`font_inspect`）与画面字形比对（`screen_font_inspect`）始终完全离线，即使同时开启两项联网许可。本地 `font-db index` 与 `--font-corpus-dir` 提供候选样本。字库文件授权结论需要匹配经核验的官方同步构件或逐字体人工审核白名单，并符合当前使用范围。
 
 常用可选参数：
 - `--rights-ledger "$LEDGER_JSON"` / `--lyrics-corpus "$LYRICS_JSON_OR_DIR"` / `--font-whitelist "$FONT_WHITELIST_JSON"` / `--font-corpus-dir "$LOCAL_FREE_FONTS_DIR"` / `--reference-corpus "$REF_DIR"` / `--search-config "$SEARCH_CFG_JSON"`
 - `--detectors auto|none|all|code|icons|articles|audio|images|fonts|screen_font|video|<comma-list>`
 - `--export-spdx`（导出含 SHA-1 与 SHA-256 的 SPDX 2.3 JSON 补充件）
 - `--enable-stem-separation`（可选：配合 `RIGHTS_PRECHECK_DEMUCS_REPO` 本地权重仓库启用离线 Demucs 做深度视频人声/伴奏分离；绝不联网下载权重）
-- 以下 CLI 联网参数**默认排除**，仅用户明确要求且同时传 `--allow-network` 与 `allow_external_services: true` 才允许：`--allow-lyrics-search`、`--searxng-url`、`--allow-private-urls`
+- URL 快照、SearXNG、LRCLIB 和 AcoustID 等其他可选联网功能默认关闭。须明确要求，并同时开启 `--allow-network` 与使用场景中的 `allow_external_services: true`。相关可选参数包括 `--allow-lyrics-search`、`--searxng-url` 和 `--allow-private-urls`。
 
 4. 解析 stdout JSON 摘要（含 `report_path` 与 `web_search_queries_path`），读取 `report.md` 汇报覆盖统计、高/中风险发现、**可能涉及的具体法定权利**与 `review-queue.csv`。
 5. **可选联网补查（宿主 Agent 优先）**：仅当用户明确要求补充联网核查（如搜歌词找对应歌曲、查歌曲版权方与商业授权、查未知文章原文出处或未知商业字体授权）时，优先由宿主 Agent 读取 `web-search-queries.json` 并调用**自身内置免费联网搜索工具**逐条核查；若宿主 Agent 无内置搜索，则提示用户按 `references/search-providers.template.json` 填入任一主流搜索 API 槽位。

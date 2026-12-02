@@ -290,7 +290,8 @@ def infer_rights_implicated(
             screen_specific.append("字体署名声明义务")
             screen_basis += "；候选字体许可要求发布时注明字体来源与版权署名"
         if any("reserved_font_name" in c for c in conditions):
-            screen_specific.append("OFL 保留字体名称（RFN）限制义务")
+            screen_specific.append("保留字体名（RFN）限制义务")
+            screen_basis += "；该字体含保留字体名（RFN），修改或子集化须核对命名限制"
         if "written_commercial_authorization_required" in conditions:
             screen_specific.append("有条件免费商用字库书面商业授权义务")
             screen_basis += "；有条件免费商用字库商业使用前须向字库厂商取得正式书面授权"

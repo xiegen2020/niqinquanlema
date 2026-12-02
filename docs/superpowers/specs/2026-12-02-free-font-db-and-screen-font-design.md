@@ -220,7 +220,7 @@
 
 ## 4. 系统集成、缓存与安全
 
-1. **检测器注册表（[registry.py](file:///E:/AAAAproject/qinquanskill/src/rights_precheck/detectors/registry.py)）**：
+1. **检测器注册表与命令行（[registry.py](../../../src/rights_precheck/detectors/registry.py)、[cli.py](../../../src/rights_precheck/cli.py)）**：
    - `TOPOLOGICAL_ORDER` 末尾加入 `"screen_font_inspect"`（位于 `video_pipeline`、`image_inspect`、`font_inspect` 之后）。
    - `GROUP_ALIASES` 更新：
      - `"fonts": ("font_inspect", "screen_font_inspect")`
@@ -232,7 +232,7 @@
    - `font_inspect` 纳入：`catalog_version`、`local_font_index_fingerprint`、`whitelist_fingerprint`、`rules_version`。
    - `screen_font_inspect` 纳入：`catalog_version`、`local_font_index_fingerprint`、`rapidocr_models_digest`、`rules_version`。
    - 任何一次 `font-db sync` / `font-db index` 或 `--font-corpus-dir` 变更都会自动刷新缓存键，杜绝脏缓存。
-3. **权利分类与报告（[rights_taxonomy.py](file:///E:/AAAAproject/qinquanskill/src/rights_precheck/rights_taxonomy.py)）**：
+3. **权利分类与报告（[rights_taxonomy.py](../../../src/rights_precheck/rights_taxonomy.py)）**：
    - `infer_rights_implicated` 扩展支持 `detector == "screen_font_inspect"`，归类为“美术作品著作权与字体许可合同义务”，并注明“画面字形比对仅作候选预检，不替代原始字库文件核验”。
    - 报告输出中保留 `crops` 相对路径、Top-5 候选字体名与得分、`artistic_text_detected` 标记，便于人工快速核查。
 4. **文件拆分边界与打包配置（防止单文件膨胀与数据丢失）**：

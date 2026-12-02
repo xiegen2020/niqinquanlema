@@ -372,7 +372,10 @@ def probe_optional_python_packages() -> dict[str, dict[str, Any]]:
 
     report: dict[str, dict[str, Any]] = {}
     for spec in OPTIONAL_PYTHON_PACKAGES:
-        found = importlib_util.find_spec(spec["import_name"]) is not None
+        try:
+            found = importlib_util.find_spec(spec["import_name"]) is not None
+        except (ImportError, OSError):
+            found = False
         version: str | None = None
         if found:
             try:
