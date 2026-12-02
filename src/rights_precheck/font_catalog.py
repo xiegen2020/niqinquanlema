@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 import fnmatch
 import functools
 import hashlib
+import http.client
 import importlib
 from importlib import metadata as importlib_metadata
 import importlib.resources
@@ -19,7 +20,10 @@ import stat
 import struct
 import tempfile
 import threading
+import time
 from typing import Any
+import unicodedata
+import urllib.error
 import urllib.parse
 import uuid
 import zipfile
@@ -32,15 +36,29 @@ FONT_DB_ENV_VAR = "RIGHTS_PRECHECK_FONT_DB_DIR"
 LOCAL_INDEX_FILENAME = "local_font_index.json"
 INDEX_SCHEMA_VERSION = "1.0"
 
-MAX_FONT_BYTES = 32 * 1024 * 1024
+MAX_FONT_BYTES = 48 * 1024 * 1024
 MAX_FONT_NAME_TABLE_BYTES = 2 * 1024 * 1024
 MAX_FONT_NAME_RECORDS = 512
 MAX_FONT_SINGLE_RECORD_BYTES = 8192
+MAX_TTC_FACES = 16
 
-MAX_ARCHIVE_BYTES = 120 * 1024 * 1024
-MAX_EXTRACTED_FILE_BYTES = 40 * 1024 * 1024
+MAX_ARCHIVE_BYTES = 180 * 1024 * 1024
+MAX_EXTRACTED_FILE_BYTES = 60 * 1024 * 1024
 MAX_TOTAL_EXTRACTED_BYTES = 500 * 1024 * 1024
 _DOWNLOAD_CHUNK_BYTES = 64 * 1024
+_DOWNLOAD_MAX_ATTEMPTS = 3
+_DOWNLOAD_RETRY_BACKOFF_SECONDS = 0.25
+_RETRYABLE_DOWNLOAD_HTTP_CODES = frozenset({429, 500, 502, 503, 504})
+
+_OPEN_LICENSE_NAME_RE = re.compile(
+    r"(sil\s+open\s+font\s+license|\bofl(?:\s+1\.1|-1\.1)?\b|scripts\.sil\.org/ofl|openfontlicense\.org|"
+    r"apache\s+license(?:,\s*version\s*2\.0)?|apache\.org/licenses/license-2\.0|\bmit\s+license\b)",
+    re.IGNORECASE,
+)
+_PROPRIETARY_LICENSE_PROHIBITION_RE = re.compile(
+    r"(microsoft\s+supplied\s+font|any\s+other\s+use\s+is\s+prohibited|for\s+personal\s+use\s+only|demo\s+only)",
+    re.IGNORECASE,
+)
 
 TARGET_NAME_IDS: dict[int, str] = {
     0: "copyright",
@@ -164,7 +182,7 @@ def _is_within(path: Path, root: Path) -> bool:
 
 
 def _normalize_spaces(text: str) -> str:
-    return " ".join(text.strip().split())
+    return " ".join(unicodedata.normalize("NFKC", str(text)).strip().split())
 
 
 def _strip_style_suffixes(text: str) -> str:
@@ -257,42 +275,18 @@ def _failed_meta(tool: str, version: str, reason: str) -> dict[str, Any]:
     }
 
 
-def parse_sfnt_name_table_stdlib(path: Path) -> dict[str, Any]:
-    """Pure standard-library SFNT (TTF/OTF) `name` table parser for zero-dependency inspection."""
-    font_path = Path(path)
-    try:
-        with font_path.open("rb") as fh:
-            data = fh.read(MAX_FONT_BYTES + 1)
-    except OSError as exc:
-        return _failed_meta("stdlib-sfnt-parser", __version__, f"font read failed: {exc}")
-
-    if len(data) > MAX_FONT_BYTES:
-        return _failed_meta(
-            "stdlib-sfnt-parser",
-            __version__,
-            f"font file exceeded {MAX_FONT_BYTES} byte safety bound",
-        )
-    if len(data) < 12:
-        return _failed_meta(
-            "stdlib-sfnt-parser", __version__, "file too small to be a valid SFNT font"
-        )
-
-    sfnt_version = data[:4]
+def _parse_single_sfnt_offset(data: bytes, sfnt_base: int) -> tuple[dict[str, str], dict[str, list[dict[str, Any]]]] | str:
+    if sfnt_base < 0 or sfnt_base + 12 > len(data):
+        return "file too small to be a valid SFNT font"
+    sfnt_version = data[sfnt_base : sfnt_base + 4]
     if sfnt_version not in {b"\x00\x01\x00\x00", b"OTTO", b"true"}:
-        return _failed_meta(
-            "stdlib-sfnt-parser",
-            __version__,
-            (
-                f"unsupported font container ({font_path.suffix.lower()}) without fontTools "
-                "(install `fonttools` and `brotli` for WOFF/WOFF2/TTC support)"
-            ),
-        )
+        return "unsupported SFNT table header"
 
-    num_tables = struct.unpack(">H", data[4:6])[0]
+    num_tables = struct.unpack(">H", data[sfnt_base + 4 : sfnt_base + 6])[0]
     name_offset: int | None = None
     name_length: int | None = None
     for idx in range(num_tables):
-        rec_start = 12 + idx * 16
+        rec_start = sfnt_base + 12 + idx * 16
         if rec_start + 16 > len(data):
             break
         tag, _checksum, offset, length = struct.unpack(">4sIII", data[rec_start : rec_start + 16])
@@ -302,54 +296,30 @@ def parse_sfnt_name_table_stdlib(path: Path) -> dict[str, Any]:
             break
 
     if name_offset is None or name_length is None or name_length < 6 or name_offset + 6 > len(data):
-        return _failed_meta(
-            "stdlib-sfnt-parser", __version__, "SFNT font missing readable `name` table"
-        )
+        return "SFNT font missing readable `name` table"
     if name_length > MAX_FONT_NAME_TABLE_BYTES:
-        return _failed_meta(
-            "stdlib-sfnt-parser",
-            __version__,
-            f"SFNT font name table exceeded {MAX_FONT_NAME_TABLE_BYTES} byte safety bound",
-        )
+        return f"SFNT font name table exceeded {MAX_FONT_NAME_TABLE_BYTES} byte safety bound"
     name_end = name_offset + name_length
     if name_end > len(data):
-        return _failed_meta(
-            "stdlib-sfnt-parser", __version__, "SFNT font `name` table extends past EOF"
-        )
+        return "SFNT font `name` table extends past EOF"
 
     name_fmt, count, string_offset = struct.unpack(">HHH", data[name_offset : name_offset + 6])
     records_end = name_offset + 6 + count * 12
     if records_end > name_end:
-        return _failed_meta(
-            "stdlib-sfnt-parser",
-            __version__,
-            "SFNT font `name` record array exceeds declared table length",
-        )
+        return "SFNT font `name` record array exceeds declared table length"
 
     struct_end = records_end
     if name_fmt == 1:
         if records_end + 2 > name_end:
-            return _failed_meta(
-                "stdlib-sfnt-parser",
-                __version__,
-                "SFNT font format-1 `name` table missing langTagCount",
-            )
+            return "SFNT font format-1 `name` table missing langTagCount"
         lang_tag_count = struct.unpack(">H", data[records_end : records_end + 2])[0]
         struct_end = records_end + 2 + lang_tag_count * 4
         if struct_end > name_end:
-            return _failed_meta(
-                "stdlib-sfnt-parser",
-                __version__,
-                "SFNT font format-1 langTag records exceed declared table length",
-            )
+            return "SFNT font format-1 langTag records exceed declared table length"
 
     storage_base = name_offset + string_offset
     if storage_base < struct_end or storage_base > name_end:
-        return _failed_meta(
-            "stdlib-sfnt-parser",
-            __version__,
-            "SFNT font `name` string storage offset overlaps header/records or exceeds table bounds",
-        )
+        return "SFNT font `name` string storage offset overlaps header/records or exceeds table bounds"
 
     records_by_id: dict[str, list[dict[str, Any]]] = {}
     summary: dict[str, str] = {}
@@ -384,7 +354,76 @@ def parse_sfnt_name_table_stdlib(path: Path) -> dict[str, Any]:
         )
         if field_name not in summary or platform_id == 3:
             summary[field_name] = decoded[:1000]
+    return summary, records_by_id
 
+
+def parse_sfnt_name_table_stdlib(path: Path) -> dict[str, Any]:
+    """Pure standard-library SFNT (TTF/OTF/TTC/OTC) `name` table parser for zero-dependency inspection."""
+    font_path = Path(path)
+    try:
+        with font_path.open("rb") as fh:
+            data = fh.read(MAX_FONT_BYTES + 1)
+    except OSError as exc:
+        return _failed_meta("stdlib-sfnt-parser", __version__, f"font read failed: {exc}")
+
+    if len(data) > MAX_FONT_BYTES:
+        return _failed_meta(
+            "stdlib-sfnt-parser",
+            __version__,
+            f"font file exceeded {MAX_FONT_BYTES} byte safety bound",
+        )
+    if len(data) < 12:
+        return _failed_meta(
+            "stdlib-sfnt-parser", __version__, "file too small to be a valid SFNT font"
+        )
+
+    sfnt_version = data[:4]
+    if sfnt_version == b"ttcf":
+        num_fonts = struct.unpack(">I", data[8:12])[0]
+        if num_fonts == 0 or 12 + min(num_fonts, MAX_TTC_FACES) * 4 > len(data):
+            return _failed_meta("stdlib-sfnt-parser", __version__, "invalid TTC/OTC collection header")
+        face_count = min(num_fonts, MAX_TTC_FACES)
+        collection_faces: list[dict[str, Any]] = []
+        primary_summary: dict[str, str] = {}
+        primary_records: dict[str, list[dict[str, Any]]] = {}
+        for f_idx in range(face_count):
+            off = struct.unpack(">I", data[12 + f_idx * 4 : 16 + f_idx * 4])[0]
+            parsed = _parse_single_sfnt_offset(data, off)
+            if isinstance(parsed, str):
+                continue
+            f_summary, f_records = parsed
+            collection_faces.append({"face_index": f_idx, "summary": f_summary})
+            if not primary_summary and f_summary:
+                primary_summary = f_summary
+                primary_records = f_records
+        if not collection_faces:
+            return _failed_meta("stdlib-sfnt-parser", __version__, "TTC/OTC collection contained no readable SFNT face")
+        return {
+            "tool": "stdlib-sfnt-parser",
+            "version": __version__,
+            "failed": False,
+            "failure_reason": None,
+            "summary": primary_summary,
+            "raw_records": primary_records,
+            "is_collection": True,
+            "face_count": int(num_fonts),
+            "collection_faces": collection_faces,
+        }
+
+    if sfnt_version not in {b"\x00\x01\x00\x00", b"OTTO", b"true"}:
+        return _failed_meta(
+            "stdlib-sfnt-parser",
+            __version__,
+            (
+                f"unsupported font container ({font_path.suffix.lower()}) without fontTools "
+                "(install `fonttools` and `brotli` for WOFF/WOFF2 support)"
+            ),
+        )
+
+    parsed = _parse_single_sfnt_offset(data, 0)
+    if isinstance(parsed, str):
+        return _failed_meta("stdlib-sfnt-parser", __version__, parsed)
+    summary, records_by_id = parsed
     return {
         "tool": "stdlib-sfnt-parser",
         "version": __version__,
@@ -395,8 +434,51 @@ def parse_sfnt_name_table_stdlib(path: Path) -> dict[str, Any]:
     }
 
 
+def _extract_fonttools_name_records(font: Any) -> tuple[dict[str, str], dict[str, list[dict[str, Any]]]] | str:
+    if "name" not in font:
+        return "font missing name table"
+    raw_name_bytes = font.reader["name"]
+    if len(raw_name_bytes) > MAX_FONT_NAME_TABLE_BYTES:
+        return f"font name table exceeded {MAX_FONT_NAME_TABLE_BYTES} byte safety bound"
+    name_table = font["name"]
+    records_by_id: dict[str, list[dict[str, Any]]] = {}
+    summary: dict[str, str] = {}
+    for rec_idx, rec in enumerate(name_table.names):
+        if rec_idx >= MAX_FONT_NAME_RECORDS:
+            break
+        if rec.nameID not in TARGET_NAME_IDS:
+            continue
+        raw_val = getattr(rec, "string", b"")
+        if isinstance(raw_val, (bytes, bytearray)) and len(raw_val) > MAX_FONT_SINGLE_RECORD_BYTES:
+            decoded = _decode_sfnt_name_bytes(
+                bytes(raw_val[:MAX_FONT_SINGLE_RECORD_BYTES]),
+                int(rec.platformID),
+                int(rec.platEncID),
+            )
+        else:
+            try:
+                decoded = rec.toUnicode().strip()
+            except Exception:
+                continue
+        if not decoded:
+            continue
+        field_name = TARGET_NAME_IDS[rec.nameID]
+        records_by_id.setdefault(str(rec.nameID), []).append(
+            {
+                "field": field_name,
+                "platform_id": int(rec.platformID),
+                "encoding_id": int(rec.platEncID),
+                "language_id": int(rec.langID),
+                "value": decoded[:1000],
+            }
+        )
+        if field_name not in summary or rec.platformID == 3:
+            summary[field_name] = decoded[:1000]
+    return summary, records_by_id
+
+
 def read_font_name_summary(path: Path) -> dict[str, Any]:
-    """Bounded SFNT metadata parser preferring fontTools (lazy) with pure-stdlib fallback."""
+    """Bounded SFNT metadata parser preferring fontTools (lazy) with pure-stdlib fallback (supports TTF/OTF/WOFF/WOFF2/TTC/OTC)."""
     font_path = Path(path)
     try:
         file_size = font_path.stat().st_size
@@ -410,53 +492,57 @@ def read_font_name_summary(path: Path) -> dict[str, Any]:
             f"font file exceeded {MAX_FONT_BYTES} byte safety bound ({file_size} bytes)",
         )
 
+    is_ttc = font_path.suffix.lower() in {".ttc", ".otc"}
+    if not is_ttc:
+        try:
+            with font_path.open("rb") as fh:
+                is_ttc = fh.read(4) == b"ttcf"
+        except OSError:
+            is_ttc = False
+
     try:
         ttlib = importlib.import_module("fontTools.ttLib")
         ft_ver = importlib_metadata.version("fonttools")
-        with ttlib.TTFont(str(font_path), lazy=True) as font:
-            if "name" not in font:
-                return _failed_meta("fonttools", ft_ver, "font missing name table")
-            raw_name_bytes = font.reader["name"]
-            if len(raw_name_bytes) > MAX_FONT_NAME_TABLE_BYTES:
-                return _failed_meta(
-                    "fonttools",
-                    ft_ver,
-                    f"font name table exceeded {MAX_FONT_NAME_TABLE_BYTES} byte safety bound",
-                )
-            name_table = font["name"]
-            records_by_id: dict[str, list[dict[str, Any]]] = {}
-            summary: dict[str, str] = {}
-            for rec_idx, rec in enumerate(name_table.names):
-                if rec_idx >= MAX_FONT_NAME_RECORDS:
-                    break
-                if rec.nameID not in TARGET_NAME_IDS:
-                    continue
-                raw_val = getattr(rec, "string", b"")
-                if isinstance(raw_val, (bytes, bytearray)) and len(raw_val) > MAX_FONT_SINGLE_RECORD_BYTES:
-                    decoded = _decode_sfnt_name_bytes(
-                        bytes(raw_val[:MAX_FONT_SINGLE_RECORD_BYTES]),
-                        int(rec.platformID),
-                        int(rec.platEncID),
-                    )
-                else:
-                    try:
-                        decoded = rec.toUnicode().strip()
-                    except Exception:
+        if is_ttc:
+            ttc = ttlib.TTCollection(str(font_path), lazy=True)
+            try:
+                faces_out: list[dict[str, Any]] = []
+                primary_summary: dict[str, str] = {}
+                primary_records: dict[str, list[dict[str, Any]]] = {}
+                for f_idx, face in enumerate(ttc.fonts[:MAX_TTC_FACES]):
+                    extracted = _extract_fonttools_name_records(face)
+                    if isinstance(extracted, str):
                         continue
-                if not decoded:
-                    continue
-                field_name = TARGET_NAME_IDS[rec.nameID]
-                records_by_id.setdefault(str(rec.nameID), []).append(
-                    {
-                        "field": field_name,
-                        "platform_id": int(rec.platformID),
-                        "encoding_id": int(rec.platEncID),
-                        "language_id": int(rec.langID),
-                        "value": decoded[:1000],
-                    }
-                )
-                if field_name not in summary or rec.platformID == 3:
-                    summary[field_name] = decoded[:1000]
+                    f_summary, f_records = extracted
+                    faces_out.append({"face_index": f_idx, "summary": f_summary})
+                    if not primary_summary and f_summary:
+                        primary_summary = f_summary
+                        primary_records = f_records
+                if not faces_out:
+                    return _failed_meta("fonttools", ft_ver, "TTC/OTC collection missing readable name table")
+                return {
+                    "tool": "fonttools",
+                    "version": ft_ver,
+                    "failed": False,
+                    "failure_reason": None,
+                    "summary": primary_summary,
+                    "raw_records": primary_records,
+                    "is_collection": True,
+                    "face_count": len(ttc.fonts),
+                    "collection_faces": faces_out,
+                }
+            finally:
+                for face in getattr(ttc, "fonts", []):
+                    try:
+                        face.close()
+                    except Exception:
+                        pass
+
+        with ttlib.TTFont(str(font_path), lazy=True) as font:
+            extracted = _extract_fonttools_name_records(font)
+            if isinstance(extracted, str):
+                return _failed_meta("fonttools", ft_ver, extracted)
+            summary, records_by_id = extracted
             return {
                 "tool": "fonttools",
                 "version": ft_ver,
@@ -468,7 +554,7 @@ def read_font_name_summary(path: Path) -> dict[str, Any]:
     except ModuleNotFoundError:
         return parse_sfnt_name_table_stdlib(font_path)
     except Exception as exc:
-        if font_path.suffix.lower() in RENDERABLE_FONT_SUFFIXES:
+        if is_ttc or font_path.suffix.lower() in RENDERABLE_FONT_SUFFIXES:
             fallback = parse_sfnt_name_table_stdlib(font_path)
             if not fallback.get("failed"):
                 return fallback
@@ -794,17 +880,17 @@ class FontCatalog:
             return None
 
         name_candidates = [
-            str(summary.get(k, "")).strip()
+            _normalize_spaces(str(summary.get(k, "")))
             for k in ("family", "full_name", "postscript_name")
             if str(summary.get(k, "")).strip()
         ]
         ps_candidates = [
-            str(summary.get(k, "")).strip()
+            _normalize_spaces(str(summary.get(k, "")))
             for k in ("postscript_name", "full_name", "family")
             if str(summary.get(k, "")).strip()
         ]
         full_probe = " | ".join(
-            str(summary.get(k, "")).strip()
+            _normalize_spaces(str(summary.get(k, "")))
             for k in (
                 "family",
                 "full_name",
@@ -813,6 +899,7 @@ class FontCatalog:
                 "designer",
                 "copyright",
                 "vendor_url",
+                "license_description",
             )
             if str(summary.get(k, "")).strip()
         )
@@ -859,13 +946,14 @@ class FontCatalog:
             "designer",
             "copyright",
             "vendor_url",
+            "license_description",
         ),
     ) -> dict[str, Any] | None:
         """Check whether selected SFNT metadata fields match any commercial_risk_foundries pattern."""
         if not isinstance(summary, dict) or not summary:
             return None
         probe = " | ".join(
-            str(summary.get(k, "")).strip()
+            _normalize_spaces(str(summary.get(k, "")))
             for k in fields
             if str(summary.get(k, "")).strip()
         )
@@ -1403,6 +1491,26 @@ def _matches_include_globs(posix_name: str, include_globs: list[str]) -> bool:
     return False
 
 
+def _get_header_ci(headers: Any, name: str) -> str | None:
+    if headers is None:
+        return None
+    get_fn = getattr(headers, "get", None)
+    if callable(get_fn):
+        val = get_fn(name)
+        if val is not None:
+            return str(val).strip()
+        val_low = get_fn(name.lower())
+        if val_low is not None:
+            return str(val_low).strip()
+    items_fn = getattr(headers, "items", None)
+    if callable(items_fn):
+        target = name.lower()
+        for k, v in items_fn():
+            if str(k).lower() == target and v is not None:
+                return str(v).strip()
+    return None
+
+
 def _download_bounded_stream(
     opener: Any,
     url: str,
@@ -1413,7 +1521,21 @@ def _download_bounded_stream(
 ) -> int:
     stream = opener(url, timeout_seconds)
     total = 0
+    expected_len: int | None = None
     try:
+        headers = getattr(stream, "headers", None)
+        if headers is not None:
+            content_encoding = (_get_header_ci(headers, "Content-Encoding") or "").lower()
+            if content_encoding in {"", "identity"}:
+                raw_len = _get_header_ci(headers, "Content-Length")
+                if raw_len:
+                    try:
+                        parsed_len = int(raw_len)
+                    except ValueError:
+                        parsed_len = 0
+                    if parsed_len > 0:
+                        expected_len = parsed_len
+
         with dest_file.open("xb") as out:
             while True:
                 chunk = stream.read(_DOWNLOAD_CHUNK_BYTES)
@@ -1425,6 +1547,8 @@ def _download_bounded_stream(
                         f"download exceeded maximum allowed size ({max_bytes} bytes)"
                     )
                 out.write(chunk)
+        if expected_len is not None and total < expected_len:
+            raise OSError(f"truncated download: got {total} bytes, expected {expected_len}")
     finally:
         close_fn = getattr(stream, "close", None)
         if callable(close_fn):
@@ -1433,6 +1557,39 @@ def _download_bounded_stream(
             except Exception:
                 pass
     return total
+
+
+def _download_with_retry(
+    opener: Any,
+    url: str,
+    timeout_seconds: float,
+    dest_file: Path,
+    *,
+    max_bytes: int,
+    max_attempts: int = _DOWNLOAD_MAX_ATTEMPTS,
+) -> int:
+    attempts = max(1, int(max_attempts))
+    last_exc: Exception | None = None
+    for attempt in range(1, attempts + 1):
+        try:
+            return _download_bounded_stream(
+                opener, url, timeout_seconds, dest_file, max_bytes=max_bytes,
+            )
+        except (OSError, http.client.HTTPException) as exc:
+            try:
+                dest_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+            last_exc = exc
+            if isinstance(exc, urllib.error.HTTPError) and exc.code not in _RETRYABLE_DOWNLOAD_HTTP_CODES:
+                raise
+            if isinstance(exc, urllib.error.URLError) and "Blocked redirect" in str(exc):
+                raise
+            if attempt >= attempts:
+                raise
+            time.sleep(_DOWNLOAD_RETRY_BACKOFF_SECONDS * attempt)
+    assert last_exc is not None
+    raise last_exc
 
 
 class _FontSyncError(ValueError):
@@ -1462,10 +1619,21 @@ def _verify_staged_font(
             fields=("manufacturer", "designer", "copyright", "vendor_url"),
         )
         if foundry_conflict is not None:
-            raise _FontSyncError(
-                "verification_failed",
-                f"{path.name}: contradictory commercial foundry metadata ({foundry_conflict.get('id')})",
+            allowed_vendors = set(target_entry.get("allowed_vendor_foundries") or [])
+            lic_text = _normalize_spaces(
+                " ".join(
+                    str(meta["summary"].get(k, ""))
+                    for k in ("license_description", "license_info_url")
+                )
             )
+            explicitly_open = bool(_OPEN_LICENSE_NAME_RE.search(lic_text)) and not bool(
+                _PROPRIETARY_LICENSE_PROHIBITION_RE.search(lic_text)
+            )
+            if not (foundry_conflict.get("id") in allowed_vendors and explicitly_open):
+                raise _FontSyncError(
+                    "verification_failed",
+                    f"{path.name}: contradictory commercial foundry metadata ({foundry_conflict.get('id')})",
+                )
 
     return _build_index_entry(
         font_path=path,
@@ -1739,7 +1907,7 @@ def sync_free_fonts(
                     if archive == "none":
                         max_download = min(max_download, MAX_EXTRACTED_FILE_BYTES)
                     try:
-                        _download_bounded_stream(
+                        _download_with_retry(
                             opener, url, timeout_seconds, payload, max_bytes=max_download,
                         )
                     except Exception as exc:

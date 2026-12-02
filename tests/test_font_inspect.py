@@ -150,12 +150,9 @@ def test_synced_open_source_font_auto_verifies_via_local_index(tmp_path: Path) -
         postscript_name="SourceHanSansSC-Regular",
         version="Version 2.004",
     )
-    archive = io.BytesIO()
-    with zipfile.ZipFile(archive, "w") as bundle:
-        bundle.writestr("SourceHanSansSC-Regular.otf", font_bytes)
     result = sync_free_fonts(
         families=["source-han-sans-sc"], cache_dir=cache_dir,
-        opener=lambda _url, _timeout: io.BytesIO(archive.getvalue()),
+        opener=lambda _url, _timeout: io.BytesIO(font_bytes),
     )
     assert result["errors"] == []
     assert result["indexed_files"] == 1

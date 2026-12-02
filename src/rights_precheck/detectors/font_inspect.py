@@ -173,8 +173,9 @@ def _evaluate_matched_entry(
     attribution_required = entry.get("attribution_required") is True
     if attribution_required:
         conditions.append("attribution_required")
-    if entry.get("reserved_font_name"):
-        conditions.append(f"reserved_font_name:{entry['reserved_font_name']}")
+    rfn = entry.get("reserved_font_name")
+    if rfn:
+        conditions.append(f"reserved_font_name:{rfn}")
 
     if usage.commercial_use == "yes":
         if entry.get("commercial_use") is False:
@@ -232,10 +233,12 @@ def _evaluate_matched_entry(
     if platform_gap:
         missing.append(platform_gap.replace("授权台账", "字体白名单"))
 
-    if entry.get("reserved_font_name") and (usage.modifications == "yes" or has_subset):
-        missing.append(
-            f"字体存在 Reserved Font Name（{entry['reserved_font_name']}），修改或子集化版本不得沿用保留字体名"
+    rfn_msg: str | None = None
+    if rfn and has_subset:
+        rfn_msg = (
+            f"字体存在 Reserved Font Name（{rfn}），修改或子集化版本不得沿用保留字体名"
         )
+        missing.append(rfn_msg)
 
     if usage.commercial_use == "unknown":
         missing.append("未明确是否商业使用（commercial_use=unknown），无法完成授权范围最终核验")
@@ -256,12 +259,26 @@ def _evaluate_matched_entry(
             recommendations.append(
                 "该字体许可要求在使用时显著标明字体来源与版权署名（attribution_required）"
             )
+        if rfn:
+            recommendations.append(
+                f"字体存在 Reserved Font Name（{rfn}）：当前文件 SHA-256 为官方原版未修改构件，可直接商用；若后续修改或子集化字体文件本身，须重命名且不得沿用保留字体名"
+            )
         template["recommendations"] = recommendations
     else:
         template["status"] = "needs_information"
         template["risk"] = "medium"
         template["missing_evidence"] = missing
-        template["recommendations"] = [SAFE_OPEN_FONT_RECOMMENDATIONS]
+        if rfn_msg and missing == [rfn_msg]:
+            template["recommendations"] = [
+                f"字体文件 SHA-256 已核验为官方免费商用构件，原版可直接商用；若需修改或子集化字体，请按 Reserved Font Name（{entry['reserved_font_name']}）条款重命名修改后的字体，或保持原版未修改文件分发"
+            ]
+        elif rfn_msg:
+            template["recommendations"] = [
+                f"若需修改或子集化字体，请按 Reserved Font Name（{entry['reserved_font_name']}）条款重命名字体",
+                SAFE_OPEN_FONT_RECOMMENDATIONS,
+            ]
+        else:
+            template["recommendations"] = [SAFE_OPEN_FONT_RECOMMENDATIONS]
     return template
 
 
@@ -368,7 +385,7 @@ class FontInspectionDetector(Detector):
                 "catalog_version": self.catalog.catalog_version,
                 "local_index_fingerprint": self.local_index.fingerprint(),
             },
-            rules_version="font-rules-2026-12-v7",
+            rules_version="font-rules-2026-12-v9",
         )
 
     def check_available(self) -> AvailabilityResult:
@@ -476,6 +493,16 @@ class FontInspectionDetector(Detector):
             has_demo_or_personal = bool(DEMO_OR_PERSONAL_RE.search(combined_text))
             has_subset_hint = bool(SUBSET_HINT_RE.search(combined_text))
             catalog_match = self.catalog.match_metadata(summary)
+            # For TTC/OTC collections, check every parsed face so a commercial face inside a collection is never missed
+            if (not catalog_match or not catalog_match.get("commercial_foundry_hit")) and parsed.get("collection_faces"):
+                for face_info in parsed.get("collection_faces") or []:
+                    face_sum = face_info.get("summary") or {}
+                    face_match = self.catalog.match_metadata(face_sum)
+                    if face_match and face_match.get("commercial_foundry_hit"):
+                        catalog_match = face_match
+                        break
+                    if catalog_match is None and face_match is not None:
+                        catalog_match = face_match
             commercial_foundry_hit = bool(
                 catalog_match and catalog_match.get("commercial_foundry_hit")
             )

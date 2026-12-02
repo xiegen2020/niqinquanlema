@@ -21,9 +21,14 @@
       "source_url": "https://github.com/adobe-fonts/source-han-sans",
       "sync_sources": [
         {
-          "url": "https://github.com/adobe-fonts/source-han-sans/releases/download/2.004R/SourceHanSansSC.zip",
-          "archive": "zip",
-          "include_globs": ["*Regular*.otf", "*Bold*.otf"]
+          "url": "https://raw.githubusercontent.com/adobe-fonts/source-han-sans/release/OTF/SimplifiedChinese/SourceHanSansSC-Regular.otf",
+          "archive": "none",
+          "include_globs": ["SourceHanSansSC-Regular.otf"]
+        },
+        {
+          "url": "https://raw.githubusercontent.com/adobe-fonts/source-han-sans/release/OTF/SimplifiedChinese/SourceHanSansSC-Bold.otf",
+          "archive": "none",
+          "include_globs": ["SourceHanSansSC-Bold.otf"]
         }
       ],
       "notes": "SIL OFL 1.1；可免费商用、嵌入与修改，衍生修改版不得沿用保留字体名 Source Han"
@@ -47,9 +52,14 @@
       "source_url": "https://github.com/adobe-fonts/source-han-serif",
       "sync_sources": [
         {
-          "url": "https://github.com/adobe-fonts/source-han-serif/releases/download/2.003R/SourceHanSerifSC.zip",
-          "archive": "zip",
-          "include_globs": ["*Regular*.otf", "*Bold*.otf"]
+          "url": "https://raw.githubusercontent.com/adobe-fonts/source-han-serif/release/OTF/SimplifiedChinese/SourceHanSerifSC-Regular.otf",
+          "archive": "none",
+          "include_globs": ["SourceHanSerifSC-Regular.otf"]
+        },
+        {
+          "url": "https://raw.githubusercontent.com/adobe-fonts/source-han-serif/release/OTF/SimplifiedChinese/SourceHanSerifSC-Bold.otf",
+          "archive": "none",
+          "include_globs": ["SourceHanSerifSC-Bold.otf"]
         }
       ],
       "notes": "SIL OFL 1.1；可免费商用、嵌入与修改，衍生修改版不得沿用保留字体名 Source Han"
@@ -73,9 +83,9 @@
       "source_url": "https://github.com/adobe-fonts/source-han-mono",
       "sync_sources": [
         {
-          "url": "https://github.com/adobe-fonts/source-han-mono/releases/download/1.002/SourceHanMono.zip",
-          "archive": "zip",
-          "include_globs": ["*Regular*.otf", "*Bold*.otf"]
+          "url": "https://github.com/adobe-fonts/source-han-mono/releases/download/1.002/SourceHanMono.ttc",
+          "archive": "none",
+          "include_globs": ["SourceHanMono.ttc"]
         }
       ],
       "notes": "SIL OFL 1.1；可免费商用与代码/终端排版，衍生版本须遵守保留字体名约定"
@@ -96,12 +106,18 @@
       "modification_allowed": true,
       "attribution_required": false,
       "reserved_font_name": "Noto",
+      "allowed_vendor_foundries": ["monotype_type", "adobe_proprietary"],
       "source_url": "https://github.com/notofonts/noto-cjk",
       "sync_sources": [
         {
-          "url": "https://github.com/notofonts/noto-cjk/releases/download/Sans2.004/06_NotoSansCJKsc.zip",
-          "archive": "zip",
-          "include_globs": ["*Regular*.otf", "*Bold*.otf"]
+          "url": "https://raw.githubusercontent.com/notofonts/noto-cjk/main/Sans/OTF/SimplifiedChinese/NotoSansCJKsc-Regular.otf",
+          "archive": "none",
+          "include_globs": ["NotoSansCJKsc-Regular.otf"]
+        },
+        {
+          "url": "https://raw.githubusercontent.com/notofonts/noto-cjk/main/Sans/OTF/SimplifiedChinese/NotoSansCJKsc-Bold.otf",
+          "archive": "none",
+          "include_globs": ["NotoSansCJKsc-Bold.otf"]
         }
       ],
       "notes": "SIL OFL 1.1；Google Noto 官方简中无衬线字族，修改或子集化不得沿用保留名 Noto"
@@ -122,12 +138,18 @@
       "modification_allowed": true,
       "attribution_required": false,
       "reserved_font_name": "Noto",
+      "allowed_vendor_foundries": ["monotype_type", "adobe_proprietary"],
       "source_url": "https://github.com/notofonts/noto-cjk",
       "sync_sources": [
         {
-          "url": "https://github.com/notofonts/noto-cjk/releases/download/Serif2.003/06_NotoSerifCJKsc.zip",
-          "archive": "zip",
-          "include_globs": ["*Regular*.otf", "*Bold*.otf"]
+          "url": "https://raw.githubusercontent.com/notofonts/noto-cjk/main/Serif/OTF/SimplifiedChinese/NotoSerifCJKsc-Regular.otf",
+          "archive": "none",
+          "include_globs": ["NotoSerifCJKsc-Regular.otf"]
+        },
+        {
+          "url": "https://raw.githubusercontent.com/notofonts/noto-cjk/main/Serif/OTF/SimplifiedChinese/NotoSerifCJKsc-Bold.otf",
+          "archive": "none",
+          "include_globs": ["NotoSerifCJKsc-Bold.otf"]
         }
       ],
       "notes": "SIL OFL 1.1；Google Noto 官方简中衬线字族，修改或子集化不得沿用保留名 Noto"
@@ -229,9 +251,9 @@
       "source_url": "https://github.com/lxgw/LxgwMarkerGothic",
       "sync_sources": [
         {
-          "url": "https://github.com/lxgw/LxgwMarkerGothic/releases/latest/download/LXGWMarkerGothic-Regular.ttf",
-          "archive": "none",
-          "include_globs": ["LXGWMarkerGothic-Regular.ttf"]
+          "url": "https://github.com/lxgw/LxgwMarkerGothic/releases/download/v1.012/LxgwMarkerGothic-v1.012.zip",
+          "archive": "zip",
+          "include_globs": ["*.ttf"]
         }
       ],
       "notes": "SIL OFL 1.1；开源手写马克笔风格字体，支持免费商用"
@@ -252,6 +274,7 @@
       "modification_allowed": true,
       "attribution_required": false,
       "reserved_font_name": "Douyin",
+      "allowed_vendor_foundries": ["founder_type"],
       "source_url": "https://github.com/bytedance/fonts",
       "sync_sources": [
         {
@@ -303,7 +326,7 @@
       "embedding_allowed": true,
       "modification_allowed": true,
       "attribution_required": false,
-      "reserved_font_name": "ZCOOL KuaiLe",
+      "reserved_font_name": null,
       "source_url": "https://github.com/google/fonts/tree/main/ofl/zcoolkuaile",
       "sync_sources": [
         {
@@ -1621,9 +1644,9 @@
       "source_url": "https://github.com/rsms/inter",
       "sync_sources": [
         {
-          "url": "https://github.com/rsms/inter/releases/download/v4.1/Inter-4.1.zip",
-          "archive": "zip",
-          "include_globs": ["*Regular*.ttf", "*Bold*.ttf"]
+          "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/inter/Inter%5Bopsz%2Cwght%5D.ttf",
+          "archive": "none",
+          "include_globs": ["Inter*.ttf"]
         }
       ],
       "notes": "SIL OFL 1.1；UI 与正文主流开源无衬线字体，可免费商用与嵌入"
@@ -1637,7 +1660,7 @@
       "scripts": ["latin"],
       "style": "sans",
       "license_category": "open_source",
-      "license_spdx": "Apache-2.0",
+      "license_spdx": "OFL-1.1",
       "commercial_use": true,
       "redistribution_allowed": true,
       "embedding_allowed": true,
@@ -1652,7 +1675,7 @@
           "include_globs": ["Roboto*.ttf"]
         }
       ],
-      "notes": "Apache-2.0（部分新版本含 OFL-1.1）；Android 与 Web 常用开源无衬线体，可免费商用"
+      "notes": "SIL OFL 1.1（Google Fonts 现行版本；早期 2.x 曾使用 Apache-2.0）；Android 与 Web 常用开源无衬线体，可免费商用"
     },
     {
       "font_id": "roboto-mono",
@@ -1663,7 +1686,7 @@
       "scripts": ["latin"],
       "style": "mono",
       "license_category": "open_source",
-      "license_spdx": "Apache-2.0",
+      "license_spdx": "OFL-1.1",
       "commercial_use": true,
       "redistribution_allowed": true,
       "embedding_allowed": true,
@@ -1673,12 +1696,12 @@
       "source_url": "https://github.com/googlefonts/RobotoMono",
       "sync_sources": [
         {
-          "url": "https://raw.githubusercontent.com/google/fonts/main/apache/robotomono/RobotoMono%5Bwght%5D.ttf",
+          "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/robotomono/RobotoMono%5Bwght%5D.ttf",
           "archive": "none",
           "include_globs": ["RobotoMono*.ttf"]
         }
       ],
-      "notes": "Apache-2.0；等宽开源字体，可免费商用并随软件分发"
+      "notes": "SIL OFL 1.1（Google Fonts 现行版本）；等宽开源字体，可免费商用并随软件分发"
     },
     {
       "font_id": "open-sans",
@@ -1696,6 +1719,7 @@
       "modification_allowed": true,
       "attribution_required": false,
       "reserved_font_name": "Open Sans",
+      "allowed_vendor_foundries": ["monotype_type"],
       "source_url": "https://github.com/googlefonts/opensans",
       "sync_sources": [
         {
@@ -1803,9 +1827,9 @@
       "source_url": "https://github.com/adobe-fonts/source-sans",
       "sync_sources": [
         {
-          "url": "https://github.com/adobe-fonts/source-sans/releases/download/3.052R/Source_Sans_3.zip",
-          "archive": "zip",
-          "include_globs": ["*Regular*.ttf", "*Regular*.otf"]
+          "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/sourcesans3/SourceSans3%5Bwght%5D.ttf",
+          "archive": "none",
+          "include_globs": ["SourceSans3*.ttf"]
         }
       ],
       "notes": "SIL OFL 1.1；Adobe 开源西文无衬线体，可免费商用"
@@ -1829,9 +1853,9 @@
       "source_url": "https://github.com/adobe-fonts/source-serif",
       "sync_sources": [
         {
-          "url": "https://github.com/adobe-fonts/source-serif/releases/download/4.005R/source-serif-4.005.zip",
-          "archive": "zip",
-          "include_globs": ["*Regular*.ttf", "*Regular*.otf"]
+          "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/sourceserif4/SourceSerif4%5Bopsz%2Cwght%5D.ttf",
+          "archive": "none",
+          "include_globs": ["SourceSerif4*.ttf"]
         }
       ],
       "notes": "SIL OFL 1.1；Adobe 开源西文衬线体，可免费商用"
@@ -1855,9 +1879,9 @@
       "source_url": "https://github.com/adobe-fonts/source-code-pro",
       "sync_sources": [
         {
-          "url": "https://github.com/adobe-fonts/source-code-pro/releases/download/2.042R-u%2F1.062R-i%2F1.026R-vf/OTF-source-code-pro-2.042R-u_1.062R-i.zip",
-          "archive": "zip",
-          "include_globs": ["*Regular*.otf", "*Bold*.otf"]
+          "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/sourcecodepro/SourceCodePro%5Bwght%5D.ttf",
+          "archive": "none",
+          "include_globs": ["SourceCodePro*.ttf"]
         }
       ],
       "notes": "SIL OFL 1.1；Adobe 开源等宽代码字体，可免费商用"
@@ -1881,9 +1905,9 @@
       "source_url": "https://github.com/JetBrains/JetBrainsMono",
       "sync_sources": [
         {
-          "url": "https://github.com/JetBrains/JetBrainsMono/releases/download/v2.304/JetBrainsMono-2.304.zip",
-          "archive": "zip",
-          "include_globs": ["*Regular.ttf", "*Bold.ttf"]
+          "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/jetbrainsmono/JetBrainsMono%5Bwght%5D.ttf",
+          "archive": "none",
+          "include_globs": ["JetBrainsMono*.ttf"]
         }
       ],
       "notes": "SIL OFL 1.1；JetBrains 开源开发者字体，可免费商用与嵌入"
@@ -1907,9 +1931,9 @@
       "source_url": "https://github.com/tonsky/FiraCode",
       "sync_sources": [
         {
-          "url": "https://github.com/tonsky/FiraCode/releases/download/6.2/Fira_Code_v6.2.zip",
-          "archive": "zip",
-          "include_globs": ["*Regular.ttf", "*Bold.ttf"]
+          "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/firacode/FiraCode%5Bwght%5D.ttf",
+          "archive": "none",
+          "include_globs": ["FiraCode*.ttf"]
         }
       ],
       "notes": "SIL OFL 1.1；连字编程等宽字体，可免费商用"
@@ -2406,6 +2430,7 @@
       "modification_allowed": true,
       "attribution_required": false,
       "reserved_font_name": "Noto",
+      "allowed_vendor_foundries": ["monotype_type"],
       "source_url": "https://github.com/notofonts/latin-greek-cyrillic",
       "sync_sources": [
         {
@@ -2432,6 +2457,7 @@
       "modification_allowed": true,
       "attribution_required": false,
       "reserved_font_name": "Noto",
+      "allowed_vendor_foundries": ["monotype_type"],
       "source_url": "https://github.com/notofonts/latin-greek-cyrillic",
       "sync_sources": [
         {
@@ -2458,6 +2484,7 @@
       "modification_allowed": true,
       "attribution_required": false,
       "reserved_font_name": "Noto",
+      "allowed_vendor_foundries": ["monotype_type"],
       "source_url": "https://github.com/notofonts/latin-greek-cyrillic",
       "sync_sources": [
         {
@@ -2474,9 +2501,25 @@
       "id": "microsoft_proprietary_system",
       "foundry": "Microsoft / 北大方正（微软专有系统字库）",
       "patterns": [
-        "(microsoft\\s*yahei|微软雅黑|msyh|simhei|simsun|nsimsun|kaiti|fangsong|dengxian|等线|segoe\\s*ui|calibri|cambria|consolas|arial\\s+unicode)"
+        "(microsoft\\s*yahei|微软雅黑|msyh|simhei|simsun|nsimsun|kaiti|fangsong|dengxian|等线|segoe\\s*ui|calibri|cambria|consolas|arial\\s+unicode|microsoft\\s+supplied\\s+font)"
       ],
       "risk_note": "Windows 预装系统字体须严格区分“已渲染内容输出”与“字库文件嵌入/再分发”：微软 Font FAQ 明确禁止未经另行授权提取、修改、Webfont 转换或打包分发字库文件本身；且微软雅黑等字形由微软委托北大方正设计，在部分商业宣传/独立发布场景存在字库厂商维权风险，请按具体版本许可条款核验或改用已审核开放字体"
+    },
+    {
+      "id": "zhongyi_type",
+      "foundry": "中易字库（北京中易中标电子信息技术有限公司）",
+      "patterns": [
+        "(中易中标|北京中易|zhongyi|simhei|simsun|nsimsun|simkai|simfang|(?:^|\\|\\s*)(?:黑体|宋体|新宋体|楷体|仿宋)(?:\\s*\\||$))"
+      ],
+      "risk_note": "中易商业字库（Windows 预装黑体/宋体/楷体/仿宋等）严禁未经中易授权提取、打包嵌入软件/网页或用于高风险商业独立发布，请向中易取得书面商业授权或替换为思源黑体/思源宋体/霞鹜文楷等开源字库"
+    },
+    {
+      "id": "sinotype_type",
+      "foundry": "华文字库（常州华文印刷新技术有限公司 / SinoType）",
+      "patterns": [
+        "(常州华文|sinotype|华文宋体|华文黑体|华文楷体|华文仿宋|华文中宋|华文细黑|华文行楷|华文新魏|华文彩云|华文琥珀|华文隶书|(?:\\b|_)st(?:song|heiti|kaiti|fangsong|zhongsong|xihei|xingkai|xinwei|caiyun|hupo|lishu)\\b)"
+      ],
+      "risk_note": "常州华文（SinoType）商业字库（华文宋体/华文楷体/华文行楷等）版权所有，商业发布、嵌入或打包分发须向华文取得书面商业授权，或替换为已核验开源字库"
     },
     {
       "id": "apple_proprietary_system",

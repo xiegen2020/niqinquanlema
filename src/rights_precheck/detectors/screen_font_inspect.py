@@ -497,7 +497,21 @@ def _parse_ocr_rec_results(
         except Exception:
             continue
         bbox = _poly_to_bbox(poly, img_w, img_h)
-        if (bbox[2] - bbox[0]) < 2.0 or (bbox[3] - bbox[1]) < 2.0:
+        bw = bbox[2] - bbox[0]
+        bh = bbox[3] - bbox[1]
+        if bw < 2.0 or bh < 2.0:
+            continue
+        if bh > bw * 3.5 and conf < 0.78:
+            continue
+        alnum_cjk = "".join(ch for ch in text if ch.isalnum() or "\u3400" <= ch <= "\u9fff")
+        if not alnum_cjk:
+            continue
+        char_h = _estimate_poly_char_height(poly)
+        if len(alnum_cjk) <= 2 and char_h < 10.0:
+            continue
+        if len(alnum_cjk) == 1 and conf < 0.85:
+            continue
+        if len(alnum_cjk) == 2 and conf < 0.72:
             continue
         word_boxes = _parse_word_boxes(item, inv_sx=inv_sx, inv_sy=inv_sy, img_w=img_w, img_h=img_h)
         regions.append(
@@ -508,7 +522,7 @@ def _parse_ocr_rec_results(
                 ocr_conf=conf,
                 scale=scale_label,
                 word_boxes=word_boxes,
-                char_height_px=_estimate_poly_char_height(poly),
+                char_height_px=char_h,
             )
         )
     return regions
@@ -551,6 +565,29 @@ def _parse_ocr_det_only_boxes(
             continue
         boxes.append((poly, bbox))
     return boxes
+
+
+def _det_only_crop_has_text_structure(image_bgr: np.ndarray, bbox: list[float]) -> bool:
+    """Reject blurry stage bokeh or low-contrast gradients lacking crisp glyph stroke edges."""
+    if image_bgr is None or image_bgr.size == 0 or len(bbox) < 4:
+        return False
+    img_h, img_w = image_bgr.shape[:2]
+    x1 = max(0, min(img_w - 1, int(math.floor(bbox[0]))))
+    y1 = max(0, min(img_h - 1, int(math.floor(bbox[1]))))
+    x2 = max(x1 + 1, min(img_w, int(math.ceil(bbox[2]))))
+    y2 = max(y1 + 1, min(img_h, int(math.ceil(bbox[3]))))
+    crop = image_bgr[y1:y2, x1:x2]
+    if crop.size == 0 or crop.shape[0] < 4 or crop.shape[1] < 4:
+        return False
+    gray = crop if crop.ndim == 2 else cv2.cvtColor(_composite_alpha_to_bgr(crop), cv2.COLOR_BGR2GRAY)
+    p5, p95 = np.percentile(gray, (5, 95))
+    if float(p95 - p5) < 35.0:
+        return False
+    if float(cv2.Laplacian(gray, cv2.CV_64F).var()) < 120.0:
+        return False
+    edges = cv2.Canny(gray, 70, 150)
+    edge_ratio = float(np.count_nonzero(edges)) / float(edges.size)
+    return edge_ratio >= 0.015
 
 
 def _convert_precomputed_ocr(
@@ -612,6 +649,10 @@ def _convert_precomputed_ocr(
         )
         ch_h = float(entry.get("char_height_px") or 0.0) or _estimate_poly_char_height(poly)
         rec_failed = not bool(text)
+        if not rec_failed:
+            alnum_cjk = "".join(ch for ch in text if ch.isalnum() or "\u3400" <= ch <= "\u9fff")
+            if not alnum_cjk:
+                continue
         regions.append(
             DetectedTextRegion(
                 poly=poly,
@@ -772,7 +813,7 @@ def detect_text_regions_multiscale(
                     sc_conf = float(first[1])
                 except Exception:
                     sc_conf = 0.0
-                if len(sc_text) == 1 and sc_conf > 0.0:
+                if len(sc_text) == 1 and sc_conf >= 0.65 and (sc_text.isalnum() or "\u3400" <= sc_text <= "\u9fff"):
                     full_poly = [
                         [0.0, 0.0],
                         [float(img_w), 0.0],
@@ -791,7 +832,7 @@ def detect_text_regions_multiscale(
                         )
                     )
 
-    # Det-only safety pass on both normal and downscaled images
+    # Det-only safety pass on both normal and downscaled images (strict threshold to prevent natural-photo texture FPs)
     det_candidates: list[tuple[list[list[float]], list[float]]] = []
     raw_det_norm = _call_ocr_engine(
         engine,
@@ -799,7 +840,7 @@ def detect_text_regions_multiscale(
         use_det=True,
         use_cls=False,
         use_rec=False,
-        box_thresh=0.40,
+        box_thresh=0.78,
         unclip_ratio=2.0,
         return_word_box=False,
     )
@@ -815,7 +856,7 @@ def detect_text_regions_multiscale(
             use_det=True,
             use_cls=False,
             use_rec=False,
-            box_thresh=0.40,
+            box_thresh=0.78,
             unclip_ratio=2.0,
             return_word_box=False,
         )
@@ -825,14 +866,21 @@ def detect_text_regions_multiscale(
             )
         )
 
+    use_real_engine = ocr_engine_factory is None
     rec_only = [r for r in recognized_regions if (not r.rec_failed) and bool(r.text.strip())]
     all_regions: list[DetectedTextRegion] = list(recognized_regions)
     for det_poly, det_bbox in det_candidates:
+        bw = float(det_bbox[2] - det_bbox[0])
+        bh = float(det_bbox[3] - det_bbox[1])
+        if bw < 18.0 or bh < 16.0 or (bw * bh) < 400.0:
+            continue
         if any(
             _bbox_iou(det_bbox, rec_r.bbox) >= 0.35
             or _bbox_contained_in(det_bbox, rec_r.bbox) >= 0.75
             for rec_r in rec_only
         ):
+            continue
+        if use_real_engine and not _det_only_crop_has_text_structure(image_bgr, det_bbox):
             continue
         all_regions.append(
             DetectedTextRegion(
@@ -1697,7 +1745,7 @@ def select_discriminative_chars(
 # Part 2: Coarse-to-Fine Glyph Matcher, Multi-Char Voter & Detector
 # ---------------------------------------------------------------------------
 
-SCREEN_FONT_RULES_VERSION = "screen-font-2026-12-v2"
+SCREEN_FONT_RULES_VERSION = "screen-font-2026-12-v3"
 _FONT_HANDLE_CACHE_MAX = 64
 _GLYPH_FEATURE_CACHE_MAX = 4096
 _NOTDEF_PROBE_CHAR = "\U0010fffe"
@@ -2243,6 +2291,17 @@ class LocalFreeFontGlyphMatcher:
                 top2_hits += 1
         consensus_ratio = round(float(top2_hits) / float(max(1, top1_matches)), 4)
 
+        same_script_fids: set[str] = set()
+        for c in candidates_out:
+            if len(cjk_indices) > 0:
+                if int(c.get("cjk_matched") or 0) > 0:
+                    same_script_fids.add(str(c["font_id"]))
+            elif len(latin_indices) > 0:
+                if int(c.get("latin_matched") or 0) > 0:
+                    same_script_fids.add(str(c["font_id"]))
+            else:
+                same_script_fids.add(str(c["font_id"]))
+
         return {
             "matched_chars": int(top1_matches),
             "coverage_ratio": round(top1_matches / total_attempted, 4),
@@ -2250,6 +2309,7 @@ class LocalFreeFontGlyphMatcher:
             "latin_total": len(latin_indices),
             "total_chars_attempted": int(total_attempted),
             "distinct_fonts_compared": int(len(compared_font_ids)),
+            "same_script_fonts_compared": int(len(same_script_fids)),
             "top1_score": round(float(top1_raw), 4),
             "top2_score": top2_score,
             "margin": margin,
@@ -2376,9 +2436,22 @@ def evaluate_screen_font_cluster(
     # High-confidence matches on `free_commercial_proprietary` (Alibaba PuHuiTi, MiSans, OPPO Sans,
     # Honor Sans, DingTalk JinBuTi, Kingsoft Cloud Font) therefore STILL yield `candidate_match / low`
     # while surfacing attribution, trademark, and non-embedding/non-redistribution notes.
+    raw_same_script = match_result.get("same_script_fonts_compared")
+    raw_distinct = match_result.get("distinct_fonts_compared")
+    comparable_fonts = (
+        int(raw_same_script)
+        if raw_same_script is not None
+        else (int(raw_distinct) if raw_distinct is not None else 0)
+    )
+    cjk_total = int(match_result.get("cjk_total") or 0)
+    latin_total = int(match_result.get("latin_total") or 0)
+    is_pure_latin = cjk_total == 0 and latin_total > 0
+    min_matched_chars = 4 if is_pure_latin else 3
+    min_top1_score = 0.91 if is_pure_latin else 0.82
     is_high_confidence = (
-        matched_chars >= 3
-        and top1_score >= 0.82
+        matched_chars >= min_matched_chars
+        and comparable_fonts >= 3
+        and top1_score >= min_top1_score
         and margin is not None
         and margin >= 0.04
         and consensus_ratio >= 0.60
@@ -2411,14 +2484,28 @@ def evaluate_screen_font_cluster(
             )
         return "candidate_match", "low", conditions, missing, recs
 
-    # 6. Medium-confidence / insufficient chars (< 3, including single-char) / small margin / low consensus
+    # 6. Medium-confidence / insufficient chars / pure-Latin collision guard / small margin / low consensus
     missing = list(missing_scripts)
-    if matched_chars < 3:
+    if matched_chars < min_matched_chars:
+        if is_pure_latin:
+            missing.append(
+                f"纯拉丁无衬线字形跨字库撞脸风险较高，有效可比对单字数不足（{matched_chars} < {min_matched_chars}），请核验原始设计源文件实际字体"
+            )
+        else:
+            missing.append(
+                f"有效可比对单字数不足（{matched_chars} < 3，单字或极少字符易与商业字体撞脸，按存疑处理）"
+            )
+    if comparable_fonts < 3:
         missing.append(
-            f"有效可比对单字数不足（{matched_chars} < 3，单字或极少字符易与商业字体撞脸，按存疑处理）"
+            f"本地同文字体系对比字库样本不足（仅对比 {comparable_fonts} 套 < 3，避免闭集撞脸误放行；建议执行 `rights-precheck font-db sync` 补充更多开源样本）"
         )
-    if top1_score < 0.82:
-        missing.append(f"最高候选得分处于中等区间（{top1_score:.3f} < 0.82）")
+    if top1_score < min_top1_score:
+        if is_pure_latin and top1_score >= 0.82:
+            missing.append(
+                f"纯拉丁无衬线字形跨字库撞脸风险较高，最高候选得分（{top1_score:.3f} < {min_top1_score:.2f}）未达到纯拉丁直接放行阈值，请核验设计源文件实际字体"
+            )
+        else:
+            missing.append(f"最高候选得分处于中等区间（{top1_score:.3f} < {min_top1_score:.2f}）")
     if margin is None:
         missing.append("缺少可比较的第二个候选字体，无法计算候选分差")
     elif margin < 0.04:
@@ -3237,6 +3324,7 @@ class ScreenFontInspectionDetector(Detector):
                 "latin_total": match_result.get("latin_total", 0),
                 "total_chars_attempted": match_result.get("total_chars_attempted", 0),
                 "distinct_fonts_compared": match_result.get("distinct_fonts_compared", 0),
+                "same_script_fonts_compared": match_result.get("same_script_fonts_compared"),
                 "top1_score": match_result.get("top1_score"),
                 "top2_score": match_result.get("top2_score"),
                 "margin": match_result.get("margin"),
@@ -3404,6 +3492,7 @@ class ScreenFontInspectionDetector(Detector):
                     "cjk_total": ev.get("cjk_total", 0),
                     "latin_total": ev.get("latin_total", 0),
                     "distinct_fonts_compared": ev.get("distinct_fonts_compared", 0),
+                    "same_script_fonts_compared": ev.get("same_script_fonts_compared"),
                     "top1_score": ev.get("top1_score"),
                     "top2_score": ev.get("top2_score"),
                     "margin": ev.get("margin"),

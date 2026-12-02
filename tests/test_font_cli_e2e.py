@@ -309,12 +309,9 @@ def test_cli_scan_font_file_with_corpus_dir_and_cache_invalidation(
     assert findings3[0]["risk"] == "medium"
     assert findings3[0]["license"]["concluded"] is None
 
-    archive = io.BytesIO()
-    with zipfile.ZipFile(archive, "w") as bundle:
-        bundle.writestr("SourceHanSansSC-Regular.otf", ttf_bytes)
     sync = sync_free_fonts(
         families=["source-han-sans-sc"], cache_dir=empty_db,
-        opener=lambda _url, _timeout: io.BytesIO(archive.getvalue()),
+        opener=lambda _url, _timeout: io.BytesIO(ttf_bytes),
     )
     assert sync["errors"] == []
 
@@ -452,6 +449,8 @@ def test_cli_doctor_includes_font_db_and_screen_font_inspect(
     assert "font_db" in payload
     assert payload["font_db"]["catalog_total"] >= 100
     assert "screen_font_inspect" in payload["topological_detectors"]
+    assert "screen_font_inspect" in payload["builtin_detectors"]
+    assert "video_pipeline" in payload["builtin_detectors"]
     font_idx = payload["topological_detectors"].index("font_inspect")
     assert payload["topological_detectors"][font_idx + 1] == "screen_font_inspect"
 

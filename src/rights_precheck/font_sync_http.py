@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import http.client
 import ssl
+import time
 from typing import Any
 import urllib.error
 import urllib.parse
@@ -9,6 +11,8 @@ import urllib.request
 from . import __version__
 
 MAX_SYNC_REDIRECTS = 5
+_RETRYABLE_HTTP_CODES = frozenset({429, 500, 502, 503, 504})
+_DEFAULT_SYNC_ATTEMPTS = 3
 
 
 _GITHUB_RELEASE_HOSTS = frozenset({
@@ -44,7 +48,7 @@ class _HTTPSOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, resolved)
 
 
-def open_https_font_source(url: str, timeout: float) -> Any:
+def open_https_font_source(url: str, timeout: float, *, max_attempts: int = _DEFAULT_SYNC_ATTEMPTS) -> Any:
     parsed = urllib.parse.urlparse(url)
     if (
         not url.startswith("https://")
@@ -55,15 +59,34 @@ def open_https_font_source(url: str, timeout: float) -> Any:
     ):
         raise ValueError(f"Refusing non-HTTPS or unsafe sync URL: {url}")
 
-    director = urllib.request.OpenerDirector()
-    director.add_handler(urllib.request.ProxyHandler())
-    director.add_handler(urllib.request.HTTPSHandler(context=ssl.create_default_context()))
-    director.add_handler(_HTTPSOnlyRedirectHandler(parsed.hostname))
-    director.add_handler(urllib.request.HTTPErrorProcessor())
-    director.add_handler(urllib.request.HTTPDefaultErrorHandler())
-    director.add_handler(urllib.request.UnknownHandler())
-    request = urllib.request.Request(
-        url,
-        headers={"User-Agent": f"rights-precheck/{__version__}"},
-    )
-    return director.open(request, timeout=timeout)
+    attempts = max(1, int(max_attempts))
+    last_exc: Exception | None = None
+    for attempt in range(1, attempts + 1):
+        director = urllib.request.OpenerDirector()
+        director.add_handler(urllib.request.ProxyHandler())
+        director.add_handler(urllib.request.HTTPSHandler(context=ssl.create_default_context()))
+        director.add_handler(_HTTPSOnlyRedirectHandler(parsed.hostname))
+        director.add_handler(urllib.request.HTTPErrorProcessor())
+        director.add_handler(urllib.request.HTTPDefaultErrorHandler())
+        director.add_handler(urllib.request.UnknownHandler())
+        request = urllib.request.Request(
+            url,
+            headers={"User-Agent": f"rights-precheck/{__version__}"},
+        )
+        try:
+            return director.open(request, timeout=timeout)
+        except urllib.error.HTTPError as exc:
+            last_exc = exc
+            if exc.code not in _RETRYABLE_HTTP_CODES or attempt >= attempts:
+                raise
+        except urllib.error.URLError as exc:
+            last_exc = exc
+            if "Blocked redirect" in str(exc) or attempt >= attempts:
+                raise
+        except (ssl.SSLError, TimeoutError, http.client.HTTPException, OSError) as exc:
+            last_exc = exc
+            if attempt >= attempts:
+                raise
+        time.sleep(min(1.0 * attempt, 3.0))
+    assert last_exc is not None
+    raise last_exc
