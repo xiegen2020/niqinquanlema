@@ -198,7 +198,20 @@ BRAND_TRADEMARK_KEYWORDS: frozenset[str] = frozenset({
     "twitter", "youtube", "linkedin", "whatsapp", "telegram", "discord", "slack",
     "figma", "adobe", "visa", "mastercard", "paypal", "stripe", "amazon", "aws",
     "huawei", "harmonyos", "xiaomi", "bytedance", "tencent", "alibaba",
+    "nike", "adidas", "puma", "mercedes", "benz", "mercedes-benz", "bmw", "audi",
+    "tesla", "toyota", "honda", "hdmi", "usb", "bluetooth", "wikimedia", "wikipedia",
+    "python", "react", "docker", "kubernetes", "linux", "ubuntu", "spotify", "netflix",
+    "disney", "starbucks", "mcdonalds", "cocacola", "coca-cola", "pepsi", "sony",
+    "samsung", "nintendo", "playstation", "xbox", "intel", "amd", "nvidia", "qualcomm",
+    "oracle", "ibm", "cisco", "sap", "salesforce", "shopify", "uber", "airbnb", "reddit",
+    "pinterest", "snapchat", "twitch", "steam", "chrome", "firefox", "safari", "edge",
+    "cloudflare", "vercel", "supabase", "meituan", "pinduoduo", "kuaishou", "zhihu",
+    "netease", "sina", "sohu", "unionpay", "didi", "oppo", "vivo", "honor", "lenovo",
+    "dji", "byd", "nio", "geely",
 })
+_AMBIGUOUS_BRAND_WORDS = {"chrome", "edge", "honor", "python", "react", "safari", "steam", "twitch"}
+_BRAND_CONTEXT_WORDS = {"brand", "brands", "browser", "language", "logo", "microsoft"}
+_ICON_NAME_MARKERS = {"ic", "icon", "ico", "svg"}
 
 # Regexes for static icon references in code / HTML / CSS
 ALICDN_ICONFONT_RE = re.compile(
@@ -461,6 +474,10 @@ def _collect_static_iconify_references(raw_text: str, *, is_markup_root: bool = 
         next_pos, _ = _skip_ws_and_comments(raw_text, pos, allow_html_comments=False)
         return next_pos
 
+    def _collect_data_icon(frame: dict[str, Any]) -> None:
+        if frame.get("iconify_class") or str(frame.get("tag")).lower() == "iconify-icon":
+            results.extend(frame.get("data_icon_hits", []))
+
     while i < n:
         frame = stack[-1]
         mode = frame["mode"]
@@ -496,6 +513,7 @@ def _collect_static_iconify_references(raw_text: str, *, is_markup_root: bool = 
             if i >= n:
                 break
             if raw_text.startswith("/>", i):
+                _collect_data_icon(frame)
                 stack.pop()
                 i += 2
                 if stack and stack[-1]["mode"] in js_modes:
@@ -504,6 +522,7 @@ def _collect_static_iconify_references(raw_text: str, *, is_markup_root: bool = 
                 continue
             if raw_text[i] == ">":
                 tag_name = str(frame.get("tag") or "").lower()
+                _collect_data_icon(frame)
                 stack.pop()
                 i += 1
                 if tag_name == "script":
@@ -542,12 +561,13 @@ def _collect_static_iconify_references(raw_text: str, *, is_markup_root: bool = 
                     if v_pos >= n:
                         i = n
                         break
-                    if attr_name == "icon":
+                    if attr_name in {"icon", "data-icon"}:
+                        hits = results if attr_name == "icon" else frame.setdefault("data_icon_hits", [])
                         if raw_text[v_pos] in ('"', "'"):
                             parsed = _parse_static_iconify_literal(raw_text, v_pos, allow_multiline=True)
                             if parsed is not None:
                                 p, name, lit_end = parsed
-                                results.append((attr_start, p, name, raw_text[attr_start:lit_end]))
+                                hits.append((attr_start, p, name, raw_text[attr_start:lit_end]))
                                 i = lit_end
                             else:
                                 _, i = _read_quoted_literal(raw_text, v_pos, allow_multiline=True)
@@ -559,7 +579,7 @@ def _collect_static_iconify_references(raw_text: str, *, is_markup_root: bool = 
                                 p, name, lit_end = parsed
                                 after_lit, _ = _skip_ws_and_comments(raw_text, lit_end, allow_html_comments=True)
                                 if after_lit < n and raw_text[after_lit] == "}":
-                                    results.append((attr_start, p, name, raw_text[attr_start : after_lit + 1]))
+                                    hits.append((attr_start, p, name, raw_text[attr_start : after_lit + 1]))
                                     i = after_lit + 1
                                     continue
                             stack.append(_new_js_frame("js_brace", depth=1))
@@ -570,7 +590,7 @@ def _collect_static_iconify_references(raw_text: str, *, is_markup_root: bool = 
                         if m_unq:
                             m_body = _STATIC_ICONIFY_BODY_RE.fullmatch(m_unq.group(0))
                             if m_body:
-                                results.append((
+                                hits.append((
                                     attr_start,
                                     m_body.group(1).lower(),
                                     m_body.group(2).lower(),
@@ -580,7 +600,9 @@ def _collect_static_iconify_references(raw_text: str, *, is_markup_root: bool = 
                             continue
                     # Non-icon attribute value (multiline-safe for HTML/JSX quotes and HTML5 unquoted values!)
                     if raw_text[v_pos] in ('"', "'"):
-                        _, i = _read_quoted_literal(raw_text, v_pos, allow_multiline=True)
+                        value, i = _read_quoted_literal(raw_text, v_pos, allow_multiline=True)
+                        if attr_name in {"class", "classname"} and value:
+                            frame["iconify_class"] = bool({"iconify", "iconify-inline"}.intersection(value.split()))
                         continue
                     if raw_text[v_pos] == "{":
                         stack.append(_new_js_frame("js_brace", depth=1))
@@ -588,6 +610,8 @@ def _collect_static_iconify_references(raw_text: str, *, is_markup_root: bool = 
                         continue
                     m_unq_other = _HTML_UNQUOTED_ATTR_RE.match(raw_text, v_pos)
                     if m_unq_other:
+                        if attr_name == "class" and m_unq_other.group(0) in {"iconify", "iconify-inline"}:
+                            frame["iconify_class"] = True
                         i = m_unq_other.end()
                         continue
                     i = v_pos
@@ -1066,6 +1090,141 @@ def _extract_svg_embedded_licenses_with_status(svg_text: str) -> tuple[list[str]
     return found, (not xml_parsed)
 
 
+_TABLER_COMMENT_KEY_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"(?:^|[\r\n;,])\s*category\s*:\s*\S+", re.IGNORECASE),
+    re.compile(r"(?:^|[\r\n;,])\s*tags\s*:\s*\S+", re.IGNORECASE),
+    re.compile(r"(?:^|[\r\n;,])\s*unicode\s*:\s*\S+", re.IGNORECASE),
+)
+
+
+def _detect_svg_library_signature(svg_text: str) -> dict[str, Any] | None:
+    """Detect unmistakable standalone open-source UI icon SVG structural signatures."""
+    if not svg_text:
+        return None
+    try:
+        root = ET.fromstring(svg_text)
+    except ET.ParseError:
+        return None
+
+    tag = root.tag if isinstance(root.tag, str) else ""
+    local_tag = tag.rsplit("}", 1)[-1].lower()
+    if local_tag != "svg":
+        return None
+
+    attrs_ci = {
+        k.rsplit("}", 1)[-1].lower(): v.strip()
+        for k, v in root.attrib.items()
+        if isinstance(k, str) and isinstance(v, str)
+    }
+    raw_class = attrs_ci.get("class", "")
+    class_tokens = [tok.lower() for tok in raw_class.split() if tok]
+    class_set = set(class_tokens)
+
+    if "bi" in class_set and any(tok.startswith("bi-") and len(tok) > 3 for tok in class_tokens):
+        return {
+            "icon_source": "bootstrap-icons",
+            "label": "Bootstrap Icons (SVG 结构签名)",
+            "license": "MIT",
+            "signature_kind": "bootstrap_icons_class",
+            "snippet": f'class="{raw_class}"',
+            "class_attr": raw_class,
+            "note": "SVG 根节点命中 Bootstrap Icons 特征类名（bi bi-*），参考许可为 MIT",
+        }
+
+    if "icon" in class_set and any(tok == "icon-tabler" or tok.startswith("icon-tabler-") for tok in class_tokens):
+        return {
+            "icon_source": "@tabler/icons",
+            "label": "Tabler Icons (SVG 结构签名)",
+            "license": "MIT",
+            "signature_kind": "tabler_icons_class",
+            "snippet": f'class="{raw_class}"',
+            "class_attr": raw_class,
+            "note": "SVG 根节点命中 Tabler Icons 特征类名（icon icon-tabler*），参考许可为 MIT",
+        }
+
+    if "feather" in class_set and any(tok.startswith("feather-") and len(tok) > 8 for tok in class_tokens):
+        return {
+            "icon_source": "feather-icons",
+            "label": "Feather Icons (SVG 结构签名)",
+            "license": "MIT",
+            "signature_kind": "feather_icons_class",
+            "snippet": f'class="{raw_class}"',
+            "class_attr": raw_class,
+            "note": "SVG 根节点命中 Feather Icons 特征类名（feather feather-*），参考许可为 MIT",
+        }
+
+    if "lucide" in class_set and any(tok.startswith("lucide-") and len(tok) > 7 for tok in class_tokens):
+        return {
+            "icon_source": "lucide",
+            "label": "Lucide Icons (SVG 结构签名)",
+            "license": "ISC",
+            "signature_kind": "lucide_icons_class",
+            "snippet": f'class="{raw_class}"',
+            "class_attr": raw_class,
+            "note": "SVG 根节点命中 Lucide Icons 特征类名（lucide lucide-*），参考许可为 ISC",
+        }
+
+    view_box = " ".join(attrs_ci.get("viewbox", "").split())
+    if (
+        attrs_ci.get("aria-hidden", "").lower() == "true"
+        and attrs_ci.get("data-slot", "").lower() == "icon"
+        and view_box == "0 0 24 24"
+    ):
+        return {
+            "icon_source": "@heroicons/react",
+            "label": "Heroicons v2 (SVG 结构签名)",
+            "license": "MIT",
+            "signature_kind": "heroicons_v2_attrs",
+            "snippet": 'aria-hidden="true" data-slot="icon" viewBox="0 0 24 24"',
+            "class_attr": raw_class,
+            "note": "SVG 根节点命中 Heroicons v2 特征属性组合（aria-hidden/data-slot/viewBox），参考许可为 MIT",
+        }
+
+    for tok in _SVG_COMMENT_OR_CDATA_RE.finditer(svg_text):
+        comment_body = tok.group(2)
+        if comment_body is None:
+            continue
+        if all(pat.search(comment_body) for pat in _TABLER_COMMENT_KEY_PATTERNS):
+            compact = re.sub(r"\s+", " ", comment_body).strip()[:140]
+            return {
+                "icon_source": "@tabler/icons",
+                "label": "Tabler Icons (SVG 结构签名)",
+                "license": "MIT",
+                "signature_kind": "tabler_icons_header_comment",
+                "snippet": f"<!-- {compact} -->",
+                "class_attr": raw_class,
+                "note": "SVG 头部注释命中 Tabler Icons 元数据签名（category/tags/unicode），参考许可为 MIT",
+            }
+
+    return None
+
+
+def _is_fontawesome_source(icon_source: str) -> bool:
+    low = icon_source.lower()
+    return (
+        "fontawesome" in low
+        or "fortawesome" in low
+        or low.startswith(("react-icons/fa", "iconify:fa-", "iconify:fa6-"))
+    )
+
+
+def _tailored_attribution_or_mixed_recommendation(icon_source: str) -> str:
+    low = icon_source.lower()
+    if low == "thenounproject-cdn":
+        return (
+            "核实 The Noun Project 对应单枚图标的 CC-BY-3.0 署名要求，"
+            "或在 --rights-ledger 中补充 NounPro 商业授权购买凭证"
+        )
+    if low == "flaticon-cdn":
+        return (
+            "核实 Flaticon 免费版显著署名要求，"
+            "或在 --rights-ledger 中补充 Flaticon Premium 商业订阅授权凭证"
+        )
+    if _is_fontawesome_source(icon_source):
+        return "核对 Font Awesome Free 具体 LICENSE，保留 CC-BY-4.0 图标署名与 OFL 字体许可声明"
+    return "核对对应图标集具体 LICENSE，确认按适用协议保留署名与许可声明，或补充商业授权凭证至 --rights-ledger"
+
+
 def _extract_svg_embedded_licenses(svg_text: str) -> list[str]:
     """Extract and normalize ALL embedded SVG license declarations via comments + strict namespace-aware XML/RDF parsing."""
     found, _parse_failed = _extract_svg_embedded_licenses_with_status(svg_text)
@@ -1127,9 +1286,13 @@ def _lookup_package_info(pkg_name: str) -> dict[str, Any] | None:
 
 
 def _extract_brand_hits(text: str) -> list[str]:
-    tokens = {tok.lower() for tok in re.findall(r"[A-Za-z][A-Za-z0-9]{1,30}", text)}
-    hits = sorted(tokens & BRAND_TRADEMARK_KEYWORDS)
-    return hits
+    tokens = re.findall(r"[a-z0-9]+", text.lower())
+    words = set(tokens)
+    phrases = {f"{first}-{second}" for first, second in zip(tokens, tokens[1:])} & BRAND_TRADEMARK_KEYWORDS
+    singles = words & BRAND_TRADEMARK_KEYWORDS
+    if len(words - _ICON_NAME_MARKERS) > 1 and not words & _BRAND_CONTEXT_WORDS:
+        singles -= _AMBIGUOUS_BRAND_WORDS
+    return sorted((singles - {word for phrase in phrases for word in phrase.split("-")}) | phrases)
 
 
 def _read_bounded_text(path: Path, max_bytes: int = MAX_ICON_SCAN_BYTES) -> tuple[str, bool]:
@@ -1206,7 +1369,7 @@ class IconInspectionDetector(Detector):
             config={
                 "ledger_fingerprint": self.rights_ledger.fingerprint(),
             },
-            rules_version="icon-rules-2026-12-v13",
+            rules_version="icon-rules-2026-12-v15",
         )
 
     def check_available(self) -> AvailabilityResult:
@@ -1624,7 +1787,7 @@ class IconInspectionDetector(Detector):
                         m_sp = STATIC_ICON_PATH_RE.search(line)
                         if m_sp:
                             ref_path = m_sp.group(1)
-                            brands = _extract_brand_hits(ref_path)
+                            brands = _extract_brand_hits(Path(ref_path).stem)
                             _add_unique(
                                 ("static_ref", ref_path.lower()),
                                 self._template_for_tier(
@@ -1681,9 +1844,11 @@ class IconInspectionDetector(Detector):
                             "message": "SVG 文件编码解析异常，可能存在未完整读取的内嵌许可或 RDF 元数据",
                         })
 
-                titles = [re.sub(r"\s+", " ", m.group(1)).strip() for m in SVG_TITLE_RE.finditer(svg_text)] if svg_text else []
-                brand_probe = " ".join([asset.path, *titles])
-                brand_hits = _extract_brand_hits(brand_probe)
+                titles = [
+                    re.sub(r"\s+", " ", html.unescape(m.group(1))).strip()
+                    for m in SVG_TITLE_RE.finditer(SVG_XML_COMMENT_RE.sub("", svg_text))
+                ]
+                brand_hits = sorted({brand for probe in [Path(asset.path).stem, *titles] for brand in _extract_brand_hits(probe)})
                 embedded_licenses, svg_xml_parse_err = (
                     _extract_svg_embedded_licenses_with_status(svg_text) if svg_text else ([], False)
                 )
@@ -1696,6 +1861,9 @@ class IconInspectionDetector(Detector):
                         "message": "SVG 文件 XML 解析失败，可能存在未完整读取的内嵌许可或 RDF 元数据",
                     })
                 declared_lic = " AND ".join(embedded_licenses) if embedded_licenses else None
+                svg_lib_sig = _detect_svg_library_signature(svg_text) if (svg_text and not svg_incomplete) else None
+                if svg_lib_sig and svg_lib_sig.get("class_attr"):
+                    brand_hits = sorted(set(brand_hits) | set(_extract_brand_hits(str(svg_lib_sig["class_attr"]))))
 
                 if svg_text and SVG_FA_PRO_RE.search(svg_text):
                     _add_unique(
@@ -1788,6 +1956,31 @@ class IconInspectionDetector(Detector):
                                 "embedded_declared_licenses": embedded_licenses,
                                 "svg_metadata_incomplete": svg_incomplete,
                             },
+                            asset_ledger_entry=icon_file_ledger,
+                            asset_ledger_basis=icon_file_ledger_basis,
+                            allow_resource_ledger=False,
+                        ),
+                    )
+                elif svg_lib_sig and not brand_hits:
+                    _add_unique(
+                        ("svg", f"lib_sig:{svg_lib_sig['icon_source']}"),
+                        self._template_for_tier(
+                            method="icon_svg_library_signature",
+                            icon_source=svg_lib_sig["icon_source"],
+                            label=svg_lib_sig["label"],
+                            declared_license=svg_lib_sig["license"],
+                            tier="permissive",
+                            line_no=1,
+                            snippet=svg_lib_sig["snippet"],
+                            extra_evidence={
+                                "library": svg_lib_sig["icon_source"],
+                                "signature_kind": svg_lib_sig["signature_kind"],
+                                "svg_titles": titles[:3],
+                                "embedded_declared_license": declared_lic,
+                                "embedded_declared_licenses": embedded_licenses,
+                                "svg_metadata_incomplete": svg_incomplete,
+                            },
+                            note=svg_lib_sig["note"],
                             asset_ledger_entry=icon_file_ledger,
                             asset_ledger_basis=icon_file_ledger_basis,
                             allow_resource_ledger=False,
@@ -2073,9 +2266,14 @@ class IconInspectionDetector(Detector):
                     template["missing_evidence"] = [
                         note or f"检测到商业付费图标资源（{icon_source}），授权台账中未查到有效商业席位或订阅凭证"
                     ]
-                    template["recommendations"] = [
-                        "在 --rights-ledger 中补充商业图标库订阅/席位凭证，或替换为 Lucide（ISC）/ Heroicons（MIT）/ Tabler（MIT）/ Remix Icon（Apache-2.0）等开源商用图标库"
-                    ]
+                    if icon_source.lower() == "flaticon-cdn":
+                        template["recommendations"] = [
+                            "核实 Flaticon 免费版显著署名要求，或在 --rights-ledger 中补充 Flaticon Premium 商业订阅授权凭证；也可替换为 Lucide（ISC）/ Heroicons（MIT）/ Tabler（MIT）/ Remix Icon（Apache-2.0）等开源商用图标库"
+                        ]
+                    else:
+                        template["recommendations"] = [
+                            "在 --rights-ledger 中补充商业图标库订阅/席位凭证，或替换为 Lucide（ISC）/ Heroicons（MIT）/ Tabler（MIT）/ Remix Icon（Apache-2.0）等开源商用图标库"
+                        ]
                 elif tier == "per_icon_author_risk":
                     template["status"] = "needs_information"
                     template["risk"] = "high" if usage.commercial_use == "yes" else "medium"
@@ -2104,7 +2302,7 @@ class IconInspectionDetector(Detector):
                         note or f"图标库（{icon_source}）包含 CC-BY 或混合许可条款，须确认署名与许可文本随附"
                     ]
                     template["recommendations"] = [
-                        "核对对应图标集具体 LICENSE（如 Font Awesome Free 需保留 CC-BY-4.0 署名与 OFL 字体声明）"
+                        _tailored_attribution_or_mixed_recommendation(icon_source)
                     ]
                 elif tier == "aggregator":
                     template["status"] = "needs_information"

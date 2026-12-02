@@ -28,7 +28,7 @@ DOCUMENT_EXTENSIONS = {
     ".xls", ".xlsx",
 }
 SUBTITLE_EXTENSIONS = {".ass", ".srt", ".ssa", ".vtt"}
-FONT_EXTENSIONS = {".otf", ".ttf", ".woff", ".woff2"}
+FONT_EXTENSIONS = {".otc", ".otf", ".ttc", ".ttf", ".woff", ".woff2"}
 IMAGE_EXTENSIONS = {
     ".avif", ".bmp", ".gif", ".heic", ".heif", ".ico", ".jpeg", ".jpg",
     ".png", ".svg", ".tif", ".tiff", ".webp",
@@ -48,7 +48,9 @@ LICENSE_FILENAMES = {
 }
 SPECIAL_CODE_FILENAMES = {
     "cmakelists.txt", "dockerfile", "gemfile", "justfile", "makefile",
-    "procfile",
+    "procfile", "go.mod", "go.sum", "go.work", "cargo.toml", "cargo.lock",
+    "podfile", "podfile.lock", "pipfile", "pipfile.lock", "composer.json",
+    "composer.lock", "pom.xml", "pubspec.yaml", "oh-package.json5",
 }
 FALLBACK_MIME_BY_EXTENSION = {
     ".avif": "image/avif",
@@ -59,9 +61,11 @@ FALLBACK_MIME_BY_EXTENSION = {
     ".m4a": "audio/mp4",
     ".md": "text/markdown",
     ".mkv": "video/x-matroska",
+    ".otc": "font/collection",
     ".opus": "audio/opus",
     ".rst": "text/x-rst",
     ".toml": "application/toml",
+    ".ttc": "font/collection",
     ".webp": "image/webp",
     ".woff": "font/woff",
     ".woff2": "font/woff2",
@@ -95,6 +99,7 @@ def is_license_artifact(path: Path) -> bool:
         lower_name in LICENSE_FILENAMES
         or path.suffix.lower() == ".license"
         or lower_name.startswith(("license-", "license_", "copying.", "notice."))
+        or (path.parent.name.lower() == "licenses" and path.suffix.lower() in {".txt", ".md"})
     )
 
 
@@ -102,6 +107,8 @@ def guess_mime(path: Path) -> str:
     extension = path.suffix.lower()
     if extension in FALLBACK_MIME_BY_EXTENSION:
         return FALLBACK_MIME_BY_EXTENSION[extension]
+    if path.name.lower() == "go.mod":
+        return "text/plain"
     guessed = mimetypes.guess_type(path.name)[0]
     if guessed:
         return guessed

@@ -29,8 +29,9 @@ if TYPE_CHECKING:
     from ..inventory import InventoryItem
 
 
-def _normalize_for_shingles(text: str) -> str:
-    return re.sub(r"\s+", " ", text.lower()).strip()
+def _article_text_digest(text: str) -> str:
+    normalized = " ".join(text.casefold().split())
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
 
 
 def _shingles(text: str, *, char_k: int = 5) -> set[str]:
@@ -366,7 +367,7 @@ class ArticleSimilarityDetector(Detector):
                 ),
                 "network_enabled": bool(network_enabled and self.searxng_url),
             },
-            rules_version="article-sim-2026-12-v5",
+            rules_version="article-sim-2026-12-v6",
         )
 
     def _compute_reference_fingerprint(self) -> str | None:
@@ -444,7 +445,9 @@ class ArticleSimilarityDetector(Detector):
                 "author": extracted.authors[0] if extracted.authors else None,
                 "url": extracted.canonical_url,
                 "path": str(item.absolute_path),
+                "content_id": item.asset.content_id,
                 "text": extracted.text,
+                "text_digest": _article_text_digest(extracted.text),
                 "shingles": _shingles(extracted.text),
             })
         return pool
@@ -464,7 +467,8 @@ class ArticleSimilarityDetector(Detector):
         align_version: str,
         search_scope_note: str,
     ) -> dict[str, Any]:
-        cand_url = candidate.get("url")
+        aliases = candidate.get("aliases", [])
+        cand_url = candidate.get("url") or next((a["url"] for a in aliases if a["url"]), None)
         cited_urls = {
             _normalize_url_for_citation(lnk["href"])
             for lnk in source_extracted.links
@@ -474,7 +478,10 @@ class ArticleSimilarityDetector(Detector):
             for u in source_extracted.same_as
             if u.startswith(("http://", "https://"))
         }
-        citation_linked = bool(cand_url and _normalize_url_for_citation(cand_url) in cited_urls)
+        candidate_urls = {a["url"] for a in aliases if a["url"]}
+        if cand_url:
+            candidate_urls.add(cand_url)
+        citation_linked = any(_normalize_url_for_citation(url) in cited_urls for url in candidate_urls)
 
         top_frag = fragments[0] if fragments else None
         location = (
@@ -514,6 +521,7 @@ class ArticleSimilarityDetector(Detector):
                 "similarity_engine": f"{sim_engine}@{sim_version}",
                 "alignment_engine": f"{align_engine}@{align_version}",
                 "candidate_source_type": candidate.get("source_type"),
+                **({"candidate_aliases": aliases} if aliases else {}),
                 "citation_linked": citation_linked,
                 "matched_fragments": fragments[:5],
             },
@@ -551,6 +559,7 @@ class ArticleSimilarityDetector(Detector):
             extracted_items.append({
                 "item": item,
                 "extracted": extracted,
+                "text_digest": _article_text_digest(extracted.text),
                 "shingles": _shingles(extracted.text),
                 "salient": extract_salient_sentences(extracted.text, max_sentences=self.max_search_queries_per_article),
             })
@@ -620,6 +629,7 @@ class ArticleSimilarityDetector(Detector):
                                             "url": snap.final_url,
                                             "path": str(snap.file_path),
                                             "text": cand_ext.text,
+                                            "text_digest": _article_text_digest(cand_ext.text),
                                             "shingles": _shingles(cand_ext.text),
                                         }
                                 except SnapshotError as exc:
@@ -639,7 +649,17 @@ class ArticleSimilarityDetector(Detector):
             src_ext: ExtractedArticle = entry["extracted"]
             src_shingles: set[str] = entry["shingles"]
 
-            candidate_pool: list[dict[str, Any]] = []
+            source_url = src_ext.canonical_url or asset.source_url
+            source_url_key = _normalize_url_for_citation(source_url) if source_url else ""
+            candidate_pool = []
+            for ref in ref_pool:
+                if ref["text_digest"] == entry["text_digest"]:
+                    ref_url_key = _normalize_url_for_citation(ref["url"]) if ref["url"] else ""
+                    same_url = bool(source_url_key and source_url_key == ref_url_key)
+                    distinct_urls = bool(source_url_key and ref_url_key and source_url_key != ref_url_key)
+                    if same_url or (ref["content_id"] == asset.content_id and not distinct_urls):
+                        continue
+                candidate_pool.append(ref)
             for other_idx, other in enumerate(extracted_items):
                 if other_idx == idx:
                     continue
@@ -652,12 +672,20 @@ class ArticleSimilarityDetector(Detector):
                     "url": other["extracted"].canonical_url or other_asset.source_url,
                     "path": other_asset.path,
                     "text": other["extracted"].text,
+                    "text_digest": other["text_digest"],
                     "shingles": other["shingles"],
                 })
-            candidate_pool.extend(ref_pool)
             candidate_pool.extend(web_candidates_by_asset.get(asset.asset_id, []))
 
+            candidates_by_digest: dict[str, dict[str, Any]] = {}
             for cand in candidate_pool:
+                primary = candidates_by_digest.get(cand["text_digest"])
+                if primary is None:
+                    candidates_by_digest[cand["text_digest"]] = {**cand, "aliases": []}
+                else:
+                    primary["aliases"].append({key: cand[key] for key in ("id", "path", "url", "source_type")})
+
+            for cand in candidates_by_digest.values():
                 jaccard, containment, sim_engine, sim_ver = _estimate_similarity(src_shingles, cand["shingles"])
                 if jaccard < 0.12 and containment < 0.20:
                     continue

@@ -3,9 +3,12 @@ from __future__ import annotations
 from copy import deepcopy
 import json
 from pathlib import Path
+import posixpath
 import re
+import tomllib
 from typing import TYPE_CHECKING, Any
 
+from ..inventory import is_license_artifact
 from ..models import ComponentRecord, UsageContext
 from .base import AvailabilityResult, Detector, RunContext, WorkspaceDetectorResult
 from .cli_tool import ToolExecutionError, ToolMissingError, find_executable, run_cli
@@ -15,6 +18,9 @@ if TYPE_CHECKING:
     from ..inventory import InventoryItem
 
 SCANCODE_VERSION_RE = re.compile(r"ScanCode version:?\s+([^\s]+)", re.IGNORECASE)
+_UNKNOWN_LICENSE_REFERENCE = {"licenseref-scancode-unknown-license-reference", "unknown-license-reference"}
+_LICENSE_FILE_POINTER_RE = re.compile(r"license-files?\s*=\s*.+", re.DOTALL)
+_EXPRESSION_OPERATORS_RE = re.compile(r"[()]|(?<![\w.-])(?:AND|OR)(?![\w.-])", re.IGNORECASE)
 
 
 def _normalize_rel_path(raw_path: str, root_name: str, known_paths: set[str]) -> str | None:
@@ -60,7 +66,7 @@ def _extract_matches(file_entry: dict[str, Any]) -> tuple[list[dict[str, Any]], 
                     "start_line": s_line,
                     "end_line": e_line,
                     "rule_identifier": match.get("rule_identifier"),
-                    "matched_text": (match.get("matched_text") or "")[:300],
+                    "matched_text": match.get("matched_text") or "",
                 })
     else:
         # Backward compatibility with older ScanCode JSON schemas
@@ -84,7 +90,7 @@ def _extract_matches(file_entry: dict[str, Any]) -> tuple[list[dict[str, Any]], 
                 "rule_identifier": legacy.get("matched_rule", {}).get("identifier")
                 if isinstance(legacy.get("matched_rule"), dict)
                 else None,
-                "matched_text": (legacy.get("matched_text") or "")[:300],
+                "matched_text": legacy.get("matched_text") or "",
             })
 
     min_score = min(scores) if scores else None
@@ -94,6 +100,75 @@ def _extract_matches(file_entry: dict[str, Any]) -> tuple[list[dict[str, Any]], 
         else None
     )
     return matches, min_score, location
+
+
+def _is_local_license_file_pointer(
+    text: str, manifest_path: str, items_by_path: dict[str, "InventoryItem"],
+) -> bool:
+    if not _LICENSE_FILE_POINTER_RE.fullmatch(text.strip()):
+        return False
+    try:
+        fields = tomllib.loads(text.strip())
+    except tomllib.TOMLDecodeError:
+        return False
+    if len(fields) != 1:
+        return False
+    targets = fields.get("license-files", [fields.get("license-file")])
+    if not isinstance(targets, list) or not targets:
+        return False
+    for target in targets:
+        if not isinstance(target, str) or not target or re.search(r"[:\\\x00]", target) or target.startswith("/"):
+            return False
+        path = posixpath.normpath(posixpath.join(posixpath.dirname(manifest_path), target))
+        item = items_by_path.get(path)
+        if not item or not is_license_artifact(item.absolute_path) or not item.absolute_path.is_file():
+            return False
+    return True
+
+
+def _without_local_manifest_reference(
+    detected: str, matches: list[dict[str, Any]], manifest_path: str,
+    items_by_path: dict[str, "InventoryItem"],
+) -> tuple[str, list[dict[str, Any]]]:
+    pointers = [m for m in matches if str(m.get("license_expression_spdx")).lower() in _UNKNOWN_LICENSE_REFERENCE]
+    if not pointers or not all(_is_local_license_file_pointer(m["matched_text"], manifest_path, items_by_path) for m in pointers):
+        return detected, matches
+
+    remaining = [m for m in matches if m not in pointers]
+    has_explicit_spdx = any(
+        isinstance(m.get("score"), (int, float)) and m["score"] >= 95
+        and isinstance(m.get("license_expression_spdx"), str)
+        and classify_license_expression(m["license_expression_spdx"]) not in {"unknown", "missing", "other"}
+        for m in remaining
+    )
+    if not has_explicit_spdx:
+        return detected, matches
+    if not any(ref in detected.lower() for ref in _UNKNOWN_LICENSE_REFERENCE):
+        return detected, remaining
+
+    # Remove standalone AND terms. Preserve nested groups and any genuine OR alternatives.
+    terms: list[str] = []
+    depth = start = 0
+    for token in _EXPRESSION_OPERATORS_RE.finditer(detected):
+        operator = token.group().upper()
+        if operator == "(":
+            depth += 1
+        elif operator == ")":
+            depth -= 1
+        elif depth == 0:
+            if operator == "OR":
+                return detected, matches
+            terms.append(detected[start:token.start()].strip())
+            start = token.end()
+        if depth < 0:
+            return detected, matches
+    if depth:
+        return detected, matches
+    terms.append(detected[start:].strip())
+    filtered = [term for term in terms if term.strip("()").strip().lower() not in _UNKNOWN_LICENSE_REFERENCE]
+    if filtered and len(filtered) < len(terms):
+        return " AND ".join(filtered), remaining
+    return detected, matches
 
 
 class ScanCodeDetector(Detector):
@@ -113,12 +188,12 @@ class ScanCodeDetector(Detector):
         super().__init__(
             detector_id="scancode",
             version="external",
-            supported_kinds={"code", "text", "webpage"},
+            supported_kinds={"code", "text"},
             scope="workspace",
             requires_network=False,
             context_sensitive=False,
             config={"processes": self.processes, "license_text": True, "policy_matches_schema": 2},
-            rules_version="scancode-builtin-rules-v2",
+            rules_version="scancode-builtin-rules-v4",
         )
 
     def _resolve_binary(self) -> str | None:
@@ -251,7 +326,9 @@ class ScanCodeDetector(Detector):
         items: list["InventoryItem"],
         root_name: str,
     ) -> WorkspaceDetectorResult:
-        path_to_asset = {item.asset.path: item.asset.asset_id for item in items}
+        eligible_items = [item for item in items if item.asset.kind in self.supported_kinds]
+        path_to_asset = {item.asset.path: item.asset.asset_id for item in eligible_items}
+        items_by_path = {item.asset.path: item for item in eligible_items}
         known_paths = set(path_to_asset)
         findings_by_asset: dict[str, list[dict[str, Any]]] = {}
         failed_asset_ids: list[str] = []
@@ -317,6 +394,16 @@ class ScanCodeDetector(Detector):
                     "dependency_count": len(deps) if isinstance(deps, list) else 0,
                 })
 
+            policy_matches = matches
+            if isinstance(detected, str) and (pkg_summaries or Path(normalized).name.lower() in {"pyproject.toml", "cargo.toml"}):
+                detected, policy_matches = _without_local_manifest_reference(detected, matches, normalized, items_by_path)
+                if policy_matches is not matches:
+                    min_score = min(float(m["score"]) for m in policy_matches if isinstance(m.get("score"), (int, float)))
+
+            evidence_matches = sorted(matches, key=lambda m: float(m.get("score") or 0.0), reverse=True)[:20]
+            if policy_matches is not matches:
+                evidence_matches.extend(m for m in matches if m not in policy_matches and m not in evidence_matches)
+
             scan_errors = [err for err in (entry.get("scan_errors") or []) if isinstance(err, str)]
             if scan_errors:
                 failed_asset_ids.append(asset_id)
@@ -368,18 +455,17 @@ class ScanCodeDetector(Detector):
                 "evidence": {
                     "raw_score": min_score,
                     "calibrated_confidence": None,
-                    "matched_fragments": [m["matched_text"] for m in matches if m.get("matched_text")][:5],
-                    "matches": sorted(
-                        matches,
-                        key=lambda m: float(m.get("score") or 0.0),
-                        reverse=True,
-                    )[:20],
+                    "matched_fragments": [m["matched_text"][:300] for m in matches if m.get("matched_text")][:5],
+                    "matches": [
+                        {**m, "matched_text": m["matched_text"][:300]}
+                        for m in evidence_matches
+                    ],
                     "_policy_matches": [
                         {
                             "license_expression_spdx": m.get("license_expression_spdx"),
                             "score": m.get("score"),
                         }
-                        for m in matches
+                        for m in policy_matches
                     ],
                     "copyrights": copyrights[:20],
                     "packages": pkg_summaries[:10],

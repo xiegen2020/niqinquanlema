@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import dataclass, field
+from email.parser import HeaderParser
+from email.utils import getaddresses
 import hashlib
 from html.parser import HTMLParser
 import importlib
@@ -57,6 +59,13 @@ URL_RE = re.compile(r"https?://[^\s<>)\"']+")
 MD_LINK_RE = re.compile(r"(?<!!)\[([^\]]+)\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
 MD_IMAGE_RE = re.compile(r"!\[([^\]]*)\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
 SENTENCE_SPLIT_RE = re.compile(r"[^。！？!?\n]+(?:[。！？!?]+|\n+|$)")
+LICENSE_LINK_LABEL_RE = re.compile(r"\b(?:creative commons|cc[-\s]+by|copyright|licen[cs]e)\b", re.IGNORECASE)
+PUBLIC_DOMAIN_NOTICE_RE = re.compile(r"\bthis\s+document\s+has\s+been\s+placed\s+in\s+the\s+public\s+domain\b", re.IGNORECASE)
+FOOTNOTE_MARKER_RE = re.compile(r"\[\s*\d+\s*\]")
+FOOTNOTE_LINK_RE = re.compile(r"^#(?:cite[_-]note|fn(?:ref)?[-_:]?\d|footnote)", re.IGNORECASE)
+ADJACENT_CITATION_LEAD_RE = re.compile(r"[-–—(\s]*(?:(?:source|citation)\s*:\s*)?", re.IGNORECASE)
+CC_LICENSE_PATH_RE = re.compile(r"^/(?:licenses/by(?:-[a-z]+)*/\d+\.\d+|publicdomain/zero/\d+\.\d+)(?:/|$)", re.IGNORECASE)
+LICENSE_POLICY_PATH_RE = re.compile(r"(?:^|/)(?:copyright|licen[cs]e|licensing)(?:-policy)?(?:\.html?)?/?$", re.IGNORECASE)
 
 
 @dataclass
@@ -172,6 +181,13 @@ class _HtmlDomInspector(HTMLParser):
         self._json_ld_buf: list[str] = []
         self._in_a: dict[str, Any] | None = None
         self._in_blockquote: dict[str, Any] | None = None
+        self._pending_quote: dict[str, Any] | None = None
+        self._paragraph_text: list[str] | None = None
+        self._paragraph_citation: str | None = None
+        self._paragraph_link: str | None = None
+        self._previous_paragraph_citation: str | None = None
+        self._sup_text: list[str] | None = None
+        self._footer_depth = 0
         self._in_figcaption = False
         self._figcaption_buf: list[str] = []
         self._figure_media_start: int | None = None
@@ -183,9 +199,41 @@ class _HtmlDomInspector(HTMLParser):
         cleaned = url.strip()
         if not cleaned or cleaned.startswith(("data:", "javascript:", "#")):
             return cleaned or None
-        if self.base_url:
-            return urllib_parse.urljoin(self.base_url, cleaned)
-        return cleaned
+        base = self.base_url or self.canonical_url
+        try:
+            urllib_parse.urlsplit(cleaned)
+            return urllib_parse.urljoin(base, cleaned) if base else cleaned
+        except ValueError:
+            return None
+
+    def _record_anchor_license(self, href: str, rel: str, label: str, in_footer: bool) -> None:
+        explicit = "license" in rel.lower().split()
+        url = urllib_parse.urlsplit(href)
+        canonical = self.canonical_url or self.base_url or ""
+        try:
+            page = urllib_parse.urlsplit(canonical)
+        except ValueError:
+            page = urllib_parse.urlsplit("")
+        cc_hosts = {"creativecommons.org", "www.creativecommons.org"}
+        is_cc_license = url.hostname in cc_hosts and CC_LICENSE_PATH_RE.match(url.path)
+        if is_cc_license and page.hostname in cc_hosts and CC_LICENSE_PATH_RE.match(page.path) and not in_footer:
+            # A deed describes its subject license. Its footer gives the license on the site content.
+            return
+        is_mdn_policy = (
+            url.hostname in {None, "developer.mozilla.org"}
+            and url.path.lower().rstrip("/").endswith("/mdn/writing_guidelines/attrib_copyright_license")
+        )
+        has_license_label = bool(LICENSE_LINK_LABEL_RE.search(label))
+        is_site_policy = (
+            in_footer and has_license_label and url.hostname in {None, page.hostname}
+            and LICENSE_POLICY_PATH_RE.search(url.path)
+        )
+        if explicit or is_mdn_policy or is_site_policy or (is_cc_license and (in_footer or has_license_label)):
+            self.licenses.append({
+                "expression": _normalize_license_label(href),
+                "url": href if href.startswith(("http://", "https://")) or is_mdn_policy or is_site_policy else None,
+                "scope": "a-rel-license" if explicit else "footer-license" if in_footer else "a-license-link",
+            })
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         lower = tag.lower()
@@ -199,6 +247,21 @@ class _HtmlDomInspector(HTMLParser):
         if lower in self.SKIP_TAGS:
             self._skip_depth += 1
             return
+        if self._skip_depth:
+            return
+
+        if lower == "footer":
+            self._footer_depth += 1
+            self._pending_quote = None
+            self._previous_paragraph_citation = None
+        if lower == "p" and self._in_blockquote is None:
+            self._paragraph_text = []
+            self._paragraph_link = self._paragraph_citation = None
+        elif lower in self.BLOCK_TAGS - {"blockquote", "br"} and self._in_blockquote is None:
+            self._pending_quote = None
+            self._previous_paragraph_citation = None
+        if lower == "sup":
+            self._sup_text = []
 
         if lower == "title":
             self._in_title = True
@@ -230,18 +293,14 @@ class _HtmlDomInspector(HTMLParser):
         elif lower == "a":
             href = self._resolve(attr_map.get("href"))
             rel = attr_map.get("rel", "")
-            self._in_a = {"href": href or "", "rel": rel, "text": []}
-            if "license" in {r.lower() for r in rel.split()} and href:
-                self.licenses.append({
-                    "expression": _normalize_license_label(href),
-                    "url": href if href.startswith("http") else None,
-                    "scope": "a-rel-license",
-                })
+            self._in_a = {"href": href or "", "rel": rel, "text": [], "in_footer": bool(self._footer_depth)}
         elif lower == "blockquote":
+            self._pending_quote = None
             self._in_blockquote = {
-                "cite": self._resolve(attr_map.get("cite")),
+                "cite": self._resolve(attr_map.get("cite")) or self._previous_paragraph_citation,
                 "chunks": [],
             }
+            self._previous_paragraph_citation = None
         elif lower == "figure":
             self._figure_media_start = len(self.media)
         elif lower == "figcaption":
@@ -249,7 +308,7 @@ class _HtmlDomInspector(HTMLParser):
             self._figcaption_buf = []
         elif lower == "img":
             src = self._resolve(attr_map.get("src") or attr_map.get("data-src"))
-            if src:
+            if src and not _is_page_chrome_image(src, attr_map, in_footer=bool(self._footer_depth)):
                 self.media.append({
                     "kind": "image",
                     "src": src,
@@ -308,26 +367,60 @@ class _HtmlDomInspector(HTMLParser):
         if lower in self.SKIP_TAGS:
             self._skip_depth = max(0, self._skip_depth - 1)
             return
+        if self._skip_depth:
+            return
 
         if lower == "title":
             self._in_title = False
         elif lower == "a" and self._in_a is not None:
             href = self._in_a["href"]
             if href:
+                rel = self._in_a["rel"]
+                label = "".join(self._in_a["text"]).strip()
                 self.links.append({
                     "href": href,
-                    "rel": self._in_a["rel"],
-                    "text": "".join(self._in_a["text"]).strip()[:200],
+                    "rel": rel,
+                    "text": label[:200],
                 })
+                self._record_anchor_license(href, rel, label, self._in_a["in_footer"])
+                footnote = bool(FOOTNOTE_LINK_RE.match(href) or FOOTNOTE_MARKER_RE.fullmatch(label))
+                source_link = href.startswith(("http://", "https://", "//")) or not href.startswith(("#", "data:", "javascript:", "mailto:"))
+                if self._in_blockquote is not None and (footnote or source_link):
+                    self._in_blockquote["cite"] = self._in_blockquote["cite"] or href
+                elif self._pending_quote is not None and (footnote or source_link):
+                    self._pending_quote["cite"] = self._pending_quote["cite"] or href
+                if self._paragraph_text is not None:
+                    if footnote:
+                        self._paragraph_citation = href
+                    elif source_link:
+                        self._paragraph_link = href
             self._in_a = None
+        elif lower == "sup" and self._sup_text is not None:
+            marker = "".join(self._sup_text).strip().strip("[]").strip()
+            quote = self._in_blockquote if self._in_blockquote is not None else self._pending_quote
+            if quote is not None and marker.isdecimal():
+                quote["citation_marker"] = True
+            self._sup_text = None
         elif lower == "blockquote" and self._in_blockquote is not None:
             quote_text = re.sub(r"\s+", " ", "".join(self._in_blockquote["chunks"])).strip()
             if quote_text:
-                self.blockquotes.append({
+                self._pending_quote = {
                     "text": quote_text,
                     "cite": self._in_blockquote["cite"],
-                })
+                }
+                if self._in_blockquote.get("citation_marker") or FOOTNOTE_MARKER_RE.search(quote_text):
+                    self._pending_quote["citation_marker"] = True
+                self.blockquotes.append(self._pending_quote)
             self._in_blockquote = None
+        elif lower == "p" and self._paragraph_text is not None:
+            paragraph = "".join(self._paragraph_text).strip()
+            self._previous_paragraph_citation = self._paragraph_citation
+            if not self._previous_paragraph_citation and paragraph.endswith((":", "：")):
+                self._previous_paragraph_citation = self._paragraph_link
+            self._paragraph_text = None
+            self._pending_quote = None
+        elif lower == "footer":
+            self._footer_depth = max(0, self._footer_depth - 1)
         elif lower == "figcaption" and self._in_figcaption:
             self._in_figcaption = False
             caption = re.sub(r"\s+", " ", "".join(self._figcaption_buf)).strip()
@@ -352,11 +445,36 @@ class _HtmlDomInspector(HTMLParser):
             self.title_parts.append(data)
         if self._in_a is not None:
             self._in_a["text"].append(data)
+        if self._sup_text is not None:
+            self._sup_text.append(data)
         if self._in_blockquote is not None:
             self._in_blockquote["chunks"].append(data)
+        elif self._pending_quote is not None and self._sup_text is None and self._in_a is None and not ADJACENT_CITATION_LEAD_RE.fullmatch(data):
+            if FOOTNOTE_MARKER_RE.fullmatch(data.strip()):
+                self._pending_quote["citation_marker"] = True
+            self._pending_quote = None
+        if self._paragraph_text is not None:
+            self._paragraph_text.append(data)
+        elif self._in_blockquote is None and data.strip():
+            self._previous_paragraph_citation = None
         if self._in_figcaption:
             self._figcaption_buf.append(data)
         self.text_chunks.append(data)
+
+
+def _is_page_chrome_image(src: str, attrs: dict[str, str], *, in_footer: bool) -> bool:
+    url = urllib_parse.urlsplit(src)
+    path = url.path.lower()
+    if path == "/static/images/icons/wikipedia.png" or path.startswith("/static/images/mobile/copyright/"):
+        return True
+    dimensions = [re.fullmatch(r"(\d{1,5})(?:px)?", attrs.get(key, "").strip()) for key in ("width", "height")]
+    if all(dimension and int(dimension[1]) <= 1 for dimension in dimensions):
+        return True
+    if in_footer and (path.startswith("/static/images/footer/") or path == "/w/resources/assets/mediawiki_compact.svg"):
+        return True
+    if url.hostname in {"thumb.wikimedia.org", "upload.wikimedia.org"}:
+        return bool(re.search(r"/(?:zh_conversion_icon|ambox_|edit-clear\.svg|oojs_ui_icon_)", path))
+    return False
 
 
 def _clean_text(raw: str) -> str:
@@ -448,7 +566,7 @@ def _extract_html(path: Path, source_url: str | None) -> ExtractedArticle:
 
 
 def _extract_markdown_or_text(path: Path) -> ExtractedArticle:
-    raw_text = _read_bounded_bytes(path, MAX_ARTICLE_BYTES).decode("utf-8", errors="replace").replace("\r\n", "\n")
+    raw_text = _read_bounded_bytes(path, MAX_ARTICLE_BYTES).decode("utf-8-sig", errors="replace").replace("\r\n", "\n")
     result = ExtractedArticle(
         extractor_tool="builtin-markdown" if path.suffix.lower() == ".md" else "builtin-plaintext",
         extractor_version=__version__,
@@ -484,6 +602,24 @@ def _extract_markdown_or_text(path: Path) -> ExtractedArticle:
                     if not result.canonical_url and v.startswith("http"):
                         result.canonical_url = v
                     _add_unique(result.same_as, v)
+
+    if path.suffix.lower() in {".rst", ".txt"}:
+        header_text = body.lstrip("\n").partition("\n\n")[0]
+        header_text = re.sub(r"(?m)^:([A-Za-z][\w-]*):", r"\1:", header_text)
+        headers = HeaderParser().parsestr(header_text)
+        authors = [" ".join(value.split()) for value in headers.get_all("Author", [])]
+        if authors:
+            result.metadata_tool = "builtin-rfc822-headers"
+            if not result.title and headers.get("Title"):
+                result.title = " ".join(headers["Title"].split())
+            for author in authors:
+                if "<" in author:
+                    for name, address in getaddresses([author]):
+                        _add_unique(result.authors, name or address)
+                else:
+                    _add_unique(result.authors, author)
+        if PUBLIC_DOMAIN_NOTICE_RE.search(body):
+            result.declared_licenses.append({"expression": "Public-Domain", "url": None, "scope": "inline-text"})
 
     # Extract Markdown title, blockquotes, links, images
     quote_lines: list[str] = []
@@ -755,7 +891,7 @@ class ArticleInspectionDetector(Detector):
             scope="workspace",
             requires_network=False,
             context_sensitive=False,
-            rules_version="article-rules-2026-12-v2",
+            rules_version="article-rules-2026-12-v3",
         )
 
     def check_available(self) -> AvailabilityResult:
@@ -1011,7 +1147,10 @@ class ArticleInspectionDetector(Detector):
                 })
 
             # 3. Citation & repost attribution checks
-            unlinked_quotes = [q for q in extracted.blockquotes if len(q["text"]) >= 40 and not q.get("cite")]
+            unlinked_quotes = [
+                q for q in extracted.blockquotes
+                if len(q["text"]) >= 40 and not (q.get("cite") or q.get("citation_marker"))
+            ]
             has_repost_hint = bool(REPOST_HINT_RE.search(extracted.text))
             external_links = [
                 lnk["href"] for lnk in extracted.links

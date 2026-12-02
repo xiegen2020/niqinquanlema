@@ -8,14 +8,16 @@ import tomllib
 from typing import TYPE_CHECKING, Any
 
 from .. import __version__
+from ..inventory import SPECIAL_CODE_FILENAMES
 from ..models import ComponentRecord, UsageContext
+from ..spdx_export import KNOWN_SPDX_BY_LOWER, LICENSE_REF_RE
 from .base import AvailabilityResult, Detector, RunContext, WorkspaceDetectorResult
 from .policy import classify_license_expression, normalize_license_fields
 
 if TYPE_CHECKING:
     from ..inventory import InventoryItem
 
-SPDX_LICENSE_RE = re.compile(r"SPDX-License-Identifier:\s*([^\r\n*#;>]+)", re.IGNORECASE)
+SPDX_LICENSE_RE = re.compile(r"SPDX-License-Identifier:[^\S\r\n]*([^\r\n*#;>]+)", re.IGNORECASE)
 SPDX_COPYRIGHT_RE = re.compile(r"SPDX-FileCopyrightText:\s*([^\r\n]+)", re.IGNORECASE)
 COPYRIGHT_RE = re.compile(
     r"(?:Copyright(?:\s*\(c\)|\s*©)?|©)\s+([0-9]{4}(?:[-–, ]+[0-9]{4})?[^\r\n]{1,120})",
@@ -25,6 +27,12 @@ MAX_HEADER_LINES = 60
 MAX_READ_BYTES = 512 * 1024
 
 LICENSE_TEXT_HINTS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("BUSL-1.1", ("business source license 1.1",)),
+    ("AGPL-3.0-or-later", ("affero general public license v3.0 or later",)),
+    ("AGPL-3.0-only", ("affero general public license v3.0 only",)),
+    ("AGPL-3.0-only", ("gnu affero general public license v3.0",)),
+    ("SSPL-1.0", ("server side public license",)),
+    ("Elastic-2.0", ("elastic license 2.0",)),
     ("MIT", ("permission is hereby granted, free of charge", "the mit license")),
     ("Apache-2.0", ("apache license", "version 2.0, january 2004")),
     ("GPL-3.0-or-later", ("gnu general public license", "version 3, 29 june 2007")),
@@ -35,9 +43,28 @@ LICENSE_TEXT_HINTS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("BSD-2-Clause", ("redistribution and use in source and binary forms", "redistributions in binary form")),
     ("ISC", ("permission to use, copy, modify, and/or distribute this software for any purpose",)),
     ("MPL-2.0", ("mozilla public license version 2.0",)),
+    ("CC-BY-NC-SA-4.0", ("attribution-noncommercial-sharealike 4.0",)),
+    ("CC-BY-NC-ND-4.0", ("attribution-noncommercial-noderivatives 4.0",)),
+    ("CC-BY-SA-4.0", ("attribution-sharealike 4.0",)),
+    ("CC-BY-ND-4.0", ("attribution-noderivatives 4.0",)),
+    ("CC-BY-NC-4.0", ("attribution-noncommercial 4.0",)),
+    ("CC-BY-4.0", ("attribution 4.0",)),
     ("CC-BY-NC-4.0", ("creative commons attribution-noncommercial",)),
-    ("CC-BY-4.0", ("creative commons attribution 4.0",)),
 )
+_REUSE_LICENSE_IDS = {
+    **KNOWN_SPDX_BY_LOWER,
+    **{identifier.lower(): identifier for identifier, _ in LICENSE_TEXT_HINTS},
+    "cc-by-nc-nd-3.0": "CC-BY-NC-ND-3.0",
+    "cc-by-nc-sa-3.0": "CC-BY-NC-SA-3.0",
+    "cc-by-nd-3.0": "CC-BY-ND-3.0",
+    "polyform-noncommercial-1.0.0": "PolyForm-Noncommercial-1.0.0",
+    "polyform-strict-1.0.0": "PolyForm-Strict-1.0.0",
+}
+_PACKAGE_FILENAMES = SPECIAL_CODE_FILENAMES | {
+    "build.gradle", "build.gradle.kts", "gemfile.lock", "package.json", "package-lock.json",
+    "pnpm-lock.yaml", "pyproject.toml", "requirements.txt", "setup.cfg", "uv.lock", "yarn.lock",
+}
+_DATA_AND_CONFIG_EXTENSIONS = {".cfg", ".ini", ".json", ".json5", ".lock", ".toml", ".xml", ".yaml", ".yml"}
 
 
 def _read_text_limited(path: Path) -> str | None:
@@ -51,12 +78,65 @@ def _read_text_limited(path: Path) -> str | None:
         return None
 
 
+_MULTI_LICENSE_CHOICE_RE = re.compile(
+    r"\b(?:triple[\s-]+licens\w*|dual[\s-]+licens\w*|licensed\s+under\s+either)\b|\bor\s*\(ii\)",
+    re.IGNORECASE,
+)
+
+
+def _license_hint_family(spdx_id: str) -> str:
+    if spdx_id in {"AGPL-3.0-only", "AGPL-3.0-or-later"}:
+        return "agpl-3.0"
+    if spdx_id in {"BSD-3-Clause", "BSD-2-Clause"}:
+        return "bsd-clause"
+    return spdx_id.lower()
+
+
 def _guess_license_file_hint(text: str) -> str | None:
-    lowered = text.lower()
+    lowered = " ".join(text.lower().split())
+    distinct_matches: list[str] = []
+    seen_families: set[str] = set()
     for spdx_id, needles in LICENSE_TEXT_HINTS:
+        family = _license_hint_family(spdx_id)
+        if family in seen_families:
+            continue
         if all(needle in lowered for needle in needles):
-            return spdx_id
-    return None
+            distinct_matches.append(spdx_id)
+            seen_families.add(family)
+    if not distinct_matches:
+        return None
+    if len(distinct_matches) >= 2 and _MULTI_LICENSE_CHOICE_RE.search(lowered):
+        return " OR ".join(distinct_matches)
+    return distinct_matches[0]
+
+
+def _extract_license_hint_fragments(text: str, hint: str) -> list[str]:
+    lowered = " ".join(text.lower().split())
+    fragments: list[str] = []
+    seen: set[str] = set()
+    for part in (segment.strip() for segment in hint.split(" OR ") if segment.strip()):
+        matched_needle: str | None = None
+        fallback_needle: str | None = None
+        for identifier, needles in LICENSE_TEXT_HINTS:
+            if identifier != part:
+                continue
+            if fallback_needle is None and needles:
+                fallback_needle = needles[0]
+            if all(needle in lowered for needle in needles):
+                matched_needle = needles[0]
+                break
+        needle = matched_needle or fallback_needle
+        if not needle:
+            continue
+        needle_pattern = r"\s+".join(re.escape(word) for word in needle.split())
+        match = re.search(needle_pattern, text, re.IGNORECASE)
+        if match:
+            line_start = text.rfind("\n", 0, match.start()) + 1
+            line_text = text[line_start:].splitlines()[0].strip()[:160]
+            if line_text and line_text not in seen:
+                seen.add(line_text)
+                fragments.append(line_text)
+    return fragments[:3]
 
 
 def _parse_pyproject(path: Path) -> dict[str, Any]:
@@ -228,7 +308,7 @@ class BuiltinCodeDeclarationDetector(Detector):
             scope="workspace",
             requires_network=False,
             context_sensitive=False,
-            rules_version="builtin-2026-12",
+            rules_version="builtin-2026-12-v3",
         )
 
     def check_available(self) -> AvailabilityResult:
@@ -262,17 +342,29 @@ class BuiltinCodeDeclarationDetector(Detector):
         declared_expressions: dict[str, list[str]] = {}
 
         top_level_license_items: list[InventoryItem] = []
+        has_substantive_code = False
         has_notice_file = False
 
         for item in items:
             rel_path = item.asset.path
-            lower_name = Path(rel_path).name.lower()
-            is_top_level = "/" not in rel_path
+            path = Path(rel_path)
+            lower_name = path.name.lower()
+            is_top_level = len(path.parts) == 1
+            reuse_id = None
+            if item.absolute_path.parent.name.lower() == "licenses" and path.suffix.lower() in {".txt", ".md"}:
+                reuse_id = _REUSE_LICENSE_IDS.get(path.stem.lower())
+                if not reuse_id and LICENSE_REF_RE.fullmatch(path.stem):
+                    reuse_id = path.stem
 
-            if is_top_level and (
+            if item.asset.parent_asset_id is None and not item.asset.metadata.get("license_artifact"):
+                has_substantive_code |= lower_name in _PACKAGE_FILENAMES or (
+                    item.asset.kind == "code" and path.suffix.lower() not in _DATA_AND_CONFIG_EXTENSIONS
+                )
+
+            if reuse_id or (is_top_level and (
                 lower_name in {"license", "license.md", "license.txt", "license.rst", "copying", "copying.md", "copying.txt"}
                 or lower_name.startswith(("license-", "license_"))
-            ):
+            )):
                 top_level_license_items.append(item)
             if lower_name in {"notice", "notice.md", "notice.txt"} or rel_path.lower().endswith("/notice"):
                 has_notice_file = True
@@ -280,10 +372,15 @@ class BuiltinCodeDeclarationDetector(Detector):
             # 1. Inspect LICENSE / COPYING / *.license files for heuristic text hint
             if item.asset.metadata.get("license_artifact"):
                 text = _read_text_limited(item.absolute_path) or ""
-                spdx_matches = [m.group(1).strip() for m in SPDX_LICENSE_RE.finditer(text)]
-                hint = spdx_matches[0] if spdx_matches else _guess_license_file_hint(text)
+                spdx_matches = [expression for m in SPDX_LICENSE_RE.finditer(text) if (expression := m.group(1).strip())]
+                hint = spdx_matches[0] if spdx_matches else reuse_id or _guess_license_file_hint(text)
                 raw_license_files.append({"path": rel_path, "hint": hint, "spdx_matches": spdx_matches})
                 if hint:
+                    fragments = spdx_matches[:3]
+                    if not fragments and reuse_id:
+                        fragments = [rel_path]
+                    if not fragments:
+                        fragments = _extract_license_hint_fragments(text, hint)
                     declared_expressions.setdefault(hint, []).append(rel_path)
                     findings_by_asset.setdefault(item.asset.asset_id, []).append({
                         "method": "license_file_declaration",
@@ -298,7 +395,7 @@ class BuiltinCodeDeclarationDetector(Detector):
                         "evidence": {
                             "raw_score": None,
                             "calibrated_confidence": None,
-                            "matched_fragments": spdx_matches[:3] or [text.splitlines()[0][:160]] if text.splitlines() else [],
+                            "matched_fragments": fragments,
                             "source_kind": "license_file",
                         },
                         "coverage": {
@@ -435,7 +532,7 @@ class BuiltinCodeDeclarationDetector(Detector):
 
         # 4. Workspace-level checks: missing LICENSE, missing NOTICE for Apache-2.0, conflicting declarations
         workspace_findings: list[dict[str, Any]] = []
-        if not top_level_license_items:
+        if has_substantive_code and not top_level_license_items:
             workspace_findings.append({
                 "method": "workspace_license_presence",
                 "status": "needs_information",

@@ -10,18 +10,24 @@ PERMISSIVE_RE = re.compile(
     r"^(?:"
     r"mit(?:-0)?|apache-2\.0|apache\s+2\.0|bsd-[023]-clause(?:-clear)?|0bsd|"
     r"isc|unlicense|cc0-1\.0|zlib|bsl-1\.0|wtfpl|artistic-2\.0|psf-2\.0|"
-    r"ofl-1\.1(?:-no-rfn|-rfn)?|cc-by-(?:3\.0|4\.0)"
+    r"ofl-1\.1(?:-no-rfn|-rfn)?|cc-by-(?:3\.0|4\.0)|public-domain"
     r")$",
     re.IGNORECASE,
 )
 WEAK_COPYLEFT_RE = re.compile(
-    r"^(?:lgpl-[0-9.]+[^\s)]*|mpl-(?:1\.1|2\.0)|epl-(?:1\.0|2\.0)|cddl-[0-9.]+|cc-by-sa[^\s)]*)$",
+    r"^(?:lgpl-[0-9.]+[^\s)]*|mpl-(?:1\.1|2\.0)|epl-(?:1\.0|2\.0)|cddl-[0-9.]+)$",
     re.IGNORECASE,
 )
 STRONG_COPYLEFT_RE = re.compile(
-    r"^(?:agpl-[0-9.]+[^\s)]*|gpl-[0-9.]+[^\s)]*|sspl-[0-9.]+|eupl-[0-9.]+|oscl-[0-9.]+)$",
+    r"^(?:agpl-[0-9.]+[^\s)]*|gpl-[0-9.]+[^\s)]*|eupl-[0-9.]+|oscl-[0-9.]+)$",
     re.IGNORECASE,
 )
+SOURCE_AVAILABLE_RE = re.compile(
+    r"(?:busl-1\.1|sspl-1\.0|elastic-2\.0|(?:licenseref-)?commons-clause|"
+    r"polyform-(?:noncommercial|strict)-\d+(?:\.\d+)+)",
+    re.IGNORECASE,
+)
+CC_SHARE_ALIKE_RE = re.compile(r"cc-by(?:-nc)?-sa(?:-\d+\.\d+)?", re.IGNORECASE)
 
 NON_COMMERCIAL_PATTERN = re.compile(
     r"(cc-by-nc|by-nc|non-?commercial|personal[-_\s]+use[-_\s]+only|academic[-_\s]+only)",
@@ -94,8 +100,10 @@ _AND_SEVERITY = {
     "proprietary": 60,
     "unknown": 55,
     "other": 50,
+    "source_available": 45,
     "strong_copyleft": 40,
     "weak_copyleft": 30,
+    "share_alike": 29,
     "dual_or_choice": 25,
     "permissive": 10,
     "missing": 55,
@@ -125,6 +133,8 @@ def _classify_atom(atom: str) -> str:
     lowered = cleaned.lower()
     if UNKNOWN_PATTERN.search(lowered):
         return "unknown"
+    if SOURCE_AVAILABLE_RE.fullmatch(cleaned):
+        return "source_available"
     if NON_COMMERCIAL_PATTERN.search(lowered):
         return "non_commercial"
     if PROPRIETARY_PATTERN.search(lowered):
@@ -133,18 +143,29 @@ def _classify_atom(atom: str) -> str:
         return "strong_copyleft"
     if WEAK_COPYLEFT_RE.fullmatch(cleaned):
         return "weak_copyleft"
+    if CC_SHARE_ALIKE_RE.fullmatch(cleaned):
+        return "share_alike"
     if PERMISSIVE_RE.fullmatch(cleaned):
         return "permissive"
     return "other"
 
 
 def _obligations_for_atom(atom: str, category: str) -> frozenset[str]:
+    _, mapped = _normalize_url_atom(atom)
+    share_alike = frozenset({"share_alike_required", "retain_copyright_and_license"}) if CC_SHARE_ALIKE_RE.fullmatch(mapped or atom.strip()) else frozenset()
     if category == "non_commercial":
-        return frozenset({"non_commercial_restriction"})
+        return frozenset({"non_commercial_restriction"}) | share_alike
+    if category == "share_alike":
+        return share_alike
+    if category == "source_available":
+        return frozenset({"source_available_commercial_restriction", "retain_copyright_and_license"})
     if category == "proprietary":
         return frozenset({"explicit_authorization_required"})
     if category == "strong_copyleft":
-        return frozenset({"copyleft_source_disclosure", "retain_copyright_and_license"})
+        obs = {"copyleft_source_disclosure", "retain_copyright_and_license"}
+        if atom.lower().startswith("agpl-"):
+            obs.add("agpl_network_source_disclosure")
+        return frozenset(obs)
     if category == "weak_copyleft":
         return frozenset({"weak_copyleft_modification_disclosure", "retain_copyright_and_license"})
     if category == "permissive":
@@ -222,9 +243,13 @@ def _eval_ast_full(node: Any) -> _ExprAnalysis:
     if kind in {"ATOM", "WITH"}:
         atom = node[1]
         cat = _classify_atom(atom)
+        obligations = _obligations_for_atom(atom, cat)
+        if kind == "WITH" and node[2].lower() in {"commons-clause", "licenseref-commons-clause"}:
+            cat = "source_available"
+            obligations |= _obligations_for_atom(node[2], cat)
         return _ExprAnalysis(
             category=cat,
-            obligations=_obligations_for_atom(atom, cat),
+            obligations=obligations,
             categories_seen=frozenset({cat}),
             has_unknown=cat in {"unknown", "other", "missing"},
             has_or=False,
@@ -251,11 +276,11 @@ def _eval_ast_full(node: Any) -> _ExprAnalysis:
     if kind == "OR":
         children = [_eval_ast_full(child) for child in node[1]]
         cats = [c.category for c in children]
-        if all(c == "non_commercial" for c in cats):
+        if len(set(cats)) == 1 and cats[0] in {"non_commercial", "source_available", "share_alike"}:
             return _ExprAnalysis(
-                category="non_commercial",
-                obligations=frozenset({"non_commercial_restriction", "dual_license_selection_required"}),
-                categories_seen=frozenset({"non_commercial"}),
+                category=cats[0],
+                obligations=frozenset.intersection(*(c.obligations for c in children)) | {"dual_license_selection_required"},
+                categories_seen=frozenset({cats[0]}),
                 has_unknown=False,
                 has_or=True,
             )
@@ -290,7 +315,6 @@ def _analyze_license_expression(expression: str | None) -> _ExprAnalysis:
             return _ExprAnalysis("other", frozenset(), frozenset({"other"}), True, False)
         normalized = mapped_single_url
 
-    lowered = normalized.lower()
     has_syntax = (
         "(" in normalized
         or ")" in normalized
@@ -298,17 +322,8 @@ def _analyze_license_expression(expression: str | None) -> _ExprAnalysis:
     )
     if not has_syntax:
         safe_prose = _sanitize_urls_for_fallback(normalized).strip()
-        safe_lowered = safe_prose.lower()
-        if UNKNOWN_PATTERN.search(safe_lowered):
-            return _ExprAnalysis("unknown", frozenset(), frozenset({"unknown"}), True, False)
-        if NON_COMMERCIAL_PATTERN.search(safe_lowered):
-            return _ExprAnalysis(
-                "non_commercial", frozenset({"non_commercial_restriction"}), frozenset({"non_commercial"}), False, False
-            )
-        if PROPRIETARY_PATTERN.search(safe_lowered):
-            return _ExprAnalysis(
-                "proprietary", frozenset({"explicit_authorization_required"}), frozenset({"proprietary"}), False, False
-            )
+        if not safe_prose:
+            return _ExprAnalysis("other", frozenset(), frozenset({"other"}), True, False)
         atom_cat = _classify_atom(safe_prose)
         if atom_cat != "other":
             return _ExprAnalysis(
@@ -557,18 +572,30 @@ def evaluate_license_finding(
         conditions_set.update(hc_obs)
         if analysis.has_or and hc_has_or:
             conditions_set.add("dual_license_selection_required")
+        # Source-available license texts (e.g. BUSL-1.1 with custom Additional Use Grant/Change License)
+        # commonly score 60-84 in ScanCode; never drop their commercial-restriction obligation.
+        if "source_available" in analysis.categories_seen:
+            sa_cats, sa_obs, _ = _analyze_high_confidence_matches(matches, min_score=60.0)
+            if "source_available" in sa_cats:
+                conditions_set.update(sa_obs)
+
+    if "copyleft_source_disclosure" in conditions_set:
+        recommendations.append("核验 GPL/AGPL 强 Copyleft 的分发触发条件，并按适用许可提供对应源码和许可声明")
+    if "agpl_network_source_disclosure" in conditions_set and (usage.distribution == "public" or "web" in usage.platforms):
+        recommendations.append("核验 AGPL 网络交互及 SaaS 使用场景，并按适用条款向通过网络与修改版交互的用户提供对应源码")
+    if "share_alike_required" in conditions_set:
+        recommendations.append("署名并按相同方式共享（CC ShareAlike）：公开分享改编内容时，按适用的相同或兼容许可协议发布")
+    source_available = "source_available_commercial_restriction" in conditions_set
+    restricted_use = usage.commercial_use == "yes" or usage.distribution in {"public", "distribution"}
+    if source_available:
+        recommendations.append("核验适用的 Additional Use Grant（附加使用授权）、Change Date（变更日期）及生产使用、商业竞争或托管服务限制")
 
     if analysis.has_or and category != "dual_or_choice":
         conditions_set.add("dual_license_selection_required")
         missing_evidence.append("复合许可证表达式内包含 OR 选择分支，需在合规台账中显式记录选用的许可证分支")
         recommendations.append("记录复合表达式中 OR 子分支实际选定的许可证并核对组合义务")
 
-    # Preserve known Copyleft guidance even when AND also contains unknown/other or low-score companion matches
-    if "copyleft_source_disclosure" in conditions_set and category != "strong_copyleft":
-        recommendations.append(
-            "复合表达式包含 GPL/AGPL 强 Copyleft 组件：不等同于禁止商用，但需核验分发/网络交互触发的源码披露与许可传递义务"
-        )
-    elif "weak_copyleft_modification_disclosure" in conditions_set and category != "weak_copyleft":
+    if "copyleft_source_disclosure" not in conditions_set and "weak_copyleft_modification_disclosure" in conditions_set and category != "weak_copyleft":
         recommendations.append("复合表达式包含 LGPL/MPL 等弱 Copyleft 组件：需核验修改披露与链接义务")
 
     # Determine whether a high-confidence NC / ND / joint-OR usage conflict exists
@@ -615,6 +642,9 @@ def evaluate_license_finding(
         missing_evidence.append("许可证表达式的所有可选分支均与当前使用场景（商业使用或修改分发）存在明确限制冲突")
         recommendations.append("替换为允许当前商业/修改分发场景的开源或商业许可素材，或另行取得书面授权")
         return "confirmed_conflict", "high", sorted(conditions_set), missing_evidence, recommendations
+    if source_available and restricted_use:
+        missing_evidence.append("需确认源码可用许可证覆盖当前商业使用或公开分发范围")
+        return "needs_information", "high", sorted(conditions_set), missing_evidence, recommendations
     if has_hc_non_commercial:
         conditions_set.add("non_commercial_restriction")
         if raw_score is not None and raw_score < 85.0:
@@ -672,17 +702,18 @@ def evaluate_license_finding(
         recommendations.append("人工复核原始匹配片段与源码上下文，确认实际适用许可证")
         return "candidate_match", "medium", sorted(conditions_set), missing_evidence, recommendations
 
-    if category == "strong_copyleft":
-        conditions_set.update({"copyleft_source_disclosure", "retain_copyright_and_license"})
-        if usage.distribution in {"distribution", "public"} or usage.commercial_use == "yes":
-            recommendations.append(
-                "GPL/AGPL 不等同于禁止商用，但需核验分发/网络交互触发的源码披露与许可传递义务"
-            )
-            return "candidate_match", "medium", sorted(conditions_set), missing_evidence, recommendations
+    if source_available:
+        missing_evidence.append("需核实源码可用许可证的具体使用条件及适用范围")
+        return "needs_information", "medium", sorted(conditions_set), missing_evidence, recommendations
+
+    if "copyleft_source_disclosure" in conditions_set:
         if usage.distribution == "unknown":
             missing_evidence.append("未明确分发方式（内部/公开/对外分发），无法核验 Copyleft 触发条件")
-        recommendations.append("确认分发形态与链接边界，按需履行对应 Copyleft 源码披露义务")
         return "candidate_match", "medium", sorted(conditions_set), missing_evidence, recommendations
+
+    if category == "share_alike":
+        risk = "medium" if usage.modifications == "yes" else "low"
+        return "candidate_match", risk, sorted(conditions_set), missing_evidence, recommendations
 
     if category == "weak_copyleft":
         conditions_set.update({"weak_copyleft_modification_disclosure", "retain_copyright_and_license"})

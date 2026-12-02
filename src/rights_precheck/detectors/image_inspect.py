@@ -60,6 +60,162 @@ def _extract_xmp_fields(xml_bytes: bytes) -> dict[str, str]:
 
 MAX_IMAGE_METADATA_BYTES = 8 * 1024 * 1024
 MAX_ZLIB_TEXT_BYTES = 512 * 1024
+_EXIF_INTERESTING_TAGS = {
+    270: "exif:imagedescription",
+    305: "exif:software",
+    315: "exif:artist",
+    33432: "exif:copyright",
+    40093: "exif:xpauthor",
+    40092: "exif:xpcomment",
+}
+_IPTC_INTERESTING_DATASETS = {
+    80: "iptc:byline",
+    105: "iptc:headline",
+    110: "iptc:credit",
+    115: "iptc:source",
+    116: "iptc:copyright",
+}
+
+
+class _BitHash:
+    """Minimal 64-bit perceptual hash supporting subtraction (Hamming distance) like imagehash.ImageHash."""
+
+    def __init__(self, bits: int) -> None:
+        self.bits = int(bits)
+
+    def __sub__(self, other: "_BitHash") -> int:
+        return int((self.bits ^ other.bits).bit_count())
+
+    def __str__(self) -> str:
+        return f"{self.bits:016x}"
+
+
+def _extract_iptc_fields(raw: bytes) -> dict[str, str]:
+    """Bounded pure-Python IPTC-IIM record 2 (2:80 By-line, 2:110 Credit, 2:115 Source, 2:116 Copyright) scanner."""
+    fields: dict[str, str] = {}
+    idx = raw.find(b"Photoshop 3.0\x00")
+    if idx < 0:
+        return fields
+    # Scan bounded region after Photoshop APP13 header for 8BIM 0x0404 IPTC resource or direct 0x1C 0x02 markers
+    end_limit = min(len(raw), idx + 65536)
+    pos = idx
+    while pos + 5 <= end_limit:
+        hit = raw.find(b"\x1c\x02", pos, end_limit)
+        if hit < 0 or hit + 5 > end_limit:
+            break
+        dataset = raw[hit + 2]
+        size = struct.unpack(">H", raw[hit + 3 : hit + 5])[0]
+        if size & 0x8000:
+            pos = hit + 5
+            continue
+        val_start = hit + 5
+        val_end = val_start + size
+        if val_end > end_limit:
+            break
+        if dataset in _IPTC_INTERESTING_DATASETS and 0 < size <= 1024:
+            key = _IPTC_INTERESTING_DATASETS[dataset]
+            val = raw[val_start:val_end].decode("utf-8", errors="replace").strip("\x00 ").strip()
+            if val and key not in fields:
+                fields[key] = val[:400]
+        pos = val_end
+    return fields
+
+
+def _extract_pillow_exif_fields(path: Path) -> tuple[int | None, int | None, dict[str, str]]:
+    fields: dict[str, str] = {}
+    w: int | None = None
+    h: int | None = None
+    try:
+        pil_image = importlib.import_module("PIL.Image")
+        with pil_image.open(path) as img:
+            w, h = img.width, img.height
+            exif = img.getexif()
+            if exif:
+                for tag_id, field_name in _EXIF_INTERESTING_TAGS.items():
+                    raw_val = exif.get(tag_id)
+                    if raw_val is None:
+                        continue
+                    if isinstance(raw_val, bytes):
+                        if tag_id in {40092, 40093}:
+                            val = raw_val.decode("utf-16-le", errors="replace").strip("\x00").strip()
+                        else:
+                            val = raw_val.decode("utf-8", errors="replace").strip("\x00").strip()
+                    else:
+                        val = str(raw_val).strip("\x00").strip()
+                    if val:
+                        fields[field_name] = val[:400]
+    except Exception:
+        pass
+    return w, h, fields
+
+
+def _detect_c2pa_jumbf_builtin(path: Path) -> dict[str, Any]:
+    """Bounded pure-Python C2PA JUMBF container probe (JPEG APP11 / PNG caBX / WebP C2PA) when c2patool is absent."""
+    try:
+        with path.open("rb") as fh:
+            raw = fh.read(MAX_IMAGE_METADATA_BYTES)
+    except OSError:
+        return {"tool": "builtin-c2pa-probe", "status": "not_installed", "present": False}
+
+    present = False
+    container_kind: str | None = None
+    # JPEG APP11 (0xFFEB) JUMBF segment carrying c2pa / c2ma superbox
+    if raw.startswith(b"\xff\xd8"):
+        pos = 2
+        while pos + 4 <= len(raw):
+            if raw[pos] != 0xFF:
+                break
+            marker = raw[pos + 1]
+            if marker in {0xD8, 0xD9, 0x01}:
+                pos += 2
+                continue
+            if marker == 0xDA:  # Start of Scan
+                break
+            seg_len = struct.unpack(">H", raw[pos + 2 : pos + 4])[0]
+            if marker == 0xEB and pos + 2 + seg_len <= len(raw):
+                seg = raw[pos + 4 : pos + 2 + seg_len]
+                if b"jumb" in seg and (b"c2pa" in seg or b"c2ma" in seg):
+                    present = True
+                    container_kind = "jpeg_app11_jumbf"
+                    break
+            pos += 2 + max(2, seg_len)
+    # PNG caBX chunk
+    elif raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        pos = 8
+        while pos + 8 <= len(raw):
+            length, chunk_type = struct.unpack(">I4s", raw[pos : pos + 8])
+            if chunk_type == b"caBX":
+                present = True
+                container_kind = "png_cabx"
+                break
+            pos += 12 + length
+    # WebP RIFF C2PA chunk
+    elif raw.startswith(b"RIFF") and raw[8:12] == b"WEBP":
+        pos = 12
+        while pos + 8 <= len(raw):
+            fourcc = raw[pos : pos + 4]
+            csize = struct.unpack("<I", raw[pos + 4 : pos + 8])[0]
+            if fourcc in {b"C2PA", b"JUMB"}:
+                present = True
+                container_kind = "webp_c2pa"
+                break
+            pos += 8 + csize + (csize & 1)
+
+    if present:
+        return {
+            "tool": "builtin-c2pa-probe",
+            "status": "detected_unverified_without_c2patool",
+            "present": True,
+            "container": container_kind,
+            "network_trust_checked": False,
+            "note": "检测到 C2PA JUMBF 内容凭证结构（未安装 c2patool，尚未校验密码学签名与断言详情）",
+        }
+    return {
+        "tool": "builtin-c2pa-probe",
+        "status": "no_manifest",
+        "present": False,
+        "network_trust_checked": False,
+    }
 
 
 def _safe_zlib_decompress(payload: bytes, max_bytes: int = MAX_ZLIB_TEXT_BYTES) -> bytes:
@@ -126,12 +282,22 @@ def _builtin_image_metadata(path: Path) -> dict[str, Any]:
                             meta["fields"][f"png:{key.lower()}"] = val[:400]
             pos = data_end + 4
 
-    # Generic XMP scan for raster images (JPEG / WebP / TIFF / PNG fallback);
+    # Generic XMP / IPTC / Pillow EXIF scan for raster images;
     # SVGs are handled strictly via the shared namespace-aware SVG extractor so unrelated namespaces never pollute license evidence!
     if ext != ".svg":
         xmp_match = XMP_RE.search(raw)
         if xmp_match:
             meta["fields"].update(_extract_xmp_fields(xmp_match.group(0)))
+        iptc_fields = _extract_iptc_fields(raw)
+        if iptc_fields:
+            meta["fields"].update(iptc_fields)
+        pw, ph, exif_fields = _extract_pillow_exif_fields(path)
+        if pw and not meta["width"]:
+            meta["width"] = pw
+        if ph and not meta["height"]:
+            meta["height"] = ph
+        for k, v in exif_fields.items():
+            meta["fields"].setdefault(k, v)
 
     # JPEG SOF0/SOF2 dimensions
     if raw.startswith(b"\xff\xd8"):
@@ -188,7 +354,7 @@ def _check_c2pa(
     network_allowed: bool = False,
 ) -> dict[str, Any] | None:
     if not c2patool_bin:
-        return None
+        return _detect_c2pa_jumbf_builtin(path)
     # Offline-safe invocation: explicitly disable remote manifest fetches and remote trust checks
     cmd = [c2patool_bin, str(path), "--no_trust"]
     if not network_allowed and work_dir is not None:
@@ -229,8 +395,13 @@ def _check_c2pa(
 
 
 def _compute_perceptual_hashes(path: Path) -> dict[str, Any] | None:
+    if path.suffix.lower() == ".svg":
+        return None
     try:
         pil_image = importlib.import_module("PIL.Image")
+    except Exception:
+        return None
+    try:
         imagehash = importlib.import_module("imagehash")
         with pil_image.open(path) as img:
             rgb = img.convert("RGB")
@@ -247,29 +418,124 @@ def _compute_perceptual_hashes(path: Path) -> dict[str, Any] | None:
                 "height": rgb.height,
             }
     except Exception:
+        pass
+    # Pure-Pillow 64-bit dHash + aHash offline fallback when `imagehash` is not installed
+    try:
+        with pil_image.open(path) as img:
+            w, h = img.width, img.height
+            resampling = getattr(pil_image, "Resampling", pil_image)
+            lanczos = getattr(resampling, "LANCZOS", getattr(pil_image, "ANTIALIAS", 1))
+            gray_d = img.convert("L").resize((9, 8), lanczos)
+            px_d = list(gray_d.getdata())
+            d_bits = 0
+            for row in range(8):
+                base = row * 9
+                for col in range(8):
+                    if px_d[base + col] > px_d[base + col + 1]:
+                        d_bits |= 1 << (row * 8 + col)
+            gray_a = img.convert("L").resize((8, 8), lanczos)
+            px_a = list(gray_a.getdata())
+            avg = sum(px_a) / 64.0
+            a_bits = 0
+            for idx, val in enumerate(px_a):
+                if val > avg:
+                    a_bits |= 1 << idx
+            ph_obj = _BitHash(a_bits)
+            dh_obj = _BitHash(d_bits)
+            return {
+                "engine": "pillow-dhash-builtin",
+                "version": importlib_metadata.version("Pillow"),
+                "phash": str(ph_obj),
+                "dhash": str(dh_obj),
+                "_phash_obj": ph_obj,
+                "_dhash_obj": dh_obj,
+                "width": w,
+                "height": h,
+            }
+    except Exception:
         return None
 
 
 def _detect_face_presence_yunet(path: Path) -> dict[str, Any] | None:
-    """Optional minimal face existence signal using OpenCV YuNet; never identifies or stores embeddings."""
-    model_path_str = os.environ.get("RIGHTS_PRECHECK_YUNET_MODEL", "").strip()
-    if not model_path_str:
-        return None
-    model_path = Path(model_path_str).expanduser()
-    if not model_path.is_file():
+    """Minimal offline face existence signal (OpenCV YuNet when configured, else OpenCV built-in Haar alt2 + eye confirmation); never identifies or stores embeddings."""
+    if path.suffix.lower() == ".svg":
         return None
     try:
         cv2 = importlib.import_module("cv2")
-        img = cv2.imread(str(path))
+    except Exception:
+        return None
+
+    model_path_str = os.environ.get("RIGHTS_PRECHECK_YUNET_MODEL", "").strip()
+    if model_path_str:
+        model_path = Path(model_path_str).expanduser()
+        if model_path.is_file():
+            try:
+                img = cv2.imread(str(path))
+                if img is None:
+                    return None
+                h, w = img.shape[:2]
+                detector = cv2.FaceDetectorYN.create(str(model_path), "", (w, h), 0.7, 0.3, 50)
+                _, faces = detector.detect(img)
+                count = 0 if faces is None else int(len(faces))
+                return {"detected": count > 0, "face_count": count, "engine": "opencv-yunet"}
+            except Exception:
+                return None
+
+    # Built-in offline fallback using OpenCV's bundled Haar alt2 + eye verification (zero network/external downloads)
+    try:
+        hc_dir = Path(cv2.data.haarcascades)
+        face_xml = hc_dir / "haarcascade_frontalface_alt2.xml"
+        eye_xml = hc_dir / "haarcascade_eye.xml"
+        eye_glass_xml = hc_dir / "haarcascade_eye_tree_eyeglasses.xml"
+        if not face_xml.is_file():
+            return None
+        # Support Unicode paths on Windows via numpy.fromfile + cv2.imdecode
+        np_mod = importlib.import_module("numpy")
+        buf = np_mod.fromfile(str(path), dtype=np_mod.uint8)
+        img = cv2.imdecode(buf, cv2.IMREAD_COLOR) if buf.size > 0 else None
         if img is None:
             return None
         h, w = img.shape[:2]
-        detector = cv2.FaceDetectorYN.create(str(model_path), "", (w, h), 0.7, 0.3, 50)
-        _, faces = detector.detect(img)
-        count = 0 if faces is None else int(len(faces))
-        return {"detected": count > 0, "face_count": count, "engine": "opencv-yunet"}
+        if min(h, w) < 64:
+            return {"detected": False, "face_count": 0, "engine": "opencv-haar-alt2"}
+        scale = min(1.0, 1000.0 / float(max(h, w)))
+        if scale < 1.0:
+            img = cv2.resize(img, (max(1, int(w * scale)), max(1, int(h * scale))))
+        gray = cv2.equalizeHist(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY))
+        face_clf = cv2.CascadeClassifier(str(face_xml))
+        min_face = max(36, int(min(gray.shape[:2]) * 0.05))
+        raw_faces = face_clf.detectMultiScale(
+            gray, scaleFactor=1.1, minNeighbors=5, minSize=(min_face, min_face)
+        )
+        if len(raw_faces) == 0:
+            return {"detected": False, "face_count": 0, "engine": "opencv-haar-alt2"}
+        eye_clf = cv2.CascadeClassifier(str(eye_xml)) if eye_xml.is_file() else None
+        eye_g_clf = cv2.CascadeClassifier(str(eye_glass_xml)) if eye_glass_xml.is_file() else None
+        verified = 0
+        for (fx, fy, fw, fh) in raw_faces:
+            if eye_clf is None and eye_g_clf is None:
+                verified += 1
+                continue
+            roi = gray[fy : fy + max(1, int(fh * 0.65)), fx : fx + fw]
+            eyes = (
+                eye_clf.detectMultiScale(roi, scaleFactor=1.1, minNeighbors=3, minSize=(8, 8))
+                if eye_clf is not None
+                else ()
+            )
+            if len(eyes) == 0 and eye_g_clf is not None:
+                eyes = eye_g_clf.detectMultiScale(roi, scaleFactor=1.1, minNeighbors=3, minSize=(8, 8))
+            if len(eyes) >= 1:
+                verified += 1
+        return {"detected": verified > 0, "face_count": verified, "engine": "opencv-haar-alt2"}
     except Exception:
         return None
+
+
+_COPYRIGHT_LICENSE_HINT_RE = re.compile(
+    r"(?:creative\s+commons|\bcc[- ]?by|\bcc0\b|all\s+rights\s+reserved|public\s+domain|"
+    r"non-?commercial|no[- ]?derivatives|\bmit\b|\bgpl\b|\bapache\b|\bbsd\b|licen[cs]e|https?://)",
+    re.IGNORECASE,
+)
 
 
 def _extract_declared_from_fields(fields: dict[str, Any]) -> tuple[str | None, str | None, str | None]:
@@ -281,8 +547,13 @@ def _extract_declared_from_fields(fields: dict[str, Any]) -> tuple[str | None, s
         if not val:
             continue
         lk = key.lower()
-        if any(tok in lk for tok in ("license", "rights", "usageterms", "copyright")) and license_val is None:
+        if any(tok in lk for tok in ("license", "usageterms")) and license_val is None:
             license_val = val
+        elif any(tok in lk for tok in ("copyright", "rights")):
+            if license_val is None and _COPYRIGHT_LICENSE_HINT_RE.search(val):
+                license_val = val
+            elif author_val is None:
+                author_val = val
         elif any(tok in lk for tok in ("author", "artist", "creator", "credit")) and author_val is None:
             author_val = val
         elif any(tok in lk for tok in ("source", "webstatement")) and source_val is None:
@@ -314,7 +585,7 @@ class ImageInspectionDetector(Detector):
                 "ledger_fingerprint": self.rights_ledger.fingerprint(),
                 "c2pa_network_enabled": bool(network_enabled),
             },
-            rules_version="image-rules-2026-12-v6",
+            rules_version="image-rules-2026-12-v8",
         )
 
     def _resolve_tools(self) -> tuple[str | None, str | None]:
@@ -506,6 +777,11 @@ class ImageInspectionDetector(Detector):
                     a_item = hash_entries[i]["item"]
                     b_item = hash_entries[j]["item"]
                     if a_item.asset.content_id == b_item.asset.content_id:
+                        continue
+                    if (
+                        a_item.asset.parent_asset_id
+                        and a_item.asset.parent_asset_id == b_item.asset.parent_asset_id
+                    ):
                         continue
                     dist_p = int(hash_entries[i]["hash"]["_phash_obj"] - hash_entries[j]["hash"]["_phash_obj"])
                     dist_d = int(hash_entries[i]["hash"]["_dhash_obj"] - hash_entries[j]["hash"]["_dhash_obj"])
