@@ -1,0 +1,46 @@
+{
+  "schema_version": "1.0",
+  "mode": "disabled",
+  "trigger_policy": "unresolved_only",
+  "clip_duration_seconds": 12,
+  "max_clips_per_track": 1,
+  "fallback_order": [
+    "xfyun_music",
+    "acrcloud_cn",
+    "tencent_mps_music"
+  ],
+  "providers": {
+    "xfyun_music": {
+      "enabled": false,
+      "app_id": "",
+      "api_key": "",
+      "endpoint": "https://webqbh.xfyun.cn/v1/service/v1/qbh",
+      "engine_type": "afs",
+      "sample_rate": "16000",
+      "cost": "free_500_trial_then_paid_pack",
+      "notes": "国内首选：科大讯飞开放平台歌曲识别 WebAPI（个人实名通常送 500 次体验，正式包约 ¥224/1万次/年；支持原声与哼唱、本地短片段直传；由用户自行付费并填写 app_id/api_key）"
+    },
+    "acrcloud_cn": {
+      "enabled": false,
+      "host": "identify-cn-north-1.acrcloud.com",
+      "access_key": "",
+      "access_secret": "",
+      "data_type": "audio",
+      "cost": "free_14d_trial_then_usage_paid",
+      "notes": "国内节点：ACRCloud 华北节点识别 API v1（14天免费试用免绑卡，商用按量报价；支持纯音乐/原声/哼唱/翻唱，返回唱片公司 label 与 ISRC；由用户自行开通填写 access_key/access_secret）"
+    },
+    "tencent_mps_music": {
+      "enabled": false,
+      "secret_id": "",
+      "secret_key": "",
+      "region": "ap-guangzhou",
+      "endpoint": "https://mps.tencentcloudapi.com",
+      "definition": 21,
+      "cos_bucket": "",
+      "cos_region": "",
+      "poll_timeout_seconds": 30,
+      "cost": "postpaid_by_audio_duration",
+      "notes": "国内大曲库：腾讯云媒体处理 MPS 音乐识别（QQ音乐/酷狗曲库，支持原声与翻唱，按音频时长后付费；仅支持公网 URL 或已上传的腾讯云 COS 对象，本地纯文件默认跳过）"
+    }
+  }
+}

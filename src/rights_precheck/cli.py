@@ -8,6 +8,7 @@ import platform
 import sys
 
 from . import __version__
+from .audio_recognition import load_audio_recognition_config
 from .detectors.audio_inspect import find_local_whisper_model
 from .detectors.cli_tool import probe_external_tools, probe_optional_python_packages
 from .detectors.ffmpeg_utils import inspect_ffmpeg_build
@@ -56,6 +57,15 @@ def _parser() -> argparse.ArgumentParser:
     scan.add_argument(
         "--search-config",
         help="Optional JSON config for web-search providers (see references/search-providers.template.json; default prefers host agent's native free search)",
+    )
+    scan.add_argument(
+        "--audio-recognition-config",
+        help="Optional JSON config for user-supplied paid domestic audio recognition APIs (see references/audio-recognition-providers.template.json; disabled by default)",
+    )
+    scan.add_argument(
+        "--allow-audio-recognition",
+        action="store_true",
+        help="Explicit opt-in to invoke user-configured paid domestic music recognition APIs (EXCLUDED by default; also requires dual network consent)",
     )
     scan.add_argument(
         "--rights-ledger",
@@ -281,10 +291,13 @@ def main(argv: list[str] | None = None) -> int:
                 "audio_inspect",
                 "image_inspect",
                 "font_inspect",
+                "screen_font_inspect",
+                "video_pipeline",
             ],
             "font_db": font_db_status,
             "free_offline_policy": NETWORK_CAPABILITY_MATRIX,
             "search_providers": load_search_provider_config(None),
+            "audio_recognition_providers": load_audio_recognition_config(None).to_public_dict(),
             "local_whisper_offline": {
                 "ready": bool(whisper_path),
                 "model": whisper_label,
@@ -362,6 +375,15 @@ def main(argv: list[str] | None = None) -> int:
         if search_cfg_path is not None and not search_cfg_path.is_file():
             print(f"input_not_found: search config does not exist: {search_cfg_path}", file=sys.stderr)
             return 3
+
+        audio_rec_cfg_path = (
+            validate_local_path(args.audio_recognition_config, label="audio recognition config")
+            if args.audio_recognition_config
+            else None
+        )
+        if audio_rec_cfg_path is not None and not audio_rec_cfg_path.is_file():
+            print(f"input_not_found: audio recognition config does not exist: {audio_rec_cfg_path}", file=sys.stderr)
+            return 3
     except ValueError as exc:
         print(f"scan_setup_error: {exc}", file=sys.stderr)
         return 3
@@ -372,6 +394,10 @@ def main(argv: list[str] | None = None) -> int:
         font_whitelist = FontWhitelist.from_file(wl_path) if wl_path else None
         lyrics_corpus = LyricsCorpus.from_path(lyrics_corpus_path) if lyrics_corpus_path else None
         search_provider_status = load_search_provider_config(search_cfg_path)
+        audio_recognition_config = load_audio_recognition_config(
+            audio_rec_cfg_path,
+            allow_env_enable=bool(args.allow_audio_recognition),
+        )
         network_enabled = bool(args.allow_network and context.allow_external_services)
         detectors, optional_ids = resolve_detectors(
             args.detectors,
@@ -382,6 +408,8 @@ def main(argv: list[str] | None = None) -> int:
             font_whitelist=font_whitelist,
             lyrics_corpus=lyrics_corpus,
             allow_lyrics_search=bool(args.allow_lyrics_search),
+            audio_recognition_config=audio_recognition_config,
+            allow_audio_recognition=bool(args.allow_audio_recognition),
             enable_stem_separation=bool(args.enable_stem_separation),
             font_corpus_dir=font_corpus_dir,
         )

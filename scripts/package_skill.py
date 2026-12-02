@@ -8,7 +8,10 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 DESTINATION = ROOT / "dist" / "rights-precheck"
-SHIPPED_REFERENCES: tuple[str, ...] = ("search-providers.template.json",)
+SHIPPED_REFERENCES: tuple[str, ...] = (
+    "search-providers.template.json",
+    "audio-recognition-providers.template.json",
+)
 
 # Canonical public blank template: exact validation guarantees ZERO secrets or private endpoints
 # can ever leak through api_key, endpoint, base_url, cost, scope, notes, or undeclared fields.
@@ -118,6 +121,54 @@ CANONICAL_SEARCH_TEMPLATE: dict[str, Any] = {
 }
 
 
+CANONICAL_AUDIO_RECOGNITION_TEMPLATE: dict[str, Any] = {
+    "schema_version": "1.0",
+    "mode": "disabled",
+    "trigger_policy": "unresolved_only",
+    "clip_duration_seconds": 12,
+    "max_clips_per_track": 1,
+    "fallback_order": [
+        "xfyun_music",
+        "acrcloud_cn",
+        "tencent_mps_music",
+    ],
+    "providers": {
+        "xfyun_music": {
+            "enabled": False,
+            "app_id": "",
+            "api_key": "",
+            "endpoint": "https://webqbh.xfyun.cn/v1/service/v1/qbh",
+            "engine_type": "afs",
+            "sample_rate": "16000",
+            "cost": "free_500_trial_then_paid_pack",
+            "notes": "国内首选：科大讯飞开放平台歌曲识别 WebAPI（个人实名通常送 500 次体验，正式包约 ¥224/1万次/年；支持原声与哼唱、本地短片段直传；由用户自行付费并填写 app_id/api_key）",
+        },
+        "acrcloud_cn": {
+            "enabled": False,
+            "host": "identify-cn-north-1.acrcloud.com",
+            "access_key": "",
+            "access_secret": "",
+            "data_type": "audio",
+            "cost": "free_14d_trial_then_usage_paid",
+            "notes": "国内节点：ACRCloud 华北节点识别 API v1（14天免费试用免绑卡，商用按量报价；支持纯音乐/原声/哼唱/翻唱，返回唱片公司 label 与 ISRC；由用户自行开通填写 access_key/access_secret）",
+        },
+        "tencent_mps_music": {
+            "enabled": False,
+            "secret_id": "",
+            "secret_key": "",
+            "region": "ap-guangzhou",
+            "endpoint": "https://mps.tencentcloudapi.com",
+            "definition": 21,
+            "cos_bucket": "",
+            "cos_region": "",
+            "poll_timeout_seconds": 30,
+            "cost": "postpaid_by_audio_duration",
+            "notes": "国内大曲库：腾讯云媒体处理 MPS 音乐识别（QQ音乐/酷狗曲库，支持原声与翻唱，按音频时长后付费；仅支持公网 URL 或已上传的腾讯云 COS 对象，本地纯文件默认跳过）",
+        },
+    },
+}
+
+
 def _strict_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
     obj: dict[str, object] = {}
     for k, v in pairs:
@@ -127,37 +178,52 @@ def _strict_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return obj
 
 
-def _verify_blank_search_template(template_path: Path) -> None:
+def _verify_blank_template(template_path: Path, canonical: dict[str, Any], label: str) -> None:
     """Strict canonical verification ensuring zero secrets, private endpoints, or altered metadata can ship."""
     payload = json.loads(
         template_path.read_text(encoding="utf-8"),
         object_pairs_hook=_strict_pairs,
     )
     if not isinstance(payload, dict):
-        raise ValueError("search-providers.template.json must be a JSON object")
-    if set(payload.keys()) != set(CANONICAL_SEARCH_TEMPLATE.keys()):
-        raise ValueError("search-providers.template.json top-level keys do not match canonical schema")
-    for scalar_key in ("schema_version", "mode", "preferred_provider", "fallback_order"):
-        if payload.get(scalar_key) != CANONICAL_SEARCH_TEMPLATE[scalar_key]:
-            raise ValueError(f"search-providers.template.json '{scalar_key}' deviates from canonical blank template")
+        raise ValueError(f"{label} must be a JSON object")
+    if set(payload.keys()) != set(canonical.keys()):
+        raise ValueError(f"{label} top-level keys do not match canonical schema")
+    for scalar_key, expected_scalar in canonical.items():
+        if scalar_key == "providers":
+            continue
+        actual_scalar = payload.get(scalar_key)
+        if type(actual_scalar) is not type(expected_scalar) or actual_scalar != expected_scalar:
+            raise ValueError(f"{label} '{scalar_key}' deviates from canonical blank template")
 
     providers = payload.get("providers")
-    canonical_providers = CANONICAL_SEARCH_TEMPLATE["providers"]
+    canonical_providers = canonical["providers"]
     if not isinstance(providers, dict) or set(providers.keys()) != set(canonical_providers.keys()):
-        raise ValueError("search-providers.template.json providers do not match canonical provider set")
+        raise ValueError(f"{label} providers do not match canonical provider set")
 
     for name, expected_cfg in canonical_providers.items():
         actual_cfg = providers[name]
         if not isinstance(actual_cfg, dict):
-            raise ValueError(f"template provider '{name}' must be a JSON object")
+            raise ValueError(f"{label} provider '{name}' must be a JSON object")
         if set(actual_cfg.keys()) != set(expected_cfg.keys()):
-            raise ValueError(f"template provider '{name}' keys deviate from canonical schema (refusing to package)")
+            raise ValueError(f"{label} provider '{name}' keys deviate from canonical schema (refusing to package)")
         for field_name, expected_val in expected_cfg.items():
             actual_val = actual_cfg[field_name]
             if type(actual_val) is not type(expected_val) or actual_val != expected_val:
                 raise ValueError(
-                    f"template provider '{name}' field '{field_name}' deviates from canonical blank value (refusing to package)"
+                    f"{label} provider '{name}' field '{field_name}' deviates from canonical blank value (refusing to package)"
                 )
+
+
+def _verify_blank_search_template(template_path: Path) -> None:
+    _verify_blank_template(template_path, CANONICAL_SEARCH_TEMPLATE, "search-providers.template.json")
+
+
+def _verify_blank_audio_recognition_template(template_path: Path) -> None:
+    _verify_blank_template(
+        template_path,
+        CANONICAL_AUDIO_RECOGNITION_TEMPLATE,
+        "audio-recognition-providers.template.json",
+    )
 
 
 def build_package() -> Path:
@@ -167,6 +233,7 @@ def build_package() -> Path:
         if not src_file.is_file():
             raise FileNotFoundError(f"missing required shipped reference file: {rel_name}")
     _verify_blank_search_template(refs_src / "search-providers.template.json")
+    _verify_blank_audio_recognition_template(refs_src / "audio-recognition-providers.template.json")
 
     if DESTINATION.exists():
         shutil.rmtree(DESTINATION)

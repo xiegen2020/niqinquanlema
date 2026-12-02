@@ -80,6 +80,13 @@ NETWORK_CAPABILITY_MATRIX: dict[str, Any] = {
             "opt_in_requirement": "RIGHTS_PRECHECK_ACOUSTID_API_KEY + --allow-network + context.allow_external_services=true",
             "summary": "AcoustID 公共音频指纹联网查询（免费服务仅限非商业用途；联网搜索已从默认模式排除）",
         },
+        {
+            "capability": "audio_domestic_recognition_api",
+            "default_status": "excluded_by_default",
+            "cost": "user_supplied_paid_api_key",
+            "opt_in_requirement": "--audio-recognition-config <json> (or env keys) + --allow-audio-recognition + --allow-network + context.allow_external_services=true",
+            "summary": "国内可选付费听歌识曲接口（讯飞歌曲识别 / ACRCloud 华北节点 / 腾讯云 MPS 音乐识别）；全部密钥默认留空且默认关闭，由用户自行开通付费并显式开启",
+        },
     ],
 }
 
@@ -197,6 +204,19 @@ def infer_rights_implicated(
                     right_holder_role="解说稿作者 / 配音演员 / 录音制作者",
                     specific_rights=["文字作品复制权与信息网络传播权", "表演者权", "录音制作者权"],
                     legal_or_license_basis="《中华人民共和国著作权法》第10条、第39条、第44条",
+                )
+            )
+            return rights
+
+        is_spoken_prose = bool(ev.get("likely_spoken_prose") or ev.get("pure_speech_like"))
+        has_song_match = bool(ev.get("matched_songs") or ev.get("domestic_recognition_matches"))
+        if is_spoken_prose and not has_song_match and method == "audio_rights_precheck":
+            rights.append(
+                _right_entry(
+                    right_category="演讲/访谈/口播文字著作权与录音表演者权",
+                    right_holder_role="演讲人 / 受访者 / 撰稿人 / 录音制作者",
+                    specific_rights=["口述/文字作品复制权与信息网络传播权", "表演者权", "录音制作者权"],
+                    legal_or_license_basis="《中华人民共和国著作权法》第3条、第10条、第39条、第44条",
                 )
             )
             return rights

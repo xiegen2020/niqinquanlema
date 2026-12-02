@@ -421,6 +421,8 @@ def _find_local_demucs_repo() -> tuple[Path | None, str | None, str | None]:
 
 
 MAX_VIDEO_AUDIO_STREAMS = 8
+SILENT_AUDIO_MAX_DB = -55.0
+STEREO_SIDE_BGM_MIN_MAX_DB = -42.0
 
 
 def _file_content_fingerprint(file_path: Path) -> str:
@@ -542,7 +544,7 @@ class VideoPipelineDetector(Detector):
                 "demucs_fingerprint": _demucs_capability_fingerprint(self.enable_stem_separation),
                 "max_video_audio_streams": MAX_VIDEO_AUDIO_STREAMS,
             },
-            rules_version="video-pipeline-2026-12-v7",
+            rules_version="video-pipeline-2026-12-v9",
         )
 
     def _get_build_info(self) -> dict[str, Any]:
@@ -766,6 +768,40 @@ class VideoPipelineDetector(Detector):
                 side_mean_db: float | None = None
                 side_max_db: float | None = None
                 mid_mean_db: float | None = None
+                side_bgm_skipped_low_energy = False
+                pure_speech_like = False
+                orig_mean_db, orig_max_db = _probe_audio_volume_db(ffmpeg_bin, audio_out)
+                is_silent_audio = orig_max_db is not None and orig_max_db <= SILENT_AUDIO_MAX_DB
+
+                if is_silent_audio:
+                    separation_method = "silent_audio_track"
+                    mid_mean_db = orig_mean_db
+                    isolation_notes.append(
+                        f"[stream:{a_idx}] 音轨接近纯静音（max={orig_max_db:.1f}dB <= -55dB），跳过解说/配乐分离与商业音乐清权派发"
+                    )
+                    narration_asr_status = "silent_audio"
+                    narration_asr_truncated = False
+                    narration_asr_covered_end_ms = None
+                    narration_transcript_dispatched = False
+                    audio_isolations.append({
+                        "stream_index": a_idx,
+                        "original_channels": orig_channels,
+                        "separation_method": separation_method,
+                        "audio_silent": True,
+                        "side_bgm_skipped_low_energy": False,
+                        "orig_mean_db": orig_mean_db,
+                        "orig_max_db": orig_max_db,
+                        "mid_mean_db": mid_mean_db,
+                        "side_mean_db": None,
+                        "side_max_db": None,
+                        "narration_asr_status": narration_asr_status,
+                        "narration_asr_truncated": False,
+                        "narration_asr_covered_end_ms": None,
+                        "narration_transcript_dispatched": False,
+                        "notes": isolation_notes,
+                        "original_mixed_path": str(audio_out),
+                    })
+                    continue
 
                 # Optional AI stem separation (Demucs) ONLY with explicit local --repo (never downloads checkpoints)
                 demucs_used = False
@@ -811,7 +847,7 @@ class VideoPipelineDetector(Detector):
                         )
                         if side_path and side_cid:
                             side_mean_db, side_max_db = _probe_audio_volume_db(ffmpeg_bin, side_path)
-                            if side_max_db is not None and side_max_db > -55.0:
+                            if side_max_db is not None and side_max_db > STEREO_SIDE_BGM_MIN_MAX_DB:
                                 bgm_out, bgm_cid = side_path, side_cid
                                 separation_method = "ffmpeg_ms_stereo_phase_isolation"
                                 tool_versions["audio_isolation"] = "ffmpeg-ms-phase+afftdn"
@@ -819,16 +855,15 @@ class VideoPipelineDetector(Detector):
                                     f"[stream:{a_idx}] 立体声 M/S 声道隔离成功：中置解说人声轨（100-3600Hz + afftdn 降噪）与侧声道歌曲/BGM 伴奏轨已分离（Side max={side_max_db:.1f}dB）"
                                 )
                             else:
-                                # Pseudo-stereo (L == R): side cancel yields silence, fall back cleanly
-                                bgm_out, bgm_cid = _run_ffmpeg_audio_filter(
-                                    ffmpeg_bin, audio_out, video_derived_dir, f"music_bgm_band_stream_{a_idx}",
-                                    "afftdn=nf=-28,equalizer=f=1000:t=q:w=1.2:g=-6",
-                                    sample_rate=44100, channels=1,
-                                )
-                                separation_method = "ffmpeg_pseudo_stereo_band_fallback"
-                                tool_versions["audio_isolation"] = "ffmpeg-band-denoise"
+                                # Pure center speech/interview or pseudo-stereo quantization noise (<= -42.0 dB): do not emit music_bgm
+                                bgm_out, bgm_cid = None, None
+                                side_bgm_skipped_low_energy = True
+                                pure_speech_like = True
+                                separation_method = "ffmpeg_ms_center_speech_only"
+                                tool_versions["audio_isolation"] = "ffmpeg-ms-center-speech+afftdn"
+                                side_desc = f"{side_max_db:.1f}dB" if side_max_db is not None else "unknown"
                                 isolation_notes.append(
-                                    f"[stream:{a_idx}] 原视频为伪立体声（左右声道一致，Side 声道无明显配乐能量），已自动回退至降噪+人声频段衰减监测轨；若需高精度人声/音乐分离，建议配置本地 Demucs 仓库"
+                                    f"[stream:{a_idx}] 立体声侧声道能量过低（Side max={side_desc} <= {STEREO_SIDE_BGM_MIN_MAX_DB:.1f}dB，疑似纯中置人声/访谈或伪立体声量化底噪），已跳过派生 music_bgm 音轨并标记为 pure_speech_like"
                                 )
                     else:
                         bgm_out, bgm_cid = _run_ffmpeg_audio_filter(
@@ -842,7 +877,7 @@ class VideoPipelineDetector(Detector):
                             f"[stream:{a_idx}] 原视频为单声道音轨，已执行 FFmpeg 降噪与频段分流（解说 100-3600Hz / BGM 全频带人声衰减）；单声道纯滤波存在混叠残留，关键商用视频建议人工复核或配置本地 Demucs"
                         )
 
-                    if not (narration_out and bgm_out):
+                    if not narration_out or (not bgm_out and not side_bgm_skipped_low_energy):
                         separation_method = "fallback_unseparated_mixed"
                         isolation_notes.append(f"[stream:{a_idx}] 音频隔离滤镜未能完整产出双轨，已回退使用原始混音音轨")
 
@@ -871,6 +906,7 @@ class VideoPipelineDetector(Detector):
                         "derived_from_video": True,
                         "separation_method": separation_method,
                         "original_channels": orig_channels,
+                        "pure_speech_like": pure_speech_like,
                     },
                     "extraction": {
                         "tool": "ffmpeg",
@@ -886,8 +922,10 @@ class VideoPipelineDetector(Detector):
                 narration_asr_covered_end_ms: int | None = None
                 narration_transcript_dispatched = False
 
-                # Register supplementary isolated tracks (narration_speech + music_bgm)
-                if separation_method != "fallback_unseparated_mixed" and narration_out and narration_cid and bgm_out and bgm_cid:
+                # Register supplementary isolated tracks (narration_speech, and music_bgm when side energy passes threshold)
+                if separation_method != "fallback_unseparated_mixed" and narration_out and narration_cid and (
+                    (bgm_out and bgm_cid) or side_bgm_skipped_low_energy
+                ):
                     nar_asr = transcribe_audio_offline(narration_out)
                     raw_asr_status = str(nar_asr.get("status") or "unknown")
                     narration_asr_truncated = bool(nar_asr.get("truncated"))
@@ -981,10 +1019,14 @@ class VideoPipelineDetector(Detector):
                             "message": f"音轨 {a_idx} 解说人声轨未生成可派发的转写文本（ASR 状态：{narration_asr_status}），下游文章查重未覆盖解说词",
                         })
 
-                    for role_name, track_file, t_cid, track_tag in (
+                    supplementary_tracks: list[tuple[str, Path, str, str]] = [
                         ("narration_speech", narration_out, narration_cid, f"stream:audio:{a_idx}:narration_speech"),
-                        ("music_bgm", bgm_out, bgm_cid, f"stream:audio:{a_idx}:music_bgm"),
-                    ):
+                    ]
+                    if bgm_out and bgm_cid and not side_bgm_skipped_low_energy:
+                        supplementary_tracks.append(
+                            ("music_bgm", bgm_out, bgm_cid, f"stream:audio:{a_idx}:music_bgm")
+                        )
+                    for role_name, track_file, t_cid, track_tag in supplementary_tracks:
                         t_path = f"{asset.path}#{track_tag}"
                         t_asset_id = make_asset_id(t_path, track_tag, t_cid)
                         extracted_audio_refs.append(t_asset_id)
@@ -1042,6 +1084,7 @@ class VideoPipelineDetector(Detector):
                     "stream_index": a_idx,
                     "original_channels": orig_channels,
                     "separation_method": separation_method,
+                    "side_bgm_skipped_low_energy": side_bgm_skipped_low_energy,
                     "mid_mean_db": mid_mean_db,
                     "side_mean_db": side_mean_db,
                     "side_max_db": side_max_db,
@@ -1215,17 +1258,30 @@ class VideoPipelineDetector(Detector):
 
             # 5. Select representative timestamps & re-extract FULL-RESOLUTION PNG frames from ORIGINAL video
             chosen_pts: list[dict[str, Any]] = []
+            chosen_by_pts: dict[int, dict[str, Any]] = {}
             seen_styles: set[str] = set()
             for ev in ocr_events:
                 style = str(ev.get("style_cluster_id") or "default")
-                if style not in seen_styles and len(chosen_pts) < self.max_representative_frames:
-                    seen_styles.add(style)
-                    chosen_pts.append({"pts_ms": ev["pts_ms"], "scene_id": ev["scene_id"], "reason": f"ocr:{style}"})
+                if style not in seen_styles:
+                    pts_val = int(ev["pts_ms"])
+                    existing_pick = chosen_by_pts.get(pts_val)
+                    if existing_pick is not None:
+                        seen_styles.add(style)
+                        if f"ocr:{style}" not in existing_pick["reason"]:
+                            existing_pick["reason"] = f"{existing_pick['reason']}+ocr:{style}"
+                    elif len(chosen_pts) < self.max_representative_frames:
+                        seen_styles.add(style)
+                        pick_obj = {"pts_ms": pts_val, "scene_id": ev["scene_id"], "reason": f"ocr:{style}"}
+                        chosen_pts.append(pick_obj)
+                        chosen_by_pts[pts_val] = pick_obj
             for pt in sample_points:
                 if len(chosen_pts) >= self.max_representative_frames:
                     break
-                if all(abs(pt["pts_ms"] - c["pts_ms"]) >= 500 for c in chosen_pts):
-                    chosen_pts.append({"pts_ms": pt["pts_ms"], "scene_id": pt["scene_id"], "reason": pt["source"]})
+                if all(abs(int(pt["pts_ms"]) - c["pts_ms"]) >= 500 for c in chosen_pts):
+                    pts_val = int(pt["pts_ms"])
+                    pick_obj = {"pts_ms": pts_val, "scene_id": pt["scene_id"], "reason": pt["source"]}
+                    chosen_pts.append(pick_obj)
+                    chosen_by_pts[pts_val] = pick_obj
             chosen_pts.sort(key=lambda c: c["pts_ms"])
 
             for f_idx, pick in enumerate(chosen_pts):

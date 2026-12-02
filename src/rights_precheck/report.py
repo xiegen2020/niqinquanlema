@@ -143,13 +143,15 @@ def _format_evidence_summary(finding: Finding) -> str:
         )
         if ev.get("audio_isolation_method"):
             parts.append(f"isolation={ev['audio_isolation_method']}")
-    elif finding.method in {"audio_lyrics_song_match", "audio_rights_precheck"}:
+    elif finding.method in {"audio_lyrics_song_match", "audio_music_recognition", "audio_rights_precheck"}:
         ev = finding.evidence
         role = ev.get("audio_role")
         if role:
             parts.append(f"role={role}")
-        # Never label a verified_license track row with an unverified lyric candidate
-        if finding.method == "audio_lyrics_song_match" or finding.status != "verified_license":
+        if finding.method == "audio_music_recognition" and ev.get("recognition_provider"):
+            parts.append(f"provider={ev['recognition_provider']}")
+        # Never label a verified_license track row with an unverified lyric/recognition candidate
+        if finding.method in {"audio_lyrics_song_match", "audio_music_recognition"} or finding.status != "verified_license":
             matched_songs = ev.get("matched_songs")
             if isinstance(matched_songs, list) and matched_songs:
                 top_song = matched_songs[0]
@@ -159,7 +161,14 @@ def _format_evidence_summary(finding: Finding) -> str:
         elif finding.candidate.get("title"):
             artist = f"-{finding.candidate['author']}" if finding.candidate.get("author") else ""
             parts.append(f"verified_work=《{finding.candidate['title']}》{artist}")
-        if finding.method == "audio_lyrics_song_match" and ev.get("raw_score") is not None:
+        if finding.method == "audio_music_recognition":
+            if ev.get("record_label"):
+                parts.append(f"label={ev['record_label']}")
+            if ev.get("isrc"):
+                parts.append(f"isrc={ev['isrc']}")
+            if ev.get("raw_score") is not None:
+                parts.append(f"score={ev['raw_score']}")
+        elif finding.method == "audio_lyrics_song_match" and ev.get("raw_score") is not None:
             parts.append(f"lyric_score={ev['raw_score']}")
     elif finding.detector == "icon_inspect":
         ev = finding.evidence

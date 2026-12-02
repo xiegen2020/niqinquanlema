@@ -129,6 +129,16 @@ description: Cross-media copyright, trademark, and license risk precheck for cod
 | `brave` | 国际 | 每月 ~$5（需绑卡） | `api_key: ""` / `RIGHTS_PRECHECK_BRAVE_API_KEY` | 独立网页索引，隐私友好 |
 | `jina` | 国际 | 提供免费额度 | `api_key: ""` / `RIGHTS_PRECHECK_JINA_API_KEY` | `s.jina.ai` / `r.jina.ai` Markdown 检索 |
 
+### 6. 国内听歌识曲可选付费 API 留空配置（默认关闭，用户自备 Key）
+
+现有音频离线检测链路（本地 `faster-whisper` 转文字 + 离线歌词库 + Chromaprint + 两层台账）保持默认不变；如需识别**纯音乐/无歌词曲目**或补强全网识曲，可由用户**自行开通/付费并填写 API Key**，通过 `$SKILL_DIR/references/audio-recognition-providers.template.json`（复制后填入 Key 并改 `mode: "configured_api_enabled"` 及对应提供商 `enabled: true`，传入 `--audio-recognition-config <json>`）或对应环境变量启用，且必须同时显式传入三重开关：`--allow-audio-recognition` + `--allow-network` + `context.allow_external_services: true`（默认 `trigger_policy: "unresolved_only"`，仅对本地未清权且未命中的曲目裁 1 段 12 秒片段识别以节省额度）：
+
+| 提供商标识 | 区域 | 免费试用 / 付费参考（用户自购） | 留空配置槽位（JSON 键 / 环境变量） | 能力与输入边界 |
+|---|---|---|---|---|
+| `xfyun_music` | 国内 | 个人实名通常送 500 次；正式包约 ¥224/1万次/年 | `app_id`, `api_key` / `RIGHTS_PRECHECK_XFYUN_MUSIC_*` | 讯飞歌曲识别 WebAPI：原声 + 哼唱，支持本地短片段直传（<=2MB） |
+| `acrcloud_cn` | 国内 | 14 天免费试用免绑卡；商用按量报价 | `host`, `access_key`, `access_secret` / `RIGHTS_PRECHECK_ACRCLOUD_*` | ACRCloud 华北节点：纯音乐/原声/哼唱/翻唱，直传片段并返回唱片公司 `label` 与 `ISRC` |
+| `tencent_mps_music` | 国内 | 个人实名可开通，按音频时长后付费 | `secret_id`, `secret_key`, `cos_bucket` / `RIGHTS_PRECHECK_TENCENT_MPS_*` | 腾讯云 MPS（QQ音乐/酷狗曲库，原声 + 翻唱）；仅支持公网 URL 或已上传 COS 对象，纯本地文件自动跳过 |
+
 ## 工作流程
 
 1. 确认待检本地文件/目录（默认纯免费离线；不开启联网搜索）。
@@ -149,11 +159,11 @@ python "$SKILL_DIR/scripts/rights_precheck.py" font-db sync --profile zh-core
 `scan` 中的字库文件核验（`font_inspect`）与画面字形比对（`screen_font_inspect`）始终完全离线，即使同时开启两项联网许可。本地 `font-db index` 与 `--font-corpus-dir` 提供候选样本。字库文件授权结论需要匹配经核验的官方同步构件或逐字体人工审核白名单，并符合当前使用范围。
 
 常用可选参数：
-- `--rights-ledger "$LEDGER_JSON"` / `--lyrics-corpus "$LYRICS_JSON_OR_DIR"` / `--font-whitelist "$FONT_WHITELIST_JSON"` / `--font-corpus-dir "$LOCAL_FREE_FONTS_DIR"` / `--reference-corpus "$REF_DIR"` / `--search-config "$SEARCH_CFG_JSON"`
+- `--rights-ledger "$LEDGER_JSON"` / `--lyrics-corpus "$LYRICS_JSON_OR_DIR"` / `--font-whitelist "$FONT_WHITELIST_JSON"` / `--font-corpus-dir "$LOCAL_FREE_FONTS_DIR"` / `--reference-corpus "$REF_DIR"` / `--search-config "$SEARCH_CFG_JSON"` / `--audio-recognition-config "$AUDIO_REC_CFG_JSON"`
 - `--detectors auto|none|all|code|icons|articles|audio|images|fonts|screen_font|video|<comma-list>`
 - `--export-spdx`（导出含 SHA-1 与 SHA-256 的 SPDX 2.3 JSON 补充件）
 - `--enable-stem-separation`（可选：配合 `RIGHTS_PRECHECK_DEMUCS_REPO` 本地权重仓库启用离线 Demucs 做深度视频人声/伴奏分离；绝不联网下载权重）
-- URL 快照、SearXNG、LRCLIB 和 AcoustID 等其他可选联网功能默认关闭。须明确要求，并同时开启 `--allow-network` 与使用场景中的 `allow_external_services: true`。相关可选参数包括 `--allow-lyrics-search`、`--searxng-url` 和 `--allow-private-urls`。
+- URL 快照、SearXNG、LRCLIB、AcoustID 与国内付费听歌识曲 API 等其他可选联网功能默认关闭。须明确要求，并同时开启 `--allow-network` 与使用场景中的 `allow_external_services: true`。相关可选参数包括 `--allow-lyrics-search`、`--allow-audio-recognition`、`--searxng-url` 和 `--allow-private-urls`。
 
 4. 解析 stdout JSON 摘要（含 `report_path` 与 `web_search_queries_path`），读取 `report.md` 汇报覆盖统计、高/中风险发现、**可能涉及的具体法定权利**与 `review-queue.csv`。
 5. **可选联网补查（宿主 Agent 优先）**：仅当用户明确要求补充联网核查（如搜歌词找对应歌曲、查歌曲版权方与商业授权、查未知文章原文出处或未知商业字体授权）时，优先由宿主 Agent 读取 `web-search-queries.json` 并调用**自身内置免费联网搜索工具**逐条核查；若宿主 Agent 无内置搜索，则提示用户按 `references/search-providers.template.json` 填入任一主流搜索 API 槽位。

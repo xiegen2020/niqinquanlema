@@ -403,48 +403,131 @@ def build_web_search_queries(
         path = asset_paths.get(finding.asset_id, finding.asset_id)
         ev = finding.evidence or {}
 
-        # 1. Audio lyrics -> song lookup queries (for unresolved tracks with transcribed text)
+        # 1. Audio lyrics -> song lookup queries (for unresolved tracks with transcribed text),
+        #    or route long spoken prose / pure-speech interviews to article_plagiarism_check instead of lyrics lookup
         if finding.detector == "audio_inspect" and finding.method == "audio_rights_precheck":
             if finding.status != "verified_license" and ev.get("audio_role") != "narration_speech":
                 transcripts = ev.get("stage1_transcript_list") or []
-                for seg in transcripts[:6]:
-                    if not isinstance(seg, dict):
-                        continue
-                    phrase = _clean_query_phrase(str(seg.get("text") or ""), max_len=60)
-                    if len(re.sub(r"[\s\W_]+", "", phrase)) < 5:
-                        continue
-                    _append_unique(
-                        lyrics_song_lookup,
-                        "lyrics",
-                        f'"{phrase}" 歌词 歌名 歌手',
-                        {
-                            "asset_path": path,
-                            "start_ms": seg.get("start_ms"),
-                            "end_ms": seg.get("end_ms"),
-                            "audio_role": ev.get("audio_role"),
-                            "purpose": "通过提取歌词短句核查对应歌曲名与演唱/词曲作者",
-                        },
-                    )
+                has_song_match = bool(
+                    ev.get("matched_songs")
+                    or ev.get("domestic_recognition_matches")
+                    or ev.get("acoustid_hit")
+                )
+                is_spoken_audio = bool(ev.get("likely_spoken_prose") or ev.get("pure_speech_like"))
+                if is_spoken_audio and not has_song_match:
+                    spoken_candidates: list[tuple[int, int, str, dict[str, Any]]] = []
+                    seen_local_spoken: set[str] = set()
+                    for seg_idx, seg in enumerate(transcripts):
+                        if not isinstance(seg, dict):
+                            continue
+                        raw_phrase = _clean_query_phrase(str(seg.get("text") or ""), max_len=70)
+                        phrase = re.sub(
+                            r"[\[\(（【♪♫][^\]\)）】♪♫]{0,40}[\]\)）】♪♫]|^[♪♫\s]+|[♪♫\s]+$",
+                            "",
+                            raw_phrase,
+                        ).strip()
+                        compact = re.sub(r"[\s\W_]+", "", phrase.lower())
+                        if not compact or compact in {
+                            "music", "applause", "laughter", "singing", "silence",
+                            "cheering", "thankyou", "thanksforwatching", "audio", "sound", "bgm",
+                        }:
+                            continue
+                        has_cjk = bool(re.search(r"[\u3400-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af]", compact))
+                        if (has_cjk and len(compact) < 4) or (not has_cjk and len(compact) < 8):
+                            continue
+                        if compact in seen_local_spoken:
+                            continue
+                        seen_local_spoken.add(compact)
+                        spoken_candidates.append((len(compact), seg_idx, phrase, seg))
+                    spoken_candidates.sort(key=lambda item: (-item[0], item[1]))
+                    for _clen, _idx, phrase, seg in spoken_candidates[:3]:
+                        _append_unique(
+                            article_plagiarism_check,
+                            "article",
+                            f'"{phrase}"',
+                            {
+                                "asset_path": path,
+                                "start_ms": seg.get("start_ms"),
+                                "end_ms": seg.get("end_ms"),
+                                "audio_role": ev.get("audio_role"),
+                                "purpose": "核查疑似演讲/访谈/口播音频的原始出处与授权许可",
+                            },
+                        )
+                else:
+                    for seg in transcripts[:6]:
+                        if not isinstance(seg, dict):
+                            continue
+                        raw_phrase = _clean_query_phrase(str(seg.get("text") or ""), max_len=60)
+                        phrase = re.sub(
+                            r"[\[\(（【♪♫][^\]\)）】♪♫]{0,40}[\]\)）】♪♫]|^[♪♫\s]+|[♪♫\s]+$",
+                            "",
+                            raw_phrase,
+                        ).strip()
+                        compact = re.sub(r"[\s\W_]+", "", phrase.lower())
+                        if not compact or compact in {
+                            "music", "applause", "laughter", "singing", "silence",
+                            "cheering", "thankyou", "thanksforwatching", "audio", "sound", "bgm",
+                        }:
+                            continue
+                        has_cjk = bool(re.search(r"[\u3400-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af]", compact))
+                        if (has_cjk and len(compact) < 4) or (not has_cjk and len(compact) < 8):
+                            continue
+                        _append_unique(
+                            lyrics_song_lookup,
+                            "lyrics",
+                            f'"{phrase}" 歌词 歌名 歌手',
+                            {
+                                "asset_path": path,
+                                "start_ms": seg.get("start_ms"),
+                                "end_ms": seg.get("end_ms"),
+                                "audio_role": ev.get("audio_role"),
+                                "purpose": "通过提取歌词短句核查对应歌曲名与演唱/词曲作者",
+                            },
+                        )
 
-        # 2. Matched candidate songs -> commercial & sync authorization queries
-        if finding.detector == "audio_inspect" and finding.method == "audio_lyrics_song_match":
+        # 2. Matched candidate songs (lyrics, domestic recognition API, AcoustID, or titled audio tags) -> commercial & sync authorization queries
+        if finding.detector == "audio_inspect" and finding.method in {
+            "audio_lyrics_song_match",
+            "audio_music_recognition",
+            "audio_acoustid_fingerprint",
+            "audio_rights_precheck",
+        }:
             if finding.status != "verified_license":
                 title = str((finding.candidate or {}).get("title") or "").strip()
-                artist = str((finding.candidate or {}).get("artist") or (finding.candidate or {}).get("author") or "").strip()
+                ledger_rec = ev.get("ledger_record") if isinstance(ev.get("ledger_record"), dict) else {}
+                artist = str(
+                    (finding.candidate or {}).get("artist")
+                    or (finding.candidate or {}).get("author")
+                    or ledger_rec.get("artist")
+                    or ledger_rec.get("author")
+                    or ev.get("ledger_rights_holder")
+                    or ""
+                ).strip()
                 if title:
                     artist_part = f' "{artist}"' if artist else ""
                     sync_part = " 视频同步授权 Sync License" if ev.get("derived_from_video") else ""
+                    isrc_val = str(ev.get("isrc") or "").strip()
+                    isrc_part = f' "{isrc_val}"' if isrc_val else ""
+                    extra_meta: dict[str, Any] = {
+                        "asset_path": path,
+                        "song_title": title,
+                        "artist": artist or None,
+                        "derived_from_video": bool(ev.get("derived_from_video")),
+                        "purpose": "核查该候选歌曲的唱片公司/词曲版权代理机构及商业/同步授权渠道",
+                    }
+                    if ev.get("recognition_provider"):
+                        extra_meta["recognition_provider"] = ev.get("recognition_provider")
+                    if ev.get("record_label"):
+                        extra_meta["record_label"] = ev.get("record_label")
+                    if isrc_val:
+                        extra_meta["isrc"] = isrc_val
+                    if (finding.candidate or {}).get("source_url"):
+                        extra_meta["source_url"] = str((finding.candidate or {}).get("source_url"))
                     _append_unique(
                         song_commercial_license,
                         "song_auth",
-                        f'"{title}"{artist_part} 版权方 商业授权{sync_part}',
-                        {
-                            "asset_path": path,
-                            "song_title": title,
-                            "artist": artist or None,
-                            "derived_from_video": bool(ev.get("derived_from_video")),
-                            "purpose": "核查该候选歌曲的唱片公司/词曲版权代理机构及商业/同步授权渠道",
-                        },
+                        f'"{title}"{artist_part}{isrc_part} 版权方 商业授权{sync_part}',
+                        extra_meta,
                     )
 
         # 3. Article / narration overlap or missing citation follow-up (handles structured sentence dicts and plain strings)

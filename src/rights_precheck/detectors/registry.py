@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from ..audio_recognition import AudioRecognitionConfig
 from ..font_catalog import FontCatalog, LocalFontIndex
 from ..ledger import FontWhitelist, LyricsCorpus, RightsLedger
 from .article_extract import ArticleInspectionDetector
@@ -82,6 +83,8 @@ def _build_detector(
     font_whitelist: FontWhitelist | None,
     lyrics_corpus: LyricsCorpus | None,
     allow_lyrics_search: bool,
+    audio_recognition_config: AudioRecognitionConfig | None,
+    allow_audio_recognition: bool,
     enable_stem_separation: bool,
     font_catalog: FontCatalog | None,
     local_font_index: LocalFontIndex | None,
@@ -108,6 +111,8 @@ def _build_detector(
             lyrics_corpus=lyrics_corpus,
             network_enabled=network_enabled,
             allow_lyrics_search=allow_lyrics_search,
+            audio_recognition_config=audio_recognition_config,
+            allow_audio_recognition=allow_audio_recognition,
         )
     if canonical == "image_inspect":
         return ImageInspectionDetector(rights_ledger=rights_ledger, network_enabled=network_enabled)
@@ -137,6 +142,8 @@ def resolve_detectors(
     font_whitelist: FontWhitelist | None = None,
     lyrics_corpus: LyricsCorpus | None = None,
     allow_lyrics_search: bool = False,
+    audio_recognition_config: AudioRecognitionConfig | None = None,
+    allow_audio_recognition: bool = False,
     enable_stem_separation: bool = False,
     font_corpus_dir: Path | None = None,
     font_db_dir: Path | None = None,
@@ -191,6 +198,8 @@ def resolve_detectors(
             font_whitelist=font_whitelist,
             lyrics_corpus=lyrics_corpus,
             allow_lyrics_search=allow_lyrics_search,
+            audio_recognition_config=audio_recognition_config,
+            allow_audio_recognition=allow_audio_recognition,
             enable_stem_separation=enable_stem_separation,
             font_catalog=font_catalog,
             local_font_index=local_font_index,

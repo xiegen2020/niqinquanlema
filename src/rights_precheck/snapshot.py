@@ -993,3 +993,98 @@ def fetch_json_pinned(
         if has_payload:
             return parsed_payload
     raise SnapshotError(f"exceeded maximum redirects ({MAX_REDIRECTS})")
+
+
+def post_json_pinned(
+    url: str,
+    *,
+    body: bytes,
+    headers: dict[str, str] | None = None,
+    timeout_seconds: float = 20.0,
+    max_bytes: int = 1024 * 1024,
+    allow_private: bool = False,
+    on_network_connect: Callable[[], None] | None = None,
+) -> Any:
+    """POST binary/JSON payload over DNS-pinned HTTP/HTTPS with redirects & proxies disabled (SSRF-safe, secret-free)."""
+    cleaned = url.strip()
+    long_set: set[str] = set()
+    short_secrets: set[str] = set()
+    _merge_request_secrets(cleaned, long_set, short_secrets)
+    long_secrets = sorted(long_set, key=len, reverse=True)
+    safe_label = _scrub_url_for_report(cleaned, long_secrets, short_secrets)
+
+    _host, _port, pinned_ip = resolve_and_validate_url(
+        cleaned,
+        allow_private=allow_private,
+        on_network_connect=on_network_connect,
+    )
+    req_headers: dict[str, str] = {
+        "User-Agent": DEFAULT_USER_AGENT,
+        "Accept": "application/json,text/plain;q=0.5,*/*;q=0.1",
+    }
+    if headers:
+        for k, v in headers.items():
+            req_headers[str(k)] = str(v)
+
+    origin_tuple = _origin_tuple(cleaned)
+    origin_basic_auth = _extract_basic_auth_header(cleaned)
+    req = _build_clean_request(
+        cleaned,
+        origin_tuple=origin_tuple,
+        origin_basic_auth=origin_basic_auth,
+        headers=req_headers,
+    )
+    if req is None:
+        raise SnapshotError("unsupported URL scheme or host (only http/https allowed)")
+    final_headers = dict(req_headers)
+    auth_hdr = req.get_header("Authorization")
+    if auth_hdr and "Authorization" not in final_headers:
+        final_headers["Authorization"] = auth_hdr
+    req = urllib_request.Request(req.full_url, data=body, headers=final_headers, method="POST")
+
+    opener = urllib_request.build_opener(
+        urllib_request.ProxyHandler({}),
+        _NoAutoRedirectHandler(),
+        _PinnedHTTPHandler(pinned_ip, on_connect=on_network_connect),
+        _PinnedHTTPSHandler(pinned_ip, on_connect=on_network_connect),
+    )
+    if urllib_request.build_opener is not _ORIG_BUILD_OPENER and on_network_connect is not None:
+        on_network_connect()
+
+    err_msg: str | None = None
+    parsed_payload: Any = None
+    try:
+        with opener.open(req, timeout=timeout_seconds) as resp:
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                block = resp.read(65536)
+                if not block:
+                    break
+                total += len(block)
+                if total > max_bytes:
+                    err_msg = f"remote JSON response exceeded max_bytes ({max_bytes}) from {safe_label}"
+                    break
+                chunks.append(block)
+            if err_msg is None:
+                raw_text = b"".join(chunks).decode("utf-8", errors="replace")
+                parsed_payload = json.loads(raw_text)
+    except urllib_error.HTTPError as exc:
+        if exc.code in {301, 302, 303, 307, 308}:
+            err_msg = f"redirect_error:{int(exc.code)} from {safe_label}"
+        else:
+            err_msg = f"http_error:{int(exc.code)} from {safe_label}"
+    except json.JSONDecodeError:
+        err_msg = f"invalid_json from {safe_label}"
+    except http.client.HTTPException:
+        err_msg = f"http_protocol_error from {safe_label}"
+    except TimeoutError:
+        err_msg = f"timeout after {timeout_seconds}s from {safe_label}"
+    except (urllib_error.URLError, OSError):
+        err_msg = f"network_error from {safe_label}"
+    except ValueError:
+        err_msg = f"invalid_url_or_redirect from {safe_label}"
+
+    if err_msg is not None:
+        raise SnapshotError(err_msg)
+    return parsed_payload
