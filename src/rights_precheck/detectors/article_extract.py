@@ -758,23 +758,24 @@ def _extract_html(path: Path, source_url: str | None) -> ExtractedArticle:
                         "scope": "extruct:dublincore",
                     })
 
-    # Visible HTML <footer> / footer-classed container license text fallback (strictly scoped to footer, never body prose)
-    if not result.declared_licenses:
-        footer_text = _clean_text("".join(inspector.footer_text_chunks))
-        if footer_text:
-            if PUBLIC_DOMAIN_NOTICE_RE.search(footer_text):
+    # Visible HTML <footer> / footer-classed container license text (always scanned alongside structured metadata so conflicting footer restrictions survive!)
+    footer_text = _clean_text("".join(inspector.footer_text_chunks))
+    if footer_text:
+        if PUBLIC_DOMAIN_NOTICE_RE.search(footer_text) and not any(
+            item["expression"].lower() == "public-domain" for item in result.declared_licenses
+        ):
+            result.declared_licenses.append({
+                "expression": "Public-Domain",
+                "url": None,
+                "scope": "html-footer-text",
+            })
+        for expr in _find_inline_license_expressions(footer_text[:2000]):
+            if not any(item["expression"].lower() == expr.lower() for item in result.declared_licenses):
                 result.declared_licenses.append({
-                    "expression": "Public-Domain",
+                    "expression": expr,
                     "url": None,
                     "scope": "html-footer-text",
                 })
-            for expr in _find_inline_license_expressions(footer_text[:2000]):
-                if not any(item["expression"].lower() == expr.lower() for item in result.declared_licenses):
-                    result.declared_licenses.append({
-                        "expression": expr,
-                        "url": None,
-                        "scope": "html-footer-text",
-                    })
     return result
 
 

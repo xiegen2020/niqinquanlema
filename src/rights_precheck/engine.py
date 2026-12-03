@@ -692,10 +692,28 @@ class ScanEngine:
                 for asset in assets
                 if asset.metadata.get("changed_only_context_only") is True
             }
+            context_only_paths = {
+                asset.path.replace("\\", "/")
+                for asset in assets
+                if asset.metadata.get("changed_only_context_only") is True
+            }
             if context_only_ids:
                 for f in findings:
                     if f.asset_id in context_only_ids:
                         f.evidence["changed_only_context_only"] = True
+                    elif f.asset_id in {"workspace", "__workspace__"}:
+                        contributor_paths: list[str] = []
+                        decl_map = f.evidence.get("declarations_by_expression")
+                        if isinstance(decl_map, dict):
+                            for p_list in decl_map.values():
+                                if isinstance(p_list, list):
+                                    contributor_paths.extend(str(p).replace("\\", "/") for p in p_list if p)
+                        for list_key in ("apache_declared_in", "paths", "duplicate_paths"):
+                            raw_list = f.evidence.get(list_key)
+                            if isinstance(raw_list, list):
+                                contributor_paths.extend(str(p).replace("\\", "/") for p in raw_list if p)
+                        if contributor_paths and all(p in context_only_paths for p in contributor_paths):
+                            f.evidence["changed_only_context_only"] = True
             policy_stats: dict[str, int] | None = None
             if self.policy is not None:
                 policy_stats = self.policy.apply(findings, assets_by_id)

@@ -940,6 +940,14 @@ SVG_LICENSE_COMMENT_RE = re.compile(
     r"(?:SPDX-License-Identifier|License)\s*[:=]\s*(.+?)(?=(?:\s*[;|]\s*(?:SPDX-License-Identifier|License)\s*[:=])|\s*(?:-->|\*/|[;|]|[\r\n<>\"'])|$)",
     re.IGNORECASE,
 )
+SVG_LICENSED_UNDER_COMMENT_RE = re.compile(
+    r"\blicensed\s+under(?:\s+the)?\s+("
+    r"MIT|Apache-2\.0|BSD-[23]-Clause|ISC|Unlicense|CC0-1\.0|"
+    r"CC-BY(?:-NC)?(?:-SA|-ND)?-\d\.\d|"
+    r"(?:A|L)?GPL-\d\.\d(?:-only|-or-later)?|MPL-2\.0|BUSL-1\.1|SUL-1\.0"
+    r")\b",
+    re.IGNORECASE,
+)
 _SVG_CDATA_RE = re.compile(r"<!\[CDATA\[.*?\]\]>", re.DOTALL)
 _SVG_COMMENT_OR_CDATA_RE = re.compile(r"(<!\[CDATA\[.*?\]\]>)|<!--(.*?)-->", re.DOTALL)
 _SVG_STYLE_BLOCK_RE = re.compile(r"<style\b[^>]*>(.*?)</style>", re.IGNORECASE | re.DOTALL)
@@ -1060,6 +1068,10 @@ def _extract_svg_embedded_licenses_with_status(svg_text: str) -> tuple[list[str]
             norm = _normalize_cc_uri_exact(raw, unescape_html=True)
             if norm:
                 _add(norm)
+        for lm in SVG_LICENSED_UNDER_COMMENT_RE.finditer(comment_body):
+            cand = lm.group(1).strip()
+            if cand:
+                _add(cand)
         # Tokenize whole URLs first so CC URLs nested inside parenthesized/delimited vendor URL query params NEVER match!
         for um in _SVG_COMMENT_URL_TOKEN_RE.finditer(comment_body):
             cand_url = _trim_comment_url_token(um.group(0))
@@ -1249,19 +1261,61 @@ def _detect_svg_library_signature(svg_text: str) -> dict[str, Any] | None:
         }
 
     view_box = " ".join(attrs_ci.get("viewbox", "").split())
+    child_elems = [ch for ch in list(root) if isinstance(ch.tag, str)]
+    child_paths = [ch for ch in child_elems if ch.tag.rsplit("}", 1)[-1].lower() == "path"]
+    has_nonempty_path = any(
+        isinstance(p.attrib.get("d"), str) and len(p.attrib.get("d", "").strip()) >= 4
+        for p in child_paths
+    )
     if (
         attrs_ci.get("aria-hidden", "").lower() == "true"
         and attrs_ci.get("data-slot", "").lower() == "icon"
-        and view_box == "0 0 24 24"
+        and view_box in {"0 0 24 24", "0 0 20 20", "0 0 16 16"}
+        and has_nonempty_path
+        and (
+            (attrs_ci.get("stroke-width") == "1.5" and attrs_ci.get("stroke", "").lower() == "currentcolor")
+            or attrs_ci.get("fill", "").lower() == "currentcolor"
+        )
     ):
         return {
             "icon_source": "@heroicons/react",
             "label": "Heroicons v2 (SVG 结构签名)",
             "license": "MIT",
             "signature_kind": "heroicons_v2_attrs",
-            "snippet": 'aria-hidden="true" data-slot="icon" viewBox="0 0 24 24"',
+            "snippet": f'aria-hidden="true" data-slot="icon" viewBox="{view_box}"',
             "class_attr": raw_class,
-            "note": "SVG 根节点命中 Heroicons v2 特征属性组合（aria-hidden/data-slot/viewBox），参考许可为 MIT",
+            "note": "SVG 根节点命中 Heroicons v2 特征属性与路径几何签名（aria-hidden/data-slot/viewBox + stroke/fill），参考许可为 MIT",
+        }
+
+    # Official raw Heroicons v2 outline SVGs (`tailwindlabs/heroicons/src/24/outline/*.svg`):
+    # <svg width="24" height="24" viewBox="0 0 24 24" fill="none"> with <path stroke="#0F172A" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+    if (
+        view_box == "0 0 24 24"
+        and attrs_ci.get("width") == "24"
+        and attrs_ci.get("height") == "24"
+        and attrs_ci.get("fill", "").lower() == "none"
+        and attrs_ci.get("role", "").lower() != "img"
+        and not any((ch.tag.rsplit("}", 1)[-1].lower() == "title") for ch in child_elems)
+        and child_paths
+        and has_nonempty_path
+        and all(
+            (
+                {k.rsplit("}", 1)[-1].lower(): v.strip().lower() for k, v in p.attrib.items() if isinstance(k, str) and isinstance(v, str)}.get("stroke") in {"#0f172a", "currentcolor"}
+                and {k.rsplit("}", 1)[-1].lower(): v.strip().lower() for k, v in p.attrib.items() if isinstance(k, str) and isinstance(v, str)}.get("stroke-width") == "1.5"
+                and {k.rsplit("}", 1)[-1].lower(): v.strip().lower() for k, v in p.attrib.items() if isinstance(k, str) and isinstance(v, str)}.get("stroke-linecap") == "round"
+                and {k.rsplit("}", 1)[-1].lower(): v.strip().lower() for k, v in p.attrib.items() if isinstance(k, str) and isinstance(v, str)}.get("stroke-linejoin") == "round"
+            )
+            for p in child_paths
+        )
+    ):
+        return {
+            "icon_source": "@heroicons/react",
+            "label": "Heroicons v2 (SVG 原始仓库结构签名)",
+            "license": "MIT",
+            "signature_kind": "heroicons_v2_raw_outline",
+            "snippet": 'width="24" height="24" viewBox="0 0 24 24" fill="none" + <path stroke="#0F172A" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">',
+            "class_attr": raw_class,
+            "note": "SVG 命中 Heroicons v2 官方原始 24x24 描边结构与路径几何签名，参考许可为 MIT",
         }
 
     for tok in _SVG_COMMENT_OR_CDATA_RE.finditer(svg_text):

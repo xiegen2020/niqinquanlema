@@ -596,8 +596,14 @@ class ScanCodeDetector(Detector):
                     "dependency_count": len(deps) if isinstance(deps, list) else 0,
                 })
 
-            # C3: Pure checksum lockfiles (go.sum) contain no license text; strip inherited repo LICENSE leakage from package_data
-            if Path(normalized).name.lower() == "go.sum" and not any(m.get("provenance") == "same_file" for m in authoritative_matches):
+            # C3/R12: Pure non-license lockfiles contain no license text; strip inherited repo LICENSE leakage from package_data
+            _pure_lockfiles = {
+                "go.sum", "cargo.lock", "poetry.lock", "uv.lock",
+                "yarn.lock", "pnpm-lock.yaml", "gemfile.lock",
+            }
+            if Path(normalized).name.lower() in _pure_lockfiles and not any(
+                m.get("provenance") == "same_file" for m in authoritative_matches
+            ):
                 declared_from_pkg = None
                 detected = None
                 pkg_summaries = []

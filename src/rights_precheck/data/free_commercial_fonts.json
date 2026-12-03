@@ -2514,6 +2514,14 @@
       "risk_note": "URW / Stephenson Blake / Bitstream 经典商业字库（含 Windows 预装 Baskerville Old Face 等）受商业专有许可约束，禁止未经权利人书面授权提取、打包嵌入软件/网页或商业再分发"
     },
     {
+      "id": "font_bureau_and_western_foundries",
+      "foundry": "Font Bureau / Type Network / 经典西方商业字库",
+      "patterns": [
+        "(the\\s+font\\s+bureau|font\\s+bureau|type\\s+network|agency\\s*fb|berlin\\s+sans\\s*fb|californian\\s*fb|hoefler\\s*(?:&|and)\\s*(?:co|frere)|dalton\\s+maag|commercial\\s+type|klim\\s+type|berthold\\s+types|elsner\\+flake|ascender\\s+corp|bigelow\\s*&\\s*holmes|carter\\s*&\\s*cone|fontfont)"
+      ],
+      "risk_note": "Font Bureau / Type Network / Hoefler 等商业专有字库（含 Windows/Office 预装 Agency FB 等）版权所有，禁止未经权利人书面商业授权提取、打包嵌入软件/网页或对外商业分发"
+    },
+    {
       "id": "stone_type",
       "foundry": "四通利方（Beijing Stone Co. / 隶书 / 幼圆）",
       "patterns": [

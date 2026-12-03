@@ -24,7 +24,8 @@ STRONG_COPYLEFT_RE = re.compile(
 )
 SOURCE_AVAILABLE_RE = re.compile(
     r"(?:busl-1\.1|bsl-1\.1|sspl-1\.0|elastic-2\.0|sul-1\.0|"
-    r"(?:licenseref-(?:scancode-)?)?sustainable-use(?:-license)?(?:-\d+(?:\.\d+)*)?|"
+    r"mscl-\d+(?:\.\d+)*(?:-[a-z0-9.]+)?|"
+    r"(?:licenseref-(?:scancode-)?)?sustainable-(?:use|core)(?:-license)?(?:-\d+(?:\.\d+)*)?|"
     r"(?:licenseref-(?:scancode-)?)?faircode|"
     r"fsl-1\.1(?:-(?:alv2|apache-2\.0|mit))?|"
     r"(?:licenseref-scancode-)?rsal(?:v?2)?|"
@@ -470,8 +471,58 @@ def _extract_expr_atoms(expression: str | None) -> tuple[set[str], bool]:
     return atoms, has_or
 
 
+def _extract_or_branches(expression: str | None) -> list[frozenset[str]]:
+    """Expand an SPDX expression into disjunctive (OR) branches, each a frozenset of required AND-atoms."""
+    if not expression or not expression.strip():
+        return []
+    tokens = _EXPR_TOKEN_RE.findall(expression.strip())
+    if not tokens:
+        return []
+    try:
+        ast = _SpdxExprParser(tokens).parse()
+    except ValueError:
+        return [frozenset({expression.strip().lower()})]
+
+    def _expand(node: Any) -> list[frozenset[str]]:
+        kind = node[0]
+        if kind == "ATOM":
+            return [frozenset({str(node[1]).strip().lower()})]
+        if kind == "WITH":
+            base_low = str(node[1]).strip().lower()
+            exc_low = str(node[2]).strip().lower()
+            atom = base_low if exc_low in _KNOWN_PERMISSIVE_OR_LINKING_EXCEPTIONS else f"{base_low} with {exc_low}"
+            return [frozenset({atom})]
+        if kind == "OR":
+            out: list[frozenset[str]] = []
+            for child in node[1]:
+                for br in _expand(child):
+                    if br not in out:
+                        out.append(br)
+                        if len(out) >= 32:
+                            return out
+            return out
+        # AND: Cartesian product of disjunctive branches (bounded to 32)
+        acc: list[frozenset[str]] = [frozenset()]
+        for child in node[1]:
+            c_branches = _expand(child)
+            nxt: list[frozenset[str]] = []
+            for left in acc:
+                for right in c_branches:
+                    merged = left | right
+                    if merged not in nxt:
+                        nxt.append(merged)
+                        if len(nxt) >= 32:
+                            break
+                if len(nxt) >= 32:
+                    break
+            acc = nxt or acc
+        return acc
+
+    return _expand(ast)
+
+
 def expressions_compatible_for_conflict(expr_a: str | None, expr_b: str | None) -> bool:
-    """Return True when two license expressions are compatible (e.g., dual-OR branch match or both permissive)."""
+    """Return True when two license expressions are compatible while preserving AND vs OR semantics."""
     if not expr_a or not expr_b:
         return True
     if expr_a.strip().lower() == expr_b.strip().lower():
@@ -482,14 +533,22 @@ def expressions_compatible_for_conflict(expr_a: str | None, expr_b: str | None) 
         return True
     if cat_a == cat_b and cat_a not in {"non_commercial", "proprietary"}:
         return True
-    atoms_a, or_a = _extract_expr_atoms(expr_a)
-    atoms_b, or_b = _extract_expr_atoms(expr_b)
-    if atoms_a and atoms_b:
-        if or_a and atoms_b.issubset(atoms_a):
+    branches_a = _extract_or_branches(expr_a)
+    branches_b = _extract_or_branches(expr_b)
+    if branches_a and branches_b:
+        all_atoms = {atom for br in (*branches_a, *branches_b) for atom in br}
+        if all_atoms and all(classify_license_expression(atom) == "permissive" for atom in all_atoms):
             return True
-        if or_b and atoms_a.issubset(atoms_b):
+        set_a = set(branches_a)
+        set_b = set(branches_b)
+        # Compatible ONLY when both represent identical DNF branch sets, or one OR expression offers a branch
+        # that matches every required branch of the other (e.g. `MIT OR BUSL-1.1` vs `MIT` -> True,
+        # while `MIT OR BUSL-1.1` vs `MIT AND BUSL-1.1` -> False because `{mit, busl-1.1}` is NOT a branch of OR!).
+        if set_a == set_b:
             return True
-        if atoms_a == atoms_b:
+        if len(set_a) > 1 and set_b.issubset(set_a):
+            return True
+        if len(set_b) > 1 and set_a.issubset(set_b):
             return True
     return False
 

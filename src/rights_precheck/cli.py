@@ -137,6 +137,7 @@ def _parser() -> argparse.ArgumentParser:
         help="Incremental git scan: only scan uncommitted/staged/untracked working-tree changes (plus root license/manifest context)",
     )
     scan.add_argument(
+        "-j",
         "--jobs",
         type=int,
         default=1,

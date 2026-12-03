@@ -297,7 +297,13 @@ class PolicyConfig:
 
             # Lockfile findings evaluate each dependency expression independently (respecting OR dual-license & per-pkg exceptions!)
             if finding.method == "lockfile_transitive_dependencies":
-                pkgs = [p for p in (finding.evidence.get("packages") or []) if isinstance(p, dict) and isinstance(p.get("license"), str) and p["license"].strip()]
+                pkgs = [
+                    p for p in (finding.evidence.get("packages") or [])
+                    if isinstance(p, dict)
+                    and p.get("entry_kind") != "checksum_only_historical"
+                    and isinstance(p.get("license"), str)
+                    and p["license"].strip()
+                ]
                 if not pkgs:
                     continue
                 denied_hits: set[str] = set()
@@ -548,6 +554,7 @@ class WaiverRegistry:
             asset_cid = _norm_sha(asset.content_id) if asset else None
 
             matched_entry: WaiverEntry | None = None
+            expired_entry: WaiverEntry | None = None
             hash_mismatch_entry: WaiverEntry | None = None
 
             for entry in self.entries:
@@ -573,25 +580,28 @@ class WaiverRegistry:
                     hash_mismatch_entry = entry
                     continue
 
+                if entry.is_expired(today=today):
+                    if expired_entry is None:
+                        expired_entry = entry
+                    continue
+
                 matched_entry = entry
                 break
 
             if matched_entry is None:
-                if hash_mismatch_entry is not None:
+                if expired_entry is not None:
+                    finding.evidence["waiver_status"] = "expired"
+                    finding.evidence["expired_waiver_id"] = expired_entry.waiver_id
+                    finding.missing_evidence.append(
+                        f"豁免记录 {expired_entry.waiver_id} 已于 {expired_entry.expires_at} 过期，需重新履行人工复核"
+                    )
+                    stats["expired"] += 1
+                elif hash_mismatch_entry is not None:
                     finding.evidence["waiver_status"] = "hash_mismatch"
                     finding.missing_evidence.append(
                         f"豁免记录 {hash_mismatch_entry.waiver_id} 绑定的文件 SHA-256 与当前文件不一致（文件已变更），豁免已自动失效"
                     )
                     stats["hash_mismatch"] += 1
-                continue
-
-            if matched_entry.is_expired(today=today):
-                finding.evidence["waiver_status"] = "expired"
-                finding.evidence["expired_waiver_id"] = matched_entry.waiver_id
-                finding.missing_evidence.append(
-                    f"豁免记录 {matched_entry.waiver_id} 已于 {matched_entry.expires_at} 过期，需重新履行人工复核"
-                )
-                stats["expired"] += 1
                 continue
 
             finding.evidence["original_risk"] = finding.risk

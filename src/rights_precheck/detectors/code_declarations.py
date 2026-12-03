@@ -32,8 +32,22 @@ COPYRIGHT_RE = re.compile(
 MAX_HEADER_LINES = 60
 MAX_READ_BYTES = 512 * 1024
 
+
+def _clean_spdx_expression(raw: str) -> str:
+    """Strip surrounding Markdown backticks, quotes, comment delimiters, and unbalanced parens from SPDX expressions."""
+    expr = raw.strip().rstrip("*/").strip()
+    expr = expr.strip("`'\",;.")
+    while expr.endswith(")") and expr.count(")") > expr.count("("):
+        expr = expr[:-1].strip(" \t`'\",;.")
+    while expr.startswith("(") and expr.count("(") > expr.count(")"):
+        expr = expr[1:].strip(" \t`'\",;.")
+    return expr.strip()
+
+
 LICENSE_TEXT_HINTS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("BUSL-1.1", ("business source license 1.1",)),
+    ("MSCL-1.0-GPL", ("monospace sustainable core license", "mscl-1.0-gpl")),
+    ("MSCL-1.0", ("monospace sustainable core license",)),
     ("SUL-1.0", ("sustainable use license",)),
     ("FSL-1.1-ALv2", ("functional source license, version 1.1", "apache 2.0 future license")),
     ("FSL-1.1-ALv2", ("fsl-1.1-apache-2.0",)),
@@ -439,7 +453,7 @@ def _scan_header_declarations(path: Path) -> dict[str, Any]:
     copyrights: list[dict[str, Any]] = []
     for line_number, line in enumerate(raw_text.splitlines()[:MAX_HEADER_LINES], start=1):
         for match in SPDX_LICENSE_RE.finditer(line):
-            expr = match.group(1).strip().rstrip("*/").strip()
+            expr = _clean_spdx_expression(match.group(1))
             if expr and _VALID_SPDX_HEADER_EXPR_RE.fullmatch(expr):
                 spdx_licenses.append({"expression": expr, "line": line_number, "text": line.strip()[:200]})
         spdx_copy = SPDX_COPYRIGHT_RE.search(line)
@@ -540,7 +554,11 @@ class BuiltinCodeDeclarationDetector(Detector):
             dir_key = path.parent.as_posix()
             if item.asset.metadata.get("license_artifact"):
                 text = _read_text_limited(item.absolute_path) or ""
-                spdx_matches = [expression for m in SPDX_LICENSE_RE.finditer(text) if (expression := m.group(1).strip())]
+                spdx_matches = [
+                    expression
+                    for m in SPDX_LICENSE_RE.finditer(text)
+                    if (expression := _clean_spdx_expression(m.group(1)))
+                ]
                 from_verbatim = not spdx_matches and not reuse_id
                 hint = spdx_matches[0] if spdx_matches else reuse_id or _guess_license_file_hint(text)
                 raw_license_files.append({"path": rel_path, "hint": hint, "spdx_matches": spdx_matches})

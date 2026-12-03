@@ -1096,7 +1096,13 @@ class AudioInspectionDetector(Detector):
                 window_ms=self.window_ms,
                 overlap_ms=self.overlap_ms,
             )
-            tags = meta.get("tags") or {}
+            tags = dict(meta.get("tags") or {})
+            src_stream_lic = asset.metadata.get("source_stream_license")
+            src_stream_copy = asset.metadata.get("source_stream_copyright")
+            if isinstance(src_stream_lic, str) and src_stream_lic.strip() and not tags.get("license"):
+                tags["license"] = src_stream_lic.strip()
+            if isinstance(src_stream_copy, str) and src_stream_copy.strip() and not tags.get("copyright"):
+                tags["copyright"] = src_stream_copy.strip()
 
             # STAGE 1: Convert audio to structured timestamped text list (offline-first)
             transcript_list: list[dict[str, Any]] = []
@@ -1238,7 +1244,14 @@ class AudioInspectionDetector(Detector):
                         on_network_connect=lambda: run_ctx.record_network_event("audio_inspect:acoustid"),
                     )
 
-            tag_license = tags.get("license") or tags.get("copyright")
+            tag_license_exprs: list[str] = []
+            for _rk in ("license", "copyright"):
+                _rv = tags.get(_rk)
+                if isinstance(_rv, str) and _rv.strip():
+                    _clean_rv = _rv.strip()
+                    if _clean_rv.lower() not in {x.lower() for x in tag_license_exprs}:
+                        tag_license_exprs.append(_clean_rv)
+            tag_license = tag_license_exprs[0] if tag_license_exprs else None
             tag_title = tags.get("title")
             tag_artist = tags.get("artist") or tags.get("album_artist") or tags.get("composer")
             tag_source_url: str | None = None
@@ -1698,6 +1711,7 @@ class AudioInspectionDetector(Detector):
                     "ledger_match_basis": track_ledger_match_basis,
                     "ledger_rights_holder": ledger_rights_holder,
                     "tag_declared_license": tag_license,
+                    "tag_declared_licenses": tag_license_exprs,
                     "tag_source_url": tag_source_url,
                     "isrc": tag_isrc or (domestic_rec_matches[0].get("isrc") if domestic_rec_matches else None),
                 },
@@ -2195,8 +2209,13 @@ class AudioInspectionDetector(Detector):
                 # Evaluated BEFORE narration_speech branch so narration stems cannot bypass exact-hash/tag restrictions!
                 match_basis = str(evidence.get("ledger_match_basis") or "none")
                 tag_lic = evidence.get("tag_declared_license")
+                tag_lics = evidence.get("tag_declared_licenses")
                 exprs_to_check: list[str] = []
-                if isinstance(tag_lic, str) and tag_lic.strip():
+                if isinstance(tag_lics, list):
+                    for _tl in tag_lics:
+                        if isinstance(_tl, str) and _tl.strip() and _tl.strip() not in exprs_to_check:
+                            exprs_to_check.append(_tl.strip())
+                elif isinstance(tag_lic, str) and tag_lic.strip():
                     exprs_to_check.append(tag_lic.strip())
                 if match_basis == "sha256_verified":
                     for l_expr in self._collect_ledger_license_exprs(ledger):
@@ -2234,6 +2253,36 @@ class AudioInspectionDetector(Detector):
                     ]
                     out_list.append(template)
                     continue
+
+                # Explicit boolean scope prohibitions (sync_ok/commercial_ok/redistribution_ok/modification_ok == false)
+                # MUST be evaluated BEFORE the `needs_info` uncertainty branch so a definite ledger denial is never downgraded to medium!
+                if match_basis == "sha256_verified" and isinstance(ledger, dict):
+                    conflict_conds, conflict_msgs = self._extract_explicit_scope_conflicts(
+                        ledger, usage, require_video_sync=derived_from_video
+                    )
+                    if conflict_conds:
+                        all_denials = self._extract_explicit_ledger_denials(
+                            ledger, usage, require_video_sync=derived_from_video
+                        )
+                        has_type_err = any("类型无效" in m for m in all_denials)
+                        combined_conds = sorted(set(conflict_conds) | (set(expr_reasons) if expr_state == "needs_info" else set()))
+                        template["status"] = "confirmed_conflict"
+                        template["risk"] = "high"
+                        template["license"]["concluded"] = None
+                        template["license"]["conditions"] = combined_conds
+                        template["license"]["scope_checked"] = bool(all_usage_dims_known and not has_type_err)
+                        template["missing_evidence"] = list(dict.fromkeys([*conflict_msgs, *all_denials]))
+                        if "video_sync_prohibited" in conflict_conds:
+                            template["recommendations"] = [
+                                "精确台账明确禁止该音频用于视频音画同步（sync_ok == false），请替换已获视频同步权（Sync License）的音频或另行向录音与词曲权利人取得书面同步授权"
+                            ]
+                        else:
+                            template["recommendations"] = [
+                                "精确台账明确禁止当前商业/分发/修改使用场景，请替换已获对应范围授权的音频或另行取得权利人书面授权"
+                            ]
+                        out_list.append(template)
+                        continue
+
                 if expr_state == "needs_info" and match_basis == "sha256_verified" and isinstance(ledger, dict):
                     extra_invalid = self._extract_explicit_ledger_denials(
                         ledger, usage, require_video_sync=derived_from_video
@@ -2256,34 +2305,6 @@ class AudioInspectionDetector(Detector):
                     ]
                     out_list.append(template)
                     continue
-
-                # Explicit boolean scope prohibitions (sync_ok/commercial_ok/redistribution_ok/modification_ok == false)
-                # on an exact SHA-256 verified ledger record -> confirmed_conflict / high (symmetric with NC conflict!)
-                if match_basis == "sha256_verified" and isinstance(ledger, dict):
-                    conflict_conds, conflict_msgs = self._extract_explicit_scope_conflicts(
-                        ledger, usage, require_video_sync=derived_from_video
-                    )
-                    if conflict_conds:
-                        all_denials = self._extract_explicit_ledger_denials(
-                            ledger, usage, require_video_sync=derived_from_video
-                        )
-                        has_type_err = any("类型无效" in m for m in all_denials)
-                        template["status"] = "confirmed_conflict"
-                        template["risk"] = "high"
-                        template["license"]["concluded"] = None
-                        template["license"]["conditions"] = conflict_conds
-                        template["license"]["scope_checked"] = bool(all_usage_dims_known and not has_type_err)
-                        template["missing_evidence"] = list(dict.fromkeys([*conflict_msgs, *all_denials]))
-                        if "video_sync_prohibited" in conflict_conds:
-                            template["recommendations"] = [
-                                "精确台账明确禁止该音频用于视频音画同步（sync_ok == false），请替换已获视频同步权（Sync License）的音频或另行向录音与词曲权利人取得书面同步授权"
-                            ]
-                        else:
-                            template["recommendations"] = [
-                                "精确台账明确禁止当前商业/分发/修改使用场景，请替换已获对应范围授权的音频或另行取得权利人书面授权"
-                            ]
-                        out_list.append(template)
-                        continue
 
                 # Narration speech isolated stem from video: focus on speech script & voiceover rights, not BGM song rights
                 if audio_role == "narration_speech":

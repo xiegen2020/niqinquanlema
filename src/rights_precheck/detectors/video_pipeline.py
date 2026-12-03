@@ -860,8 +860,17 @@ class VideoPipelineDetector(Detector):
             for a_stream in audio_streams[:MAX_VIDEO_AUDIO_STREAMS]:
                 a_idx = int(a_stream.get("index", 0))
                 a_tags = a_stream.get("tags") if isinstance(a_stream.get("tags"), dict) else {}
+                fmt_tags = fmt.get("tags") if isinstance(fmt.get("tags"), dict) else {}
                 a_lang = str(a_tags.get("language") or a_tags.get("LANGUAGE") or "").strip() or None
                 a_title = str(a_tags.get("title") or a_tags.get("TITLE") or "").strip() or None
+                a_src_license = (
+                    str(a_tags.get("license") or a_tags.get("LICENSE") or fmt_tags.get("license") or fmt_tags.get("LICENSE") or "").strip()
+                    or None
+                )
+                a_src_copyright = (
+                    str(a_tags.get("copyright") or a_tags.get("COPYRIGHT") or fmt_tags.get("copyright") or fmt_tags.get("COPYRIGHT") or "").strip()
+                    or None
+                )
                 orig_channels = int(a_stream.get("channels") or 1)
                 extract_ac = "2" if orig_channels >= 2 else "1"
                 tmp_audio = _unique_tmp(video_derived_dir / f"audio_stream_{a_idx}.wav", ".wav")
@@ -1030,6 +1039,8 @@ class VideoPipelineDetector(Detector):
                         "stream_index": a_idx,
                         "stream_language": a_lang,
                         "stream_title": a_title,
+                        "source_stream_license": a_src_license,
+                        "source_stream_copyright": a_src_copyright,
                         "codec_orig": a_stream.get("codec_name"),
                         "time_base": a_stream.get("time_base"),
                         "audio_role": "mixed_original",
@@ -1176,6 +1187,8 @@ class VideoPipelineDetector(Detector):
                             "stream_index": a_idx,
                             "stream_language": a_lang,
                             "stream_title": a_title,
+                            "source_stream_license": a_src_license,
+                            "source_stream_copyright": a_src_copyright,
                             "codec_orig": a_stream.get("codec_name"),
                             "time_base": a_stream.get("time_base"),
                             "audio_role": role_name,

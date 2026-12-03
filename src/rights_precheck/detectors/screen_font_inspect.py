@@ -1081,12 +1081,12 @@ def _deterministic_lab_kmeans2(
 
 
 def _remove_tiny_specks(mask: np.ndarray) -> np.ndarray:
-    """Remove isolated noise specks (< 0.2% area, cell-bounded to protect CJK dots on wide lines)."""
+    """Remove isolated 1-2px noise specks (bounded <= 8px to protect CJK dots/hooks on padded lines)."""
     h, w = mask.shape[:2]
     if h == 0 or w == 0:
         return mask
     cell_area = min(h * w, max(1, min(h, w)) * max(1, min(h, w)))
-    min_area = max(2, int(math.floor(cell_area * 0.002)))
+    min_area = min(8, max(2, int(math.floor(cell_area * 0.0004))))
     n_cc, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
     if n_cc <= 1:
         return mask
@@ -1251,10 +1251,12 @@ def analyze_artistic_effects(
     *,
     rec_failed: bool,
     ocr_conf: float,
+    diagnostics: dict[str, Any] | None = None,
 ) -> tuple[bool, list[str], np.ndarray]:
     """Detect stylized/artistic text signals and produce a cleaned binary glyph mask."""
     base_mask, _fg_rgb = extract_dual_polarity_mask(crop_bgr)
     cleaned_mask = _maybe_strip_mild_outline_lab(crop_bgr, base_mask)
+    outline_stripped = not np.array_equal(cleaned_mask, base_mask)
     reasons: list[str] = []
 
     # 1. Low OCR confidence or complete recognition failure
@@ -1263,6 +1265,15 @@ def analyze_artistic_effects(
 
     h, w = crop_bgr.shape[:2]
     fg_count = int(cv2.countNonZero(cleaned_mask))
+    diag: dict[str, Any] = {
+        "outline_stripped": outline_stripped,
+        "ext_perim_ratio": 0.0,
+        "ext_area_ratio": 0.0,
+        "int_perim_ratio": 0.0,
+        "fg_ab_std": 0.0,
+        "non_bg_ab_std": 0.0,
+        "chroma_edge_perim_ratio": 0.0,
+    }
     if fg_count >= 30:
         lab = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
 
@@ -1273,6 +1284,7 @@ def analyze_artistic_effects(
         fg_lab = lab[sample_mask > 0]
         fg_l_std = float(np.std(fg_lab[:, 0]))
         fg_ab_std = float(math.hypot(float(np.std(fg_lab[:, 1])), float(np.std(fg_lab[:, 2]))))
+        diag["fg_ab_std"] = round(fg_ab_std, 3)
         if fg_ab_std > 22.0 or fg_l_std > 38.0:
             reasons.append("multicolor_gradient_or_textured_fill")
 
@@ -1282,7 +1294,8 @@ def analyze_artistic_effects(
         lab_u8 = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2LAB)
         edges_a = cv2.Canny(lab_u8[:, :, 1], 45, 120)
         edges_b = cv2.Canny(lab_u8[:, :, 2], 45, 120)
-        combined_edges = cv2.bitwise_or(edges, cv2.bitwise_or(edges_a, edges_b))
+        chroma_edges = cv2.bitwise_or(edges_a, edges_b)
+        combined_edges = cv2.bitwise_or(edges, chroma_edges)
 
         outer_r = max(6, min(14, min(h, w) // 8))
         k_in = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))  # 2px guard around own stroke edge
@@ -1303,9 +1316,38 @@ def analyze_artistic_effects(
             cv2.countNonZero(cv2.bitwise_and(combined_edges, deep_interior))
         ) / float(perim)
 
-        if (ext_perim_ratio > 0.14 and ext_area_ratio > 0.045) or int_perim_ratio > 0.22:
+        # Contrasting two-color stroke detection (e.g. bright yellow stroke + saturated pink fill on dark backdrop,
+        # where grayscale Otsu captured the brighter outer stroke while the contrasting colored fill sits adjacent):
+        bmask = _border_ring_mask(h, w, ring=2)
+        cie_lab = _bgr_to_cie_lab_image(crop_bgr)
+        bg_cie = np.median(cie_lab[bmask], axis=0).astype(np.float32)
+        near_text = cv2.dilate(base_mask, k_in) > 0
+        dist_from_bg = np.linalg.norm(cie_lab - bg_cie[None, None, :], axis=2)
+        non_bg_near = near_text & (dist_from_bg > 26.0)
+        non_bg_ab_std = 0.0
+        if int(np.count_nonzero(non_bg_near)) >= 40:
+            nb_lab = lab[non_bg_near]
+            non_bg_ab_std = float(math.hypot(float(np.std(nb_lab[:, 1])), float(np.std(nb_lab[:, 2]))))
+        chroma_edge_pr = float(
+            cv2.countNonZero(cv2.bitwise_and(chroma_edges, cv2.dilate(base_mask, k3)))
+        ) / float(perim)
+
+        diag["ext_perim_ratio"] = round(ext_perim_ratio, 4)
+        diag["ext_area_ratio"] = round(ext_area_ratio, 4)
+        diag["int_perim_ratio"] = round(int_perim_ratio, 4)
+        diag["non_bg_ab_std"] = round(non_bg_ab_std, 3)
+        diag["chroma_edge_perim_ratio"] = round(chroma_edge_pr, 4)
+
+        if (
+            outline_stripped
+            or (ext_perim_ratio > 0.14 and ext_area_ratio > 0.045)
+            or int_perim_ratio > 0.22
+            or (non_bg_ab_std > 28.0 and chroma_edge_pr > 0.25)
+        ):
             reasons.append("heavy_outline_shadow_or_3d_effect")
 
+    if diagnostics is not None:
+        diagnostics.update(diag)
     return (len(reasons) > 0), reasons, cleaned_mask
 
 
@@ -3202,10 +3244,12 @@ class ScreenFontInspectionDetector(Detector):
             ]
             full_bboxes.append(full_bbox)
 
+            art_diag: dict[str, Any] = {}
             art_flag, art_reasons, _cleaned_mask = analyze_artistic_effects(
                 crop_bgr,
                 rec_failed=region.rec_failed,
                 ocr_conf=region.ocr_conf,
+                diagnostics=art_diag,
             )
             if art_flag:
                 region.artistic_text_detected = True
@@ -3247,6 +3291,7 @@ class ScreenFontInspectionDetector(Detector):
                     "crop_path": region.crop_path,
                     "artistic_text_detected": region.artistic_text_detected,
                     "artistic_reasons": list(region.artistic_reasons),
+                    "artistic_diagnostics": art_diag,
                     "rec_failed": region.rec_failed,
                     "char_crop_count": len(extracted_chars),
                 }

@@ -82,8 +82,12 @@ def _guess_license_from_dir(pkg_dir: Path, input_root: Path | None) -> tuple[str
             if not text:
                 continue
             m = SPDX_LICENSE_RE.search(text)
-            if m and m.group(1).strip():
-                return m.group(1).strip(), child.name
+            if m:
+                cleaned_expr = m.group(1).strip().rstrip("*/").strip().strip("`'\",;.")
+                while cleaned_expr.endswith(")") and cleaned_expr.count(")") > cleaned_expr.count("("):
+                    cleaned_expr = cleaned_expr[:-1].strip(" \t`'\",;.")
+                if cleaned_expr:
+                    return cleaned_expr, child.name
             hint = _guess_license_file_hint(text)
             if hint:
                 return hint, child.name
@@ -93,8 +97,10 @@ def _guess_license_from_dir(pkg_dir: Path, input_root: Path | None) -> tuple[str
 
 
 def _versions_match(expected: str | None, installed: str | None) -> bool:
-    if not expected or not installed:
+    if not expected:
         return True
+    if not installed:
+        return False
     return expected.strip().lstrip("vV") == installed.strip().lstrip("vV")
 
 
@@ -395,19 +401,39 @@ def _parse_sibling_go_mod_requires(go_mod_path: Path, input_root: Path | None) -
     return selected
 
 
+def _parse_go_vendor_modules_txt(vendor_root: Path, input_root: Path | None) -> dict[str, str]:
+    """Parse vendor/modules.txt `# <module> <version>` headers to bind vendored licenses to exact versions."""
+    mod_txt = vendor_root / "modules.txt"
+    if not mod_txt.is_file():
+        return {}
+    if input_root is not None and not is_safe_child_path(mod_txt, input_root):
+        return {}
+    raw = _read_bounded_text(mod_txt, limit=512 * 1024)
+    if not raw:
+        return {}
+    out: dict[str, str] = {}
+    for line in raw.splitlines():
+        s = line.strip()
+        if s.startswith("# "):
+            parts = s[2:].strip().split()
+            if len(parts) >= 2 and not parts[1].startswith("=>"):
+                out[parts[0]] = parts[1]
+    return out
+
+
 def _parse_go_sum(path: Path, input_root: Path | None) -> dict[str, Any]:
     raw = _read_bounded_text(path)
     if raw is None:
         return {"ecosystem": "go", "parse_error": "unable to read go.sum"}
     selected_map = _parse_sibling_go_mod_requires(path.parent / "go.mod", input_root)
     go_mod_reconciled = selected_map is not None
-    seen: set[tuple[str, str]] = set()
-    packages: list[dict[str, Any]] = []
     vendor_root = path.parent / "vendor"
+    vendored_versions = _parse_go_vendor_modules_txt(vendor_root, input_root)
+
+    raw_rows: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    versions_per_mod: dict[str, set[str]] = {}
     truncated = False
-    selected_direct = 0
-    selected_indirect = 0
-    checksum_only = 0
     for line in raw.splitlines():
         parts = line.strip().split()
         if len(parts) < 3:
@@ -416,10 +442,18 @@ def _parse_go_sum(path: Path, input_root: Path | None) -> dict[str, Any]:
         version = parts[1].removesuffix("/go.mod")
         if (mod_path, version) in seen:
             continue
-        if len(packages) >= MAX_LOCKFILE_PACKAGES:
+        if len(raw_rows) >= MAX_LOCKFILE_PACKAGES:
             truncated = True
             continue
         seen.add((mod_path, version))
+        raw_rows.append((mod_path, version))
+        versions_per_mod.setdefault(mod_path, set()).add(version)
+
+    packages: list[dict[str, Any]] = []
+    selected_direct = 0
+    selected_indirect = 0
+    checksum_only = 0
+    for mod_path, version in raw_rows:
         if selected_map is not None:
             entry_kind = selected_map.get((mod_path, version), "checksum_only_historical")
             if entry_kind == "selected_direct":
@@ -430,7 +464,21 @@ def _parse_go_sum(path: Path, input_root: Path | None) -> dict[str, Any]:
                 checksum_only += 1
         else:
             entry_kind = "checksum_candidate"
-        lic, fname = _guess_license_from_dir(vendor_root / mod_path, input_root)
+
+        # Bind vendor/<module> licenses strictly to selected/version-matched entries (never attribute current vendor to historical go.sum rows!)
+        allow_vendor = False
+        if entry_kind in {"selected_direct", "selected_indirect"}:
+            allow_vendor = (not vendored_versions) or _versions_match(version, vendored_versions.get(mod_path))
+        elif entry_kind == "checksum_candidate":
+            if vendored_versions:
+                allow_vendor = _versions_match(version, vendored_versions.get(mod_path))
+            else:
+                allow_vendor = len(versions_per_mod.get(mod_path, set())) == 1
+
+        if allow_vendor:
+            lic, fname = _guess_license_from_dir(vendor_root / mod_path, input_root)
+        else:
+            lic, fname = None, None
         packages.append({
             "name": mod_path,
             "version": version,
@@ -450,9 +498,9 @@ def _parse_go_sum(path: Path, input_root: Path | None) -> dict[str, Any]:
     }
 
 
-def _build_local_python_venv_license_map(lock_dir: Path, input_root: Path | None) -> dict[str, tuple[str, str, str | None]]:
-    """Scan local project .venv/venv dist-info METADATA strictly inside input_root, returning name -> (license, source, version)."""
-    out: dict[str, tuple[str, str, str | None]] = {}
+def _build_local_python_venv_license_map(lock_dir: Path, input_root: Path | None) -> dict[str, list[tuple[str, str, str | None]]]:
+    """Scan local project .venv/venv dist-info METADATA strictly inside input_root, returning name -> list of (license, source, version)."""
+    out: dict[str, list[tuple[str, str, str | None]]] = {}
     for venv_name in (".venv", "venv"):
         venv_dir = lock_dir / venv_name
         if not venv_dir.is_dir():
@@ -503,7 +551,7 @@ def _build_local_python_venv_license_map(lock_dir: Path, input_root: Path | None
                             resolved = spdx
                             break
                 if resolved:
-                    out[pkg_name] = (resolved, f"local_venv:{dist_info.name}", pkg_ver)
+                    out.setdefault(pkg_name, []).append((resolved, f"local_venv:{dist_info.name}", pkg_ver))
     return out
 
 
@@ -529,9 +577,10 @@ def _parse_python_toml_lock(path: Path, ecosystem: str, input_root: Path | None)
         if not name:
             continue
         norm_key = name.lower().replace("_", "-")
-        hit = venv_map.get(norm_key)
-        if hit is not None and _versions_match(version, hit[2]):
-            lic, resolved_from = hit[0], hit[1]
+        hits = venv_map.get(norm_key) or []
+        matched_hit = next((h for h in hits if _versions_match(version, h[2])), None)
+        if matched_hit is not None:
+            lic, resolved_from = matched_hit[0], matched_hit[1]
         else:
             lic, resolved_from = None, "unresolved"
         packages.append({
@@ -677,6 +726,8 @@ def evaluate_lockfile_finding(template: dict[str, Any], usage: UsageContext) -> 
 
     eval_source = packages if packages else [*high_risk, *copyleft]
     for pkg in eval_source:
+        if pkg.get("entry_kind") == "checksum_only_historical":
+            continue
         lic = pkg.get("license")
         if not isinstance(lic, str) or not lic.strip():
             continue
