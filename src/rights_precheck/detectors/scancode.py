@@ -12,7 +12,13 @@ from ..inventory import is_license_artifact
 from ..models import ComponentRecord, UsageContext
 from .base import AvailabilityResult, Detector, RunContext, WorkspaceDetectorResult
 from .cli_tool import ToolExecutionError, ToolMissingError, find_executable, run_cli
-from .policy import expressions_compatible_for_conflict, normalize_license_fields
+from .lockfile_deps import LOCKFILE_FILENAMES
+from .policy import (
+    _extract_expr_atoms,
+    classify_license_expression,
+    expressions_compatible_for_conflict,
+    normalize_license_fields,
+)
 
 if TYPE_CHECKING:
     from ..inventory import InventoryItem
@@ -21,6 +27,47 @@ SCANCODE_VERSION_RE = re.compile(r"ScanCode version:?\s+([^\s]+)", re.IGNORECASE
 _UNKNOWN_LICENSE_REFERENCE = {"licenseref-scancode-unknown-license-reference", "unknown-license-reference"}
 _LICENSE_FILE_POINTER_RE = re.compile(r"license-files?\s*=\s*.+", re.DOTALL)
 _EXPRESSION_OPERATORS_RE = re.compile(r"[()]|(?<![\w.-])(?:AND|OR)(?![\w.-])", re.IGNORECASE)
+_PROSE_NOISE_PROPRIETARY_EXPRS = frozenset({
+    "licenseref-scancode-proprietary-license",
+    "licenseref-scancode-commercial-license",
+    "proprietary-license",
+    "commercial-license",
+})
+_EXPLICIT_LICENSE_WORDING_RE = re.compile(
+    r"\b(?:copyright|all\s+rights\s+reserved|spdx-license-identifier|licen[cs]ed?\s+(?:under|for)|for\s+non-?commercial\s+use\s+only|non-?commercial\s+use\s+only)\b",
+    re.IGNORECASE,
+)
+_REGEX_LITERAL_HINT_RE = re.compile(
+    r"(?:\\s\*|\\S|\\w\+|\\d\+|\\r\\n|\(\?:|\(\?P<|re\.compile\s*\()",
+)
+_COMMENT_LINE_PREFIXES = ("#", "//", "/*", "*", "--", ";", "<!--", "REM ", "rem ")
+_CODE_STRING_ASSIGN_RE = re.compile(
+    r"""(?:^|\s)(?:r|u|f|b|rf|fr|br|rb)?["']|assert\s+|return\s+|pytest\.|expect\s*\(|re\.(?:compile|search|match|findall)\s*\(""",
+    re.IGNORECASE,
+)
+
+
+def _line_looks_like_code_string_or_regex_literal(line_text: str, matched_text: str) -> bool:
+    """Detect regex patterns or test string literals embedded in non-comment source code lines."""
+    if _REGEX_LITERAL_HINT_RE.search(matched_text) or _REGEX_LITERAL_HINT_RE.search(line_text):
+        return True
+    stripped = line_text.strip()
+    if not stripped or stripped.startswith(_COMMENT_LINE_PREFIXES):
+        return False
+    if _CODE_STRING_ASSIGN_RE.search(stripped):
+        return True
+    return False
+
+
+def _read_source_lines_bounded(path: Path, max_bytes: int = 256 * 1024) -> list[str]:
+    try:
+        with path.open("rb") as fh:
+            raw = fh.read(max_bytes)
+        if b"\x00" in raw[:4096]:
+            return []
+        return raw.decode("utf-8-sig", errors="replace").splitlines()
+    except OSError:
+        return []
 
 
 def _normalize_rel_path(raw_path: str, root_name: str, known_paths: set[str]) -> str | None:
@@ -67,6 +114,8 @@ def _extract_matches(file_entry: dict[str, Any]) -> tuple[list[dict[str, Any]], 
                     "end_line": e_line,
                     "rule_identifier": match.get("rule_identifier"),
                     "matched_text": match.get("matched_text") or "",
+                    "matched_length": match.get("matched_length"),
+                    "from_file": match.get("from_file"),
                 })
     else:
         # Backward compatibility with older ScanCode JSON schemas
@@ -91,6 +140,8 @@ def _extract_matches(file_entry: dict[str, Any]) -> tuple[list[dict[str, Any]], 
                 if isinstance(legacy.get("matched_rule"), dict)
                 else None,
                 "matched_text": legacy.get("matched_text") or "",
+                "matched_length": legacy.get("matched_length"),
+                "from_file": legacy.get("from_file"),
             })
 
     min_score = min(scores) if scores else None
@@ -192,8 +243,8 @@ class ScanCodeDetector(Detector):
             scope="workspace",
             requires_network=False,
             context_sensitive=False,
-            config={"processes": self.processes, "license_text": True, "policy_matches_schema": 2},
-            rules_version="scancode-builtin-rules-v5",
+            config={"processes": self.processes, "license_text": True, "policy_matches_schema": 3},
+            rules_version="scancode-builtin-rules-v8",
         )
 
     def _resolve_binary(self) -> str | None:
@@ -262,7 +313,7 @@ class ScanCodeDetector(Detector):
             )
         ]
 
-    def _build_ignore_args(self, run_ctx: RunContext) -> list[str]:
+    def _build_ignore_args(self, run_ctx: RunContext, items: list["InventoryItem"] | None = None) -> list[str]:
         ignores = [
             ".git", ".hg", ".svn", "__pycache__",
             "*.mp4", "*.mkv", "*.mov", "*.avi", "*.webm", "*.m4v",
@@ -276,6 +327,20 @@ class ScanCodeDetector(Detector):
                     ignores.append(top_dir)
         except ValueError:
             pass
+        # G3: Under --changed-only, ignore untouched top-level entries outside items so ScanCode avoids full-repo walks
+        if run_ctx.include_paths is not None and not run_ctx.input_is_file and items is not None:
+            needed_top: set[str] = set()
+            for it in items:
+                p_norm = it.asset.path.replace("\\", "/")
+                if p_norm:
+                    needed_top.add(p_norm.split("/", 1)[0])
+            try:
+                for child in sorted(run_ctx.input_root.iterdir()):
+                    cname = child.name
+                    if cname not in needed_top and cname not in ignores:
+                        ignores.append(cname)
+            except OSError:
+                pass
         args: list[str] = []
         for pattern in ignores:
             args.extend(["--ignore", pattern])
@@ -305,7 +370,7 @@ class ScanCodeDetector(Detector):
             "--strip-root",
             "--processes",
             str(self.processes),
-            *self._build_ignore_args(run_ctx),
+            *self._build_ignore_args(run_ctx, items),
             "--json-pp",
             str(output_json),
             str(scan_target),
@@ -352,12 +417,149 @@ class ScanCodeDetector(Detector):
             if normalized is None:
                 continue
             asset_id = path_to_asset[normalized]
+            item = items_by_path[normalized]
 
             detected = (
                 entry.get("detected_license_expression_spdx")
                 or entry.get("detected_license_expression")
             )
             matches, min_score, location = _extract_matches(entry)
+            if not detected and matches:
+                legacy_exprs = list(
+                    dict.fromkeys(
+                        str(m.get("license_expression_spdx") or m.get("license_expression") or "").strip()
+                        for m in matches
+                        if isinstance(m, dict)
+                        and (m.get("license_expression_spdx") or m.get("license_expression"))
+                    )
+                )
+                if len(legacy_exprs) > 1:
+                    detected = " AND ".join(f"({e})" if " " in e else e for e in legacy_exprs)
+                elif legacy_exprs:
+                    detected = legacy_exprs[0]
+
+            # Suppress ultra-short prose-word false positives (e.g. bare 2-word "non-commercial") on non-license articles/docs.
+            if item.asset.kind == "text" and not is_license_artifact(item.absolute_path) and matches:
+                filtered_matches: list[dict[str, Any]] = []
+                dropped_prose_noise = False
+                for m in matches:
+                    m_expr = str(m.get("license_expression_spdx") or "").strip().lower()
+                    m_text = str(m.get("matched_text") or "")
+                    m_len = m.get("matched_length")
+                    word_len = int(m_len) if isinstance(m_len, int) else len(m_text.split())
+                    if (
+                        m_expr in _PROSE_NOISE_PROPRIETARY_EXPRS
+                        and word_len <= 3
+                        and not _EXPLICIT_LICENSE_WORDING_RE.search(m_text)
+                    ):
+                        dropped_prose_noise = True
+                        continue
+                    filtered_matches.append(m)
+                if dropped_prose_noise:
+                    matches = filtered_matches
+                    if not matches and str(detected or "").strip().lower() in _PROSE_NOISE_PROPRIETARY_EXPRS:
+                        detected = None
+                        min_score = None
+                        location = None
+                    elif matches:
+                        rem_scores = [float(m["score"]) for m in matches if isinstance(m.get("score"), (int, float))]
+                        min_score = min(rem_scores) if rem_scores else None
+
+            # C3: Annotate match provenance (same_file / inherited_cross_file / test_or_string_literal)
+            # and exclude obvious regex/code string literals from authoritative detected expressions (raw matches preserved!).
+            is_lockfile_asset = Path(normalized).name.lower() in LOCKFILE_FILENAMES
+            is_config_or_manifest = Path(normalized).suffix.lower() in {
+                ".toml", ".json", ".json5", ".yaml", ".yml", ".cfg", ".ini", ".xml", ".lock", ".mod", ".sum", ".txt", ".md", ".rst",
+            }
+            source_lines_cache: list[str] | None = None
+            non_license_code = (
+                item.asset.kind == "code"
+                and not is_license_artifact(item.absolute_path)
+                and not is_lockfile_asset
+                and not is_config_or_manifest
+            )
+            if matches:
+                for m in matches:
+                    ff = m.get("from_file")
+                    is_cross = (
+                        isinstance(ff, str)
+                        and bool(ff.strip())
+                        and _normalize_rel_path(ff, root_name, known_paths) != normalized
+                    )
+                    if is_cross:
+                        m["provenance"] = "inherited_cross_file"
+                        continue
+                    if non_license_code:
+                        s_ln = m.get("start_line")
+                        e_ln = m.get("end_line")
+                        m_text = str(m.get("matched_text") or "")
+                        if _REGEX_LITERAL_HINT_RE.search(m_text):
+                            m["provenance"] = "test_or_string_literal"
+                            continue
+                        if isinstance(s_ln, int) and s_ln >= 1 and (not isinstance(e_ln, int) or e_ln - s_ln <= 2):
+                            if source_lines_cache is None:
+                                source_lines_cache = _read_source_lines_bounded(item.absolute_path)
+                            if 1 <= s_ln <= len(source_lines_cache):
+                                src_line = source_lines_cache[s_ln - 1]
+                                if _line_looks_like_code_string_or_regex_literal(src_line, m_text):
+                                    m["provenance"] = "test_or_string_literal"
+                                    continue
+                    m["provenance"] = "same_file"
+
+            filtered_literal_matches = [m for m in matches if m.get("provenance") == "test_or_string_literal"]
+            authoritative_matches = [m for m in matches if m.get("provenance") != "test_or_string_literal"]
+            if filtered_literal_matches:
+                auth_exprs = list(
+                    dict.fromkeys(
+                        str(m.get("license_expression_spdx") or m.get("license_expression") or "").strip()
+                        for m in authoritative_matches
+                        if isinstance(m, dict)
+                        and (m.get("license_expression_spdx") or m.get("license_expression"))
+                    )
+                )
+                if len(auth_exprs) > 1:
+                    detected = " AND ".join(f"({e})" if " " in e else e for e in auth_exprs)
+                elif auth_exprs:
+                    detected = auth_exprs[0]
+                else:
+                    detected = None
+                rem_scores = [float(m["score"]) for m in authoritative_matches if isinstance(m.get("score"), (int, float))]
+                min_score = min(rem_scores) if rem_scores else None
+
+            # Never let ScanCode's cross-file LICENSE reference resolver silently overwrite a file's own incompatible license header!
+            same_file_cross_file_conflict = False
+            if isinstance(detected, str) and detected.strip() and authoritative_matches:
+                has_cross_file_match = any(
+                    m.get("provenance") == "inherited_cross_file"
+                    for m in authoritative_matches
+                )
+                if has_cross_file_match:
+                    det_atoms, _ = _extract_expr_atoms(detected)
+                    preserved_exprs: list[str] = []
+                    for m in authoritative_matches:
+                        if m.get("provenance") != "same_file":
+                            continue
+                        score = m.get("score")
+                        if isinstance(score, (int, float)) and float(score) < 90.0:
+                            continue
+                        sf_expr = str(m.get("license_expression_spdx") or "").strip()
+                        if (
+                            not sf_expr
+                            or sf_expr.lower() in _UNKNOWN_LICENSE_REFERENCE
+                            or sf_expr.lower() in {"unknown", "noassertion", "none"}
+                        ):
+                            continue
+                        sf_atoms, _ = _extract_expr_atoms(sf_expr)
+                        if not expressions_compatible_for_conflict(detected, sf_expr) and not (
+                            sf_atoms and sf_atoms.issubset(det_atoms)
+                        ):
+                            if sf_expr not in preserved_exprs:
+                                preserved_exprs.append(sf_expr)
+                    if preserved_exprs:
+                        same_file_cross_file_conflict = True
+                        parts = [*preserved_exprs, detected.strip()]
+                        detected = " AND ".join(f"({p})" if " " in p else p for p in parts)
+
             copyrights = [
                 {
                     "copyright": c.get("copyright"),
@@ -394,15 +596,27 @@ class ScanCodeDetector(Detector):
                     "dependency_count": len(deps) if isinstance(deps, list) else 0,
                 })
 
-            policy_matches = matches
+            # C3: Pure checksum lockfiles (go.sum) contain no license text; strip inherited repo LICENSE leakage from package_data
+            if Path(normalized).name.lower() == "go.sum" and not any(m.get("provenance") == "same_file" for m in authoritative_matches):
+                declared_from_pkg = None
+                detected = None
+                pkg_summaries = []
+
+            policy_matches = authoritative_matches
             if isinstance(detected, str) and (pkg_summaries or Path(normalized).name.lower() in {"pyproject.toml", "cargo.toml"}):
-                detected, policy_matches = _without_local_manifest_reference(detected, matches, normalized, items_by_path)
-                if policy_matches is not matches:
+                detected, policy_matches = _without_local_manifest_reference(detected, authoritative_matches, normalized, items_by_path)
+                if policy_matches is not authoritative_matches:
                     min_score = min(float(m["score"]) for m in policy_matches if isinstance(m.get("score"), (int, float)))
 
             evidence_matches = sorted(matches, key=lambda m: float(m.get("score") or 0.0), reverse=True)[:20]
             if policy_matches is not matches:
                 evidence_matches.extend(m for m in matches if m not in policy_matches and m not in evidence_matches)
+
+            provenance_summary = {
+                "same_file_count": sum(1 for m in matches if m.get("provenance") == "same_file"),
+                "inherited_cross_file_count": sum(1 for m in matches if m.get("provenance") == "inherited_cross_file"),
+                "filtered_literal_count": len(filtered_literal_matches),
+            }
 
             scan_errors = [err for err in (entry.get("scan_errors") or []) if isinstance(err, str)]
             if scan_errors:
@@ -426,12 +640,34 @@ class ScanCodeDetector(Detector):
             if not detected and not declared_from_pkg and not copyrights and not pkg_summaries:
                 continue
 
-            has_conflict = False
+            has_conflict = same_file_cross_file_conflict
             if detected and declared_from_pkg:
                 if not expressions_compatible_for_conflict(str(detected), declared_from_pkg):
                     has_conflict = True
 
             first_pkg = pkg_summaries[0] if pkg_summaries else {}
+            sc_ev: dict[str, Any] = {
+                "raw_score": min_score,
+                "calibrated_confidence": None,
+                "matched_fragments": [m["matched_text"][:300] for m in authoritative_matches if m.get("matched_text")][:5],
+                "matches": [
+                    {**m, "matched_text": m["matched_text"][:300]}
+                    for m in evidence_matches
+                ],
+                "match_provenance_summary": provenance_summary,
+                "_policy_matches": [
+                    {
+                        "license_expression_spdx": m.get("license_expression_spdx"),
+                        "score": m.get("score"),
+                    }
+                    for m in policy_matches
+                ],
+                "copyrights": copyrights[:20],
+                "packages": pkg_summaries[:10],
+                "license_conflict": has_conflict,
+            }
+            if is_lockfile_asset:
+                sc_ev["lockfile_structured_authoritative"] = True
             findings_by_asset.setdefault(asset_id, []).append({
                 "method": "scancode_license_scan",
                 "location": location,
@@ -450,25 +686,7 @@ class ScanCodeDetector(Detector):
                     "conditions": [],
                     "scope_checked": False,
                 },
-                "evidence": {
-                    "raw_score": min_score,
-                    "calibrated_confidence": None,
-                    "matched_fragments": [m["matched_text"][:300] for m in matches if m.get("matched_text")][:5],
-                    "matches": [
-                        {**m, "matched_text": m["matched_text"][:300]}
-                        for m in evidence_matches
-                    ],
-                    "_policy_matches": [
-                        {
-                            "license_expression_spdx": m.get("license_expression_spdx"),
-                            "score": m.get("score"),
-                        }
-                        for m in policy_matches
-                    ],
-                    "copyrights": copyrights[:20],
-                    "packages": pkg_summaries[:10],
-                    "license_conflict": has_conflict,
-                },
+                "evidence": sc_ev,
                 "coverage": {
                     "database": "scancode-license-rules",
                     "database_version": str(tool_version),

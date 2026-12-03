@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 from copy import deepcopy
+import base64
 import html
 import json
 from pathlib import Path
 import re
+import struct
 from typing import TYPE_CHECKING, Any
 import xml.etree.ElementTree as ET
+import zlib
 
 from .. import __version__
 from ..ledger import RightsLedger, ledger_covers_usage, summarize_ledger_record
@@ -86,6 +89,48 @@ ICON_PACKAGE_REGISTRY: dict[str, dict[str, Any]] = {
     "@mdi/font": {"label": "Material Design Icons Font", "license": "Pictogrammers-Free / Apache-2.0", "tier": "attribution_or_mixed"},
     "feather-icons": {"label": "Feather Icons", "license": "MIT", "tier": "permissive"},
     "ionicons": {"label": "Ionicons", "license": "MIT", "tier": "permissive"},
+    "androidx.compose.material:material-icons-core": {
+        "label": "AndroidX Compose Material Icons Core",
+        "license": "Apache-2.0",
+        "tier": "permissive",
+    },
+    "androidx.compose.material:material-icons-extended": {
+        "label": "AndroidX Compose Material Icons Extended",
+        "license": "Apache-2.0",
+        "tier": "permissive",
+    },
+    "com.mikepenz:google-material-typeface": {
+        "label": "Android-Iconics Google Material Typeface",
+        "license": "Apache-2.0",
+        "tier": "permissive",
+    },
+    "com.mikepenz:community-material-typeface": {
+        "label": "Android-Iconics Community Material Typeface",
+        "license": "Apache-2.0",
+        "tier": "permissive",
+    },
+    "com.mikepenz:fontawesome-typeface": {
+        "label": "Android-Iconics Font Awesome Typeface",
+        "license": "CC-BY-4.0 (Icons) AND OFL-1.1 (Fonts) AND Apache-2.0 (Code)",
+        "tier": "attribution_or_mixed",
+        "note": "包含 Font Awesome Free 图标（CC-BY-4.0）与字体（OFL-1.1），商用须保留版权署名与许可声明；若包含 Pro 资产须商业席位",
+    },
+    "@ohos/icons": {
+        "label": "OpenHarmony / HarmonyOS Icons (@ohos/icons)",
+        "license": "Apache-2.0",
+        "tier": "permissive",
+    },
+    "@ohos/material-icons": {
+        "label": "OpenHarmony Material Icons (@ohos/material-icons)",
+        "license": "Apache-2.0",
+        "tier": "permissive",
+    },
+    "@ohos/iconfont-pro": {
+        "label": "HarmonyOS Iconfont Pro (@ohos/iconfont-pro)",
+        "license": "Commercial Iconfont Pro License",
+        "tier": "commercial_paid",
+    },
+    "lucide-icons": {"label": "Lucide Icons (lucide-icons)", "license": "ISC", "tier": "permissive"},
     "boxicons": {"label": "Boxicons", "license": "MIT / CC-BY-4.0 (Icons)", "tier": "attribution_or_mixed"},
     "react-icons": {
         "label": "react-icons (多套图标库聚合包)",
@@ -224,8 +269,24 @@ BRAND_TRADEMARK_KEYWORDS: frozenset[str] = frozenset({
     "cloudflare", "vercel", "supabase", "meituan", "pinduoduo", "kuaishou", "zhihu",
     "netease", "sina", "sohu", "unionpay", "didi", "oppo", "vivo", "honor", "lenovo",
     "dji", "byd", "nio", "geely",
+    # Major global tech / commerce / fintech / developer brands
+    "ebay", "notion", "zoom", "binance", "coinbase", "dropbox", "jetbrains",
+    "mongodb", "signal", "wordpress", "canva", "databricks", "digitalocean",
+    "duckduckgo", "atlassian", "coursera", "etsy", "epicgames", "hashicorp",
+    "postgresql", "mysql", "sqlite", "grafana", "prometheus", "terraform",
+    "ansible", "jenkins", "bitbucket", "jira", "confluence", "trello", "miro",
+    "webflow", "squarespace", "mailchimp", "hubspot", "zendesk", "twilio",
+    "sendgrid", "algolia", "auth0", "datadog", "sentry", "snowflake",
+    "patreon", "kickstarter", "behance", "dribbble", "shutterstock", "gettyimages",
+    "blender", "roblox", "minecraft", "ubisoft", "blizzard", "riotgames", "capcom",
+    "logitech", "corsair", "fujifilm", "leica", "philips", "siemens", "panasonic",
+    "toshiba", "epson", "seagate", "kingston", "tsmc", "broadcom",
+    "mastodon", "bluesky", "substack", "kakaotalk", "webex", "skype",
 })
-_AMBIGUOUS_BRAND_WORDS = {"chrome", "edge", "honor", "python", "react", "safari", "steam", "twitch"}
+_AMBIGUOUS_BRAND_WORDS = {
+    "chrome", "edge", "honor", "notion", "python", "react", "safari",
+    "signal", "steam", "twitch", "zoom",
+}
 _BRAND_CONTEXT_WORDS = {"brand", "brands", "browser", "language", "logo", "microsoft"}
 _ICON_NAME_MARKERS = {"ic", "icon", "ico", "svg"}
 
@@ -861,7 +922,10 @@ def _collect_static_iconify_references(raw_text: str, *, is_markup_root: bool = 
 
     return results
 ICONFONT_CLASS_RE = re.compile(r"""class(?:Name)?\s*=\s*["'][^"']*\biconfont\b[^"']*\bicon-([A-Za-z0-9_-]+)""", re.IGNORECASE)
-FA_PRO_CLASS_RE = re.compile(r"""\bfa-(?:duotone|thin|light|sharp)\b|\bfad\s+fa-|\bfal\s+fa-|\bfat\s+fa-""", re.IGNORECASE)
+FA_PRO_CLASS_RE = re.compile(
+    r"""(?<![A-Za-z0-9_-])fa-(?:duotone|thin|light|sharp)(?![A-Za-z0-9_-])|(?<![A-Za-z0-9_-])fa[dlt]\s+fa-[a-z0-9-]+""",
+    re.IGNORECASE,
+)
 FA_BRANDS_CLASS_RE = re.compile(r"""\bfa-brands\s+fa-([a-z0-9-]+)|\bfab\s+fa-([a-z0-9-]+)""", re.IGNORECASE)
 FA_FREE_CLASS_RE = re.compile(r"""\bfa-(?:solid|regular)\s+fa-([a-z0-9-]+)|\bfas\s+fa-([a-z0-9-]+)|\bfar\s+fa-([a-z0-9-]+)""", re.IGNORECASE)
 STATIC_ICON_PATH_RE = re.compile(
@@ -1216,7 +1280,77 @@ def _detect_svg_library_signature(svg_text: str) -> dict[str, Any] | None:
                 "note": "SVG 头部注释命中 Tabler Icons 元数据签名（category/tags/unicode），参考许可为 MIT",
             }
 
+    if (
+        view_box == "0 0 24 24"
+        and attrs_ci.get("width") == "24"
+        and attrs_ci.get("height") == "24"
+        and attrs_ci.get("fill", "").lower() == "none"
+        and attrs_ci.get("stroke", "").lower() == "currentcolor"
+        and attrs_ci.get("stroke-width") == "2"
+        and attrs_ci.get("stroke-linecap", "").lower() == "round"
+        and attrs_ci.get("stroke-linejoin", "").lower() == "round"
+        and attrs_ci.get("role", "").lower() != "img"
+        and not any((ch.tag.rsplit("}", 1)[-1].lower() == "title") for ch in list(root) if isinstance(ch.tag, str))
+    ):
+        return {
+            "icon_source": "lucide",
+            "label": "Lucide Icons (SVG 原始仓库结构签名)",
+            "license": "ISC",
+            "signature_kind": "lucide_raw_svg_attrs",
+            "snippet": 'viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"',
+            "class_attr": raw_class,
+            "note": "SVG 根节点命中 Lucide 官方原始 24x24 描边属性签名，参考许可为 ISC",
+        }
+
     return None
+
+
+_GENERIC_UI_SVG_TITLES: frozenset[str] = frozenset({
+    "home", "search", "settings", "close", "menu", "check", "star", "heart",
+    "user", "mail", "lock", "bell", "calendar", "camera", "clock", "download",
+    "upload", "edit", "trash", "share", "plus", "minus", "arrow", "chevron",
+    "info", "warning", "error", "help", "file", "folder", "image", "video",
+    "music", "play", "pause", "stop", "volume", "wifi", "battery", "globe",
+    "map", "pin", "phone", "link", "copy", "save", "print", "filter", "sort",
+    "refresh", "sync", "eye", "key", "shield", "tag", "bookmark", "flag",
+    "code", "terminal", "database", "server", "cloud",
+})
+
+
+def _detect_simple_icons_brand_title(svg_text: str) -> str | None:
+    """Detect official Simple Icons brand SVG structure: <svg role='img' viewBox='0 0 24 24'><title>Brand</title><path .../></svg>."""
+    if not svg_text:
+        return None
+    try:
+        root = ET.fromstring(svg_text)
+    except ET.ParseError:
+        return None
+    if not isinstance(root.tag, str) or root.tag.rsplit("}", 1)[-1].lower() != "svg":
+        return None
+    attrs_ci = {
+        k.rsplit("}", 1)[-1].lower(): v.strip()
+        for k, v in root.attrib.items()
+        if isinstance(k, str) and isinstance(v, str)
+    }
+    if attrs_ci.get("role", "").lower() != "img":
+        return None
+    if " ".join(attrs_ci.get("viewbox", "").split()) != "0 0 24 24":
+        return None
+    if attrs_ci.get("class") or attrs_ci.get("stroke", "").lower() == "currentcolor":
+        return None
+    children = [ch for ch in list(root) if isinstance(ch.tag, str)]
+    child_tags = [ch.tag.rsplit("}", 1)[-1].lower() for ch in children]
+    if sorted(child_tags) != ["path", "title"]:
+        return None
+    title_el = next((ch for ch in children if ch.tag.rsplit("}", 1)[-1].lower() == "title"), None)
+    if title_el is None or not title_el.text:
+        return None
+    title_clean = re.sub(r"\s+", " ", title_el.text).strip()
+    if not title_clean or len(title_clean) > 48:
+        return None
+    if title_clean.lower() in _GENERIC_UI_SVG_TITLES:
+        return None
+    return title_clean
 
 
 def _is_fontawesome_source(icon_source: str) -> bool:
@@ -1295,10 +1429,155 @@ def _read_bounded_svg_text(path: Path, max_bytes: int = MAX_ICON_SCAN_BYTES) -> 
         return chunk.decode(fallback_enc, errors="replace"), truncated, True
 
 
+_NPM_ALIAS_SPEC_RE = re.compile(r"^npm:(@?[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)?)(?:@(.+))?$", re.IGNORECASE)
+_SVG_DATA_IMAGE_RE = re.compile(
+    r"""data:image/(png|jpeg|jpg|webp|gif|tiff)\s*;\s*base64\s*,\s*([A-Za-z0-9+/=\s]{16,})""",
+    re.IGNORECASE,
+)
+_EMBEDDED_RASTER_CC_URL_RE = re.compile(
+    r"https?://(?:www\.)?creativecommons\.org/(?:licenses/(by(?:-nc)?(?:-sa|-nd)?)|publicdomain/(zero))/([0-9]+\.[0-9]+)",
+    re.IGNORECASE,
+)
+_EMBEDDED_RASTER_LIC_RE = re.compile(
+    r"\b(CC-BY(?:-NC)?(?:-SA|-ND)?-[0-9.]+|CC0-1\.0|Non-?Commercial(?:\s+Use\s+Only)?|All\s+Rights\s+Reserved)\b",
+    re.IGNORECASE,
+)
+_MAX_EMBEDDED_RASTERS_PER_SVG = 8
+_MAX_EMBEDDED_RASTER_DECODED_BYTES = 512 * 1024
+
+
+def _resolve_npm_alias_spec(ver: str | None) -> tuple[str | None, str | None]:
+    """Parse npm alias version spec like `npm:@fortawesome/pro-solid-svg-icons@6.7.2`."""
+    if not isinstance(ver, str):
+        return None, None
+    m = _NPM_ALIAS_SPEC_RE.match(ver.strip())
+    if not m:
+        return None, None
+    return m.group(1), m.group(2)
+
+
+def _extract_png_text_chunks(raw: bytes) -> dict[str, str]:
+    """Parse PNG tEXt / zTXt / iTXt metadata chunks with stdlib only."""
+    if len(raw) < 8 or raw[:8] != b"\x89PNG\r\n\x1a\n":
+        return {}
+    out: dict[str, str] = {}
+    pos = 8
+    n = len(raw)
+    while pos + 12 <= n:
+        length = struct.unpack(">I", raw[pos : pos + 4])[0]
+        ctype = raw[pos + 4 : pos + 8]
+        data_start = pos + 8
+        data_end = data_start + length
+        if data_end + 4 > n:
+            break
+        data = raw[data_start:data_end]
+        pos = data_end + 4
+        if ctype == b"tEXt" and b"\x00" in data:
+            key_b, val_b = data.split(b"\x00", 1)
+            key = key_b.decode("latin-1", errors="ignore").strip().lower()
+            val = val_b.decode("latin-1", errors="replace").strip()
+            if key and val:
+                out[key] = val[:4000]
+        elif ctype == b"zTXt" and b"\x00" in data:
+            key_b, rest = data.split(b"\x00", 1)
+            if len(rest) >= 2 and rest[0] == 0:
+                try:
+                    val = zlib.decompress(rest[1:], bufsize=65536)[:8192].decode("latin-1", errors="replace").strip()
+                except zlib.error:
+                    val = ""
+                key = key_b.decode("latin-1", errors="ignore").strip().lower()
+                if key and val:
+                    out[key] = val[:4000]
+        elif ctype == b"iTXt" and b"\x00" in data:
+            key_b, rest = data.split(b"\x00", 1)
+            if len(rest) >= 2:
+                comp_flag, comp_method = rest[0], rest[1]
+                tail = rest[2:]
+                parts = tail.split(b"\x00", 2)
+                if len(parts) == 3:
+                    text_b = parts[2]
+                    if comp_flag == 1 and comp_method == 0:
+                        try:
+                            text_b = zlib.decompress(text_b, bufsize=65536)[:8192]
+                        except zlib.error:
+                            text_b = b""
+                    key = key_b.decode("latin-1", errors="ignore").strip().lower()
+                    val = text_b.decode("utf-8", errors="replace").strip()
+                    if key and val:
+                        out[key] = val[:4000]
+        elif ctype == b"IEND":
+            break
+    return out
+
+
+def _inspect_svg_embedded_rasters(svg_text: str) -> tuple[list[str], list[dict[str, Any]]]:
+    """Decode bounded data:image/*;base64 payloads in SVG and extract embedded raster license declarations."""
+    if not svg_text or "data:image/" not in svg_text.lower():
+        return [], []
+    found_licenses: list[str] = []
+    raster_summaries: list[dict[str, Any]] = []
+
+    def _add_lic(val: str) -> None:
+        cleaned = val.strip()
+        if cleaned and cleaned.lower() not in {x.lower() for x in found_licenses}:
+            found_licenses.append(cleaned)
+
+    for idx, m in enumerate(_SVG_DATA_IMAGE_RE.finditer(svg_text)):
+        if idx >= _MAX_EMBEDDED_RASTERS_PER_SVG:
+            break
+        img_fmt = m.group(1).lower()
+        b64_payload = re.sub(r"\s+", "", m.group(2))
+        if len(b64_payload) > int(_MAX_EMBEDDED_RASTER_DECODED_BYTES * 4 / 3) + 64:
+            b64_payload = b64_payload[: int(_MAX_EMBEDDED_RASTER_DECODED_BYTES * 4 / 3)]
+        try:
+            raw = base64.b64decode(b64_payload, validate=False)
+        except Exception:
+            continue
+        if not raw:
+            continue
+
+        item_lics: list[str] = []
+        meta_texts: list[str] = []
+        if img_fmt == "png":
+            chunks = _extract_png_text_chunks(raw)
+            for ck, cv in chunks.items():
+                if any(tok in ck for tok in ("license", "rights", "copyright", "xmp", "usageterms", "comment", "description")):
+                    meta_texts.append(cv)
+                    if ck in {"license", "rights", "usageterms"} and cv.strip():
+                        item_lics.append(cv.strip()[:120])
+        # Also scan raw bytes for XMP / EXIF embedded license URLs or declarations (PNG/JPEG/WebP/TIFF)
+        ascii_scan = raw.decode("latin-1", errors="ignore")
+        meta_texts.append(ascii_scan)
+        combined = "\n".join(meta_texts)
+        for cm in _EMBEDDED_RASTER_CC_URL_RE.finditer(combined):
+            code = (cm.group(1) or cm.group(2) or "").upper()
+            ver = cm.group(3)
+            norm = f"CC0-{ver}" if code == "ZERO" else f"CC-{code}-{ver}"
+            if norm not in item_lics:
+                item_lics.append(norm)
+        for lm in _EMBEDDED_RASTER_LIC_RE.finditer(combined):
+            tok = lm.group(1).strip()
+            if tok.lower() not in {x.lower() for x in item_lics}:
+                item_lics.append(tok)
+        for lic in item_lics:
+            _add_lic(lic)
+        raster_summaries.append({
+            "index": idx,
+            "format": img_fmt,
+            "decoded_bytes": len(raw),
+            "licenses": item_lics,
+        })
+    return found_licenses, raster_summaries
+
+
 def _lookup_package_info(pkg_name: str) -> dict[str, Any] | None:
     lower = pkg_name.strip().lower()
     if lower in ICON_PACKAGE_REGISTRY:
         return ICON_PACKAGE_REGISTRY[lower]
+    if lower.count(":") >= 2:
+        ga = ":".join(lower.split(":")[:2])
+        if ga in ICON_PACKAGE_REGISTRY:
+            return ICON_PACKAGE_REGISTRY[ga]
     for prefix, info in COMMERCIAL_PACKAGE_PREFIXES:
         if lower.startswith(prefix):
             return info
@@ -1370,9 +1649,10 @@ def _parse_manifest_dependencies(path: Path) -> tuple[list[tuple[str, str | None
         stripped = line.strip()
         if not stripped or stripped.startswith(("#", "//", "/*")):
             continue
-        m_json5 = re.match(r"""["']?(@?[A-Za-z0-9._/-]+)["']?\s*:\s*["']([^"']+)["']""", stripped)
-        if m_json5:
-            deps.append((m_json5.group(1), m_json5.group(2), idx))
+        json5_hits = list(re.finditer(r"""["']?(@?[A-Za-z0-9._/-]+)["']?\s*:\s*["']([^"']+)["']""", stripped))
+        if json5_hits:
+            for m_json5 in json5_hits:
+                deps.append((m_json5.group(1), m_json5.group(2), idx))
             continue
         if is_yaml:
             m_yaml = re.match(r"""^["']?(@?[A-Za-z0-9._/-]+)["']?\s*:\s*([^\s#][^#]*?)\s*$""", stripped)
@@ -1385,9 +1665,12 @@ def _parse_manifest_dependencies(path: Path) -> tuple[list[tuple[str, str | None
             if m_yaml_block and _lookup_package_info(m_yaml_block.group(1)) is not None:
                 deps.append((m_yaml_block.group(1), None, idx))
                 continue
-        m_gradle = re.search(r"""["']([A-Za-z0-9._-]+:[A-Za-z0-9._-]+(?::[A-Za-z0-9._+-]+)?)["']""", stripped)
+        m_gradle = re.search(
+            r"""["']([A-Za-z0-9._-]+:[A-Za-z0-9._-]+)(?::([A-Za-z0-9._+-]+))?(?:@[A-Za-z0-9._-]+)?["']""",
+            stripped,
+        )
         if m_gradle:
-            deps.append((m_gradle.group(1), None, idx))
+            deps.append((m_gradle.group(1), m_gradle.group(2), idx))
     return deps, truncated
 
 
@@ -1406,7 +1689,7 @@ class IconInspectionDetector(Detector):
             config={
                 "ledger_fingerprint": self.rights_ledger.fingerprint(),
             },
-            rules_version="icon-rules-2026-12-v16",
+            rules_version="icon-rules-2026-12-v18",
         )
 
     def check_available(self) -> AvailabilityResult:
@@ -1522,6 +1805,16 @@ class IconInspectionDetector(Detector):
         raw_hits: list[dict[str, Any]] = []
         icon_warnings: list[dict[str, Any]] = []
 
+        # Pre-scan package.json manifests to capture npm:<real-pkg>@<ver> alias bindings for import resolution
+        npm_alias_map: dict[str, str] = {}
+        for pre_item in items:
+            if pre_item.absolute_path.name.lower() == "package.json":
+                pre_deps, _ = _parse_manifest_dependencies(pre_item.absolute_path)
+                for p_name, p_ver, _p_line in pre_deps:
+                    real_pkg, _real_ver = _resolve_npm_alias_spec(p_ver)
+                    if real_pkg:
+                        npm_alias_map[p_name.strip().lower()] = real_pkg
+
         for item in items:
             asset = item.asset
             path = item.absolute_path
@@ -1562,20 +1855,38 @@ class IconInspectionDetector(Detector):
                         "message": f"清单文件超过 {MAX_ICON_SCAN_BYTES} 字节安全读取上限，已截断扫描，末尾依赖可能未覆盖",
                     })
                 for pkg_name, ver, line_no in manifest_deps:
+                    resolved_pkg = pkg_name
+                    resolved_ver = ver
                     info = _lookup_package_info(pkg_name)
+                    alias_used: str | None = None
+                    if info is None:
+                        alias_target, alias_ver = _resolve_npm_alias_spec(ver)
+                        if alias_target:
+                            info = _lookup_package_info(alias_target)
+                            if info is not None:
+                                alias_used = pkg_name
+                                resolved_pkg = alias_target
+                                resolved_ver = alias_ver or ver
                     if info is None:
                         continue
+                    extra_ev: dict[str, Any] = {"package": resolved_pkg, "version": resolved_ver}
+                    if alias_used:
+                        extra_ev["npm_alias"] = alias_used
                     _add_unique(
-                        ("manifest", pkg_name.lower()),
+                        ("manifest", resolved_pkg.lower()),
                         self._template_for_tier(
                             method="icon_package_dependency",
-                            icon_source=pkg_name,
+                            icon_source=resolved_pkg,
                             label=info["label"],
                             declared_license=info["license"],
                             tier=info["tier"],
                             line_no=line_no,
-                            snippet=f"{pkg_name}: {ver or '*'}",
-                            extra_evidence={"package": pkg_name, "version": ver},
+                            snippet=(
+                                f"{alias_used} -> {resolved_pkg}: {resolved_ver or '*'}"
+                                if alias_used
+                                else f"{resolved_pkg}: {resolved_ver or '*'}"
+                            ),
+                            extra_evidence=extra_ev,
                             note=info.get("note"),
                         ),
                     )
@@ -1729,20 +2040,36 @@ class IconInspectionDetector(Detector):
                         # 2c. Code import / require of icon libraries
                         for m_imp in IMPORT_FROM_RE.finditer(line):
                             mod = m_imp.group(1).strip()
+                            resolved_mod = mod
                             info = _lookup_package_info(mod)
+                            if info is None and npm_alias_map:
+                                mod_low = mod.lower()
+                                alias_root = (
+                                    "/".join(mod_low.split("/")[:2])
+                                    if mod_low.startswith("@") and "/" in mod_low
+                                    else mod_low.split("/", 1)[0]
+                                )
+                                mapped_pkg = npm_alias_map.get(mod_low) or npm_alias_map.get(alias_root)
+                                if mapped_pkg:
+                                    subpath = mod[len(alias_root):] if mod_low != alias_root and mod_low.startswith(alias_root) else ""
+                                    resolved_mod = f"{mapped_pkg}{subpath}"
+                                    info = _lookup_package_info(resolved_mod)
                             if info is None:
                                 continue
+                            extra_imp: dict[str, Any] = {"import_specifier": mod}
+                            if resolved_mod != mod:
+                                extra_imp["resolved_package"] = resolved_mod
                             _add_unique(
-                                ("import", mod.lower()),
+                                ("import", resolved_mod.lower()),
                                 self._template_for_tier(
                                     method="icon_code_import",
-                                    icon_source=mod,
+                                    icon_source=resolved_mod,
                                     label=info["label"],
                                     declared_license=info["license"],
                                     tier=info["tier"],
                                     line_no=lineno,
                                     snippet=line.strip()[:160],
-                                    extra_evidence={"import_specifier": mod},
+                                    extra_evidence=extra_imp,
                                     note=info.get("note"),
                                 ),
                             )
@@ -1920,9 +2247,18 @@ class IconInspectionDetector(Detector):
                     for m in SVG_TITLE_RE.finditer(SVG_XML_COMMENT_RE.sub("", svg_text))
                 ]
                 brand_hits = sorted({brand for probe in [Path(asset.path).stem, *titles] for brand in _extract_brand_hits(probe)})
+                simple_icons_brand = _detect_simple_icons_brand_title(svg_text) if (svg_text and not svg_incomplete) else None
+                if simple_icons_brand and simple_icons_brand.lower() not in {b.lower() for b in brand_hits}:
+                    brand_hits = sorted(set(brand_hits) | {simple_icons_brand.lower()})
                 embedded_licenses, svg_xml_parse_err = (
                     _extract_svg_embedded_licenses_with_status(svg_text) if svg_text else ([], False)
                 )
+                embedded_raster_licenses, embedded_rasters = (
+                    _inspect_svg_embedded_rasters(svg_text) if svg_text else ([], [])
+                )
+                for rlic in embedded_raster_licenses:
+                    if rlic.lower() not in {x.lower() for x in embedded_licenses}:
+                        embedded_licenses.append(rlic)
                 if svg_xml_parse_err:
                     svg_incomplete = True
                     icon_warnings.append({
@@ -1931,7 +2267,11 @@ class IconInspectionDetector(Detector):
                         "path": asset.path,
                         "message": "SVG 文件 XML 解析失败，可能存在未完整读取的内嵌许可或 RDF 元数据",
                     })
-                declared_lic = " AND ".join(embedded_licenses) if embedded_licenses else None
+                declared_lic = (
+                    " AND ".join(f"({e})" if " " in e else e for e in embedded_licenses)
+                    if len(embedded_licenses) > 1
+                    else (embedded_licenses[0] if embedded_licenses else None)
+                )
                 svg_lib_sig = _detect_svg_library_signature(svg_text) if (svg_text and not svg_incomplete) else None
                 if svg_lib_sig and svg_lib_sig.get("class_attr"):
                     brand_hits = sorted(set(brand_hits) | set(_extract_brand_hits(str(svg_lib_sig["class_attr"]))))

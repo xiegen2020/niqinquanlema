@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from datetime import datetime, timezone
 import os
@@ -18,6 +19,8 @@ from .detectors.base import (
     WorkspaceDetectorResult,
 )
 from .detectors.cli_tool import ToolMissingError, set_untrusted_roots
+from .exports import write_cyclonedx_document, write_sarif_document, write_third_party_notices
+from .governance import PolicyConfig, WaiverRegistry, evaluate_fail_on
 from .inventory import InventoryItem, scan_inventory, sha256_file
 from .models import Asset, ErrorRecord, Finding, UsageContext, make_finding_id
 from .report import write_reports
@@ -212,6 +215,14 @@ class ScanEngine:
         allow_private_urls: bool = False,
         optional_detector_ids: Iterable[str] = (),
         export_spdx: bool = False,
+        export_cyclonedx: bool = False,
+        export_notices: bool = False,
+        export_sarif: bool = False,
+        policy: PolicyConfig | None = None,
+        waivers: WaiverRegistry | None = None,
+        fail_on: str = "none",
+        include_paths: set[str] | None = None,
+        jobs: int = 1,
         search_provider_status: dict[str, Any] | None = None,
     ) -> None:
         self.detectors = tuple(detectors)
@@ -219,6 +230,14 @@ class ScanEngine:
         self.allow_private_urls = allow_private_urls
         self.optional_detector_ids = frozenset(optional_detector_ids)
         self.export_spdx = bool(export_spdx)
+        self.export_cyclonedx = bool(export_cyclonedx)
+        self.export_notices = bool(export_notices)
+        self.export_sarif = bool(export_sarif)
+        self.policy = policy
+        self.waivers = waivers
+        self.fail_on = str(fail_on or "none").strip().lower()
+        self.include_paths = include_paths
+        self.jobs = max(1, int(jobs))
         self.search_provider_status = search_provider_status
 
     def run(
@@ -330,7 +349,11 @@ class ScanEngine:
                 input_is_file = resolved_local_path.is_file()
                 target_path = resolved_local_path
                 input_root = resolved_local_path if resolved_local_path.is_dir() else resolved_local_path.parent
-                inventory = scan_inventory(resolved_local_path, output_root)
+                inventory = scan_inventory(
+                    resolved_local_path,
+                    output_root,
+                    include_paths=self.include_paths,
+                )
                 errors.extend(inventory.errors)
                 warnings.extend(inventory.warnings)
                 items = inventory.items
@@ -402,6 +425,7 @@ class ScanEngine:
                     input_is_file=input_is_file,
                     on_network_event=cli_network_operations.append,
                     run_dir=run_dir,
+                    include_paths=frozenset(self.include_paths) if self.include_paths is not None else None,
                 )
 
                 if detector.scope in {"workspace", "batch"}:
@@ -586,7 +610,8 @@ class ScanEngine:
                     if group[0].asset.kind in detector.supported_kinds
                 ]
                 group_had_error = False
-                for group in applicable_groups:
+
+                def _run_file_group(group: list[InventoryItem]) -> tuple[list[InventoryItem], list[Finding], ErrorRecord | None, str | None]:
                     content_id = group[0].asset.content_id
                     source_path = group[0].absolute_path
                     raw_path = raw_dir / _safe_name(detector.detector_id) / f"{content_id.split(':', 1)[1]}.json"
@@ -605,7 +630,6 @@ class ScanEngine:
                         evaluated = detector.evaluate_with_context(raw_result, context)
                         if not isinstance(evaluated, DetectorResult):
                             raise TypeError("evaluate_with_context() must return DetectorResult")
-
                         expanded = []
                         for item in group:
                             for index, template in enumerate(evaluated.findings):
@@ -617,7 +641,6 @@ class ScanEngine:
                                     relative_raw_path,
                                     cache_hit,
                                 ))
-
                         _atomic_json(raw_path, {
                             "content_id": content_id,
                             "detector": detector.cache_identity(),
@@ -626,32 +649,66 @@ class ScanEngine:
                         })
                         if not cache_hit:
                             cache.save(content_id, detector, raw_result, usage_context=context)
-                        findings.extend(expanded)
-                        _mark(group, "checked")
+                        return group, expanded, None, None
                     except ToolMissingError as exc:
-                        group_had_error = True
-                        _mark(group, "failed")
-                        errors.append(ErrorRecord(
+                        return group, [], ErrorRecord(
                             "tool_missing",
                             str(exc),
                             group[0].asset.path,
                             detector.detector_id,
                             retryable=True,
-                        ))
-                        log_details.append(traceback.format_exc())
+                        ), traceback.format_exc()
                     except Exception as exc:
-                        group_had_error = True
-                        _mark(group, "failed")
-                        errors.append(ErrorRecord(
+                        return group, [], ErrorRecord(
                             "detector_failed",
                             str(exc),
                             group[0].asset.path,
                             detector.detector_id,
                             retryable=True,
-                        ))
-                        log_details.append(traceback.format_exc())
+                        ), traceback.format_exc()
+
+                if self.jobs > 1 and len(applicable_groups) > 1:
+                    with ThreadPoolExecutor(max_workers=min(self.jobs, len(applicable_groups))) as pool:
+                        group_outcomes = list(pool.map(_run_file_group, applicable_groups))
+                else:
+                    group_outcomes = [_run_file_group(group) for group in applicable_groups]
+
+                for grp, expanded, err_rec, tb_str in group_outcomes:
+                    if err_rec is not None:
+                        group_had_error = True
+                        _mark(grp, "failed")
+                        errors.append(err_rec)
+                        if tb_str:
+                            log_details.append(tb_str)
+                    else:
+                        findings.extend(expanded)
+                        _mark(grp, "checked")
                 manifest_record["execution_status"] = "completed_with_errors" if group_had_error else "completed"
                 actually_run_detectors.append(detector.detector_id)
+
+            assets_by_id = {asset.asset_id: asset for asset in assets}
+            context_only_ids = {
+                asset.asset_id
+                for asset in assets
+                if asset.metadata.get("changed_only_context_only") is True
+            }
+            if context_only_ids:
+                for f in findings:
+                    if f.asset_id in context_only_ids:
+                        f.evidence["changed_only_context_only"] = True
+            policy_stats: dict[str, int] | None = None
+            if self.policy is not None:
+                policy_stats = self.policy.apply(findings, assets_by_id)
+            waiver_stats: dict[str, int] | None = None
+            if self.waivers is not None:
+                waiver_stats = self.waivers.apply(findings, assets_by_id)
+
+            gate_findings = (
+                [f for f in findings if not f.evidence.get("changed_only_context_only")]
+                if context_only_ids
+                else findings
+            )
+            gate_failed, gate_triggered_ids = evaluate_fail_on(gate_findings, self.fail_on)
 
             status = "completed_with_errors" if errors else "completed"
             log_lines = [canonical_json(warning) for warning in warnings]
@@ -682,6 +739,35 @@ class ScanEngine:
                     asset_paths_by_id=asset_paths_by_id,
                 )
                 spdx_path = str(spdx_file)
+            cyclonedx_path: str | None = None
+            if self.export_cyclonedx:
+                cdx_file = write_cyclonedx_document(
+                    run_dir / "cyclonedx.json",
+                    run_id=run_id,
+                    input_target=str(raw_input_label),
+                    assets=assets,
+                    findings=findings,
+                )
+                cyclonedx_path = str(cdx_file)
+            notices_path: str | None = None
+            if self.export_notices:
+                n_file = write_third_party_notices(
+                    run_dir / "THIRD-PARTY-NOTICES.md",
+                    input_target=str(raw_input_label),
+                    assets=assets,
+                    findings=findings,
+                )
+                notices_path = str(n_file)
+            sarif_path: str | None = None
+            if self.export_sarif:
+                s_file = write_sarif_document(
+                    run_dir / "results.sarif",
+                    run_id=run_id,
+                    input_target=str(raw_input_label),
+                    assets=assets,
+                    findings=findings,
+                )
+                sarif_path = str(s_file)
             finished_at = _utc_now()
             _atomic_json(
                 run_dir / "run.json",
@@ -703,6 +789,20 @@ class ScanEngine:
             }
             if spdx_path:
                 summary["spdx_path"] = spdx_path
+            if cyclonedx_path:
+                summary["cyclonedx_path"] = cyclonedx_path
+            if notices_path:
+                summary["notices_path"] = notices_path
+            if sarif_path:
+                summary["sarif_path"] = sarif_path
+            if policy_stats is not None:
+                summary["policy_stats"] = policy_stats
+            if waiver_stats is not None:
+                summary["waiver_stats"] = waiver_stats
+            if self.fail_on != "none":
+                summary["fail_on"] = self.fail_on
+                summary["gate_failed"] = gate_failed
+                summary["gate_triggered_count"] = len(gate_triggered_ids)
             return summary
         except Exception as exc:
             code = "output_write_failed" if isinstance(exc, OSError) else "internal_error"

@@ -23,6 +23,7 @@ class RunContext:
     input_is_file: bool = False
     on_network_event: Callable[[str], None] | None = None
     run_dir: Path | None = None
+    include_paths: frozenset[str] | None = None
 
     def record_network_event(self, operation: str) -> None:
         if self.on_network_event is not None:

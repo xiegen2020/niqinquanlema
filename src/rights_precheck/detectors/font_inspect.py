@@ -244,29 +244,59 @@ def _evaluate_matched_entry(
         if entry.get("commercial_use") is not True:
             missing.append(f"{source_label}未显式确认允许商业使用（commercial_use != true）")
 
+    web_or_app_embed_platforms = {"web", "h5", "app", "ios", "android", "mobile", "miniprogram", "wechat", "desktop", "electron"}
+    is_webfont_ext = str(template.get("evidence", {}).get("font_format") or "").lower() in {"woff", "woff2", "eot"} or any(
+        str(p).strip().lower() in web_or_app_embed_platforms for p in usage.platforms
+    )
+
     if usage.distribution == "distribution":
+        dist_conds = list(conditions)
+        if entry.get("redistribution_allowed") is False:
+            dist_conds.append("redistribution_prohibited")
+        if entry.get("embedding_allowed") is False:
+            dist_conds.append("embedding_prohibited")
+        if entry.get("modification_allowed") is False and (usage.modifications == "yes" or has_subset):
+            dist_conds.append("modification_prohibited")
         if entry.get("redistribution_allowed") is False or entry.get("embedding_allowed") is False:
             template["status"] = "confirmed_conflict"
             template["risk"] = "high"
-            template["license"]["conditions"] = conditions
+            template["license"]["conditions"] = sorted(set(dist_conds))
             template["license"]["scope_checked"] = True
             template["missing_evidence"] = [f"{source_label}标明该字体限制嵌入或对外再分发"]
             template["recommendations"] = [SAFE_OPEN_FONT_RECOMMENDATIONS]
             return template
         if entry.get("redistribution_allowed") is not True:
             missing.append(f"对外分发字体文件需{source_label}显式确认 redistribution_allowed == true")
+    elif usage.distribution == "public" and entry.get("embedding_allowed") is False and is_webfont_ext:
+        template["status"] = "confirmed_conflict"
+        template["risk"] = "high"
+        template["license"]["conditions"] = sorted(set(conditions) | {"embedding_prohibited"})
+        template["license"]["scope_checked"] = True
+        template["missing_evidence"] = [f"{source_label}明确禁止将该字体嵌入网页/应用（embedding_allowed == false）"]
+        template["recommendations"] = [SAFE_OPEN_FONT_RECOMMENDATIONS]
+        return template
+    elif usage.distribution == "unknown" and (
+        entry.get("redistribution_allowed") is False or entry.get("embedding_allowed") is False
+    ):
+        missing.append("该字体限制对外再分发或嵌入，但未明确分发方式（distribution=unknown），无法完成清权")
 
+    if entry.get("modification_allowed") is False and (usage.modifications == "yes" or has_subset):
+        template["status"] = "confirmed_conflict"
+        template["risk"] = "high"
+        template["license"]["conditions"] = sorted(set(conditions) | {"modification_prohibited"})
+        template["license"]["scope_checked"] = True
+        template["missing_evidence"] = [
+            f"{source_label}明确禁止修改或子集化该字体，但当前字体文件已包含子集化/修改痕迹（subset）"
+            if has_subset and usage.modifications != "yes"
+            else f"{source_label}明确禁止修改或子集化该字体"
+        ]
+        template["recommendations"] = [SAFE_OPEN_FONT_RECOMMENDATIONS]
+        return template
     if usage.modifications == "yes":
-        if entry.get("modification_allowed") is False:
-            template["status"] = "confirmed_conflict"
-            template["risk"] = "high"
-            template["license"]["conditions"] = conditions
-            template["license"]["scope_checked"] = True
-            template["missing_evidence"] = [f"{source_label}明确禁止修改或子集化该字体"]
-            template["recommendations"] = [SAFE_OPEN_FONT_RECOMMENDATIONS]
-            return template
         if entry.get("modification_allowed") is not True and not entry.get("reserved_font_name"):
             missing.append(f"修改或子集化字体需{source_label}显式确认 modification_allowed == true")
+    elif usage.modifications == "unknown" and entry.get("modification_allowed") is False:
+        missing.append("该字体禁止修改或子集化，但未明确是否修改字体（modifications=unknown），无法完成清权")
 
     region_gap = _check_string_list_scope(
         usage.regions,
@@ -440,7 +470,7 @@ class FontInspectionDetector(Detector):
                 "catalog_version": self.catalog.catalog_version,
                 "local_index_fingerprint": self.local_index.fingerprint(),
             },
-            rules_version="font-rules-2026-12-v10",
+            rules_version="font-rules-2026-12-v13",
         )
 
     def check_available(self) -> AvailabilityResult:
@@ -541,10 +571,23 @@ class FontInspectionDetector(Detector):
             lic_desc = summary.get("license_description")
             lic_url = summary.get("license_info_url")
             copyright_text = summary.get("copyright")
-            combined_text = " ".join(
+            text_parts = [
                 str(summary.get(k, ""))
                 for k in ("license_description", "copyright", "version", "full_name")
-            )
+            ]
+            for face_info in parsed.get("collection_faces") or []:
+                f_sum = face_info.get("summary") or {}
+                for k in ("license_description", "copyright", "version", "full_name"):
+                    fv = str(f_sum.get(k, "")).strip()
+                    if fv:
+                        text_parts.append(fv)
+                f_lic = f_sum.get("license_description")
+                if isinstance(f_lic, str) and f_lic.strip():
+                    if not lic_desc:
+                        lic_desc = f_lic.strip()
+                    elif classify_license_expression(f_lic) == "non_commercial" and classify_license_expression(lic_desc) != "non_commercial":
+                        lic_desc = f"{lic_desc} AND {f_lic.strip()}"
+            combined_text = " ".join(text_parts)
             has_demo_or_personal = bool(DEMO_OR_PERSONAL_RE.search(combined_text))
             has_subset_hint = bool(SUBSET_HINT_RE.search(combined_text))
             catalog_match = self.catalog.match_metadata(summary)

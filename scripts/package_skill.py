@@ -226,7 +226,33 @@ def _verify_blank_audio_recognition_template(template_path: Path) -> None:
     )
 
 
-def build_package() -> Path:
+def _expected_package_map() -> dict[str, Path]:
+    refs_src = ROOT / "skills" / "rights-precheck" / "references"
+    mapping: dict[str, Path] = {
+        "SKILL.md": ROOT / "skills" / "rights-precheck" / "SKILL.md",
+        "pyproject.toml": ROOT / "pyproject.toml",
+        "scripts/rights_precheck.py": ROOT / "scripts" / "rights_precheck.py",
+    }
+    for optional_root_doc in ("LICENSE", "THIRD_PARTY_NOTICES.md"):
+        doc_path = ROOT / optional_root_doc
+        if doc_path.is_file():
+            mapping[optional_root_doc] = doc_path
+    for rel_name in SHIPPED_REFERENCES:
+        mapping[f"references/{rel_name}"] = refs_src / rel_name
+    src_root = ROOT / "src"
+    for item in sorted(src_root.rglob("*")):
+        if not item.is_file():
+            continue
+        if any(part == "__pycache__" or part.endswith(".egg-info") for part in item.parts):
+            continue
+        if item.suffix == ".pyc":
+            continue
+        rel = item.relative_to(ROOT).as_posix()
+        mapping[rel] = item
+    return mapping
+
+
+def _validate_shipped_templates() -> None:
     refs_src = ROOT / "skills" / "rights-precheck" / "references"
     for rel_name in SHIPPED_REFERENCES:
         src_file = refs_src / rel_name
@@ -235,42 +261,77 @@ def build_package() -> Path:
     _verify_blank_search_template(refs_src / "search-providers.template.json")
     _verify_blank_audio_recognition_template(refs_src / "audio-recognition-providers.template.json")
 
-    if DESTINATION.exists():
-        shutil.rmtree(DESTINATION)
-    DESTINATION.mkdir(parents=True)
+
+def check_package(target: Path = DESTINATION) -> list[str]:
+    """Compare packaged target against source tree; returns list of drift descriptions (empty == synced)."""
+    _validate_shipped_templates()
+    expected = _expected_package_map()
+    if not target.is_dir():
+        return [f"missing package directory: {target}"]
+    drifts: list[str] = []
+    actual_files: set[str] = set()
+    for f in sorted(target.rglob("*")):
+        if not f.is_file():
+            continue
+        if any(part == "__pycache__" or part.endswith(".egg-info") for part in f.parts) or f.suffix == ".pyc":
+            continue
+        actual_files.add(f.relative_to(target).as_posix())
+    for rel, src_path in sorted(expected.items()):
+        dst_path = target / rel
+        if not dst_path.is_file():
+            drifts.append(f"missing: {rel}")
+        elif src_path.read_bytes() != dst_path.read_bytes():
+            drifts.append(f"stale: {rel}")
+    for extra in sorted(actual_files - set(expected)):
+        drifts.append(f"extra: {extra}")
+    return drifts
+
+
+def build_package(target: Path = DESTINATION) -> Path:
+    _validate_shipped_templates()
+    expected = _expected_package_map()
+
+    if target.exists():
+        shutil.rmtree(target)
+    target.mkdir(parents=True)
 
     try:
-        shutil.copy2(
-            ROOT / "skills" / "rights-precheck" / "SKILL.md",
-            DESTINATION / "SKILL.md",
-        )
-        refs_dst = DESTINATION / "references"
-        refs_dst.mkdir()
-        for rel_name in SHIPPED_REFERENCES:
-            shutil.copy2(refs_src / rel_name, refs_dst / rel_name)
-
-        shutil.copy2(ROOT / "pyproject.toml", DESTINATION / "pyproject.toml")
-        (DESTINATION / "scripts").mkdir()
-        shutil.copy2(
-            ROOT / "scripts" / "rights_precheck.py",
-            DESTINATION / "scripts" / "rights_precheck.py",
-        )
-        shutil.copytree(
-            ROOT / "src",
-            DESTINATION / "src",
-            ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.egg-info"),
-        )
+        for rel, src_path in sorted(expected.items()):
+            dst_path = target / rel
+            dst_path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src_path, dst_path)
     except Exception:
-        if DESTINATION.exists():
-            shutil.rmtree(DESTINATION)
+        if target.exists():
+            shutil.rmtree(target)
         raise
-    return DESTINATION
+    return target
 
 
 if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Package or verify dist/rights-precheck skill bundle.")
+    parser.add_argument("--check", action="store_true", help="Verify target matches source without modifying files.")
+    parser.add_argument("--target", type=Path, default=DESTINATION, help="Output package directory (default: dist/rights-precheck).")
+    parser.add_argument("--install-dir", type=Path, help="Optional secondary directory to sync the built bundle into.")
+    cli_args = parser.parse_args()
     try:
-        out = build_package()
+        if cli_args.check:
+            diffs = check_package(cli_args.target)
+            if diffs:
+                print("package_drift_detected:", file=sys.stderr)
+                for d in diffs:
+                    print(f"  - {d}", file=sys.stderr)
+                raise SystemExit(1)
+            print(f"OK: {cli_args.target} is in sync with source")
+            raise SystemExit(0)
+        out = build_package(cli_args.target)
+        print(out)
+        if cli_args.install_dir:
+            synced = build_package(cli_args.install_dir)
+            print(f"synced: {synced}")
+    except SystemExit:
+        raise
     except Exception as exc:
         print(f"package_skill_error: {exc}", file=sys.stderr)
         raise SystemExit(1)
-    print(out)

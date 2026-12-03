@@ -211,6 +211,12 @@ def _align_fragments(source_text: str, candidate_text: str) -> tuple[list[dict[s
     return matches[:8], round(best_score, 2), "builtin-difflib", __version__
 
 
+_TRACKING_QUERY_PARAMS = frozenset({
+    "fbclid", "gclid", "yclid", "msclkid", "mc_cid", "mc_eid",
+    "spm", "from", "ref", "si", "share_id", "vd_source", "_hsenc", "_hsmi",
+})
+
+
 def _normalize_url_for_citation(url: str) -> str:
     try:
         parsed = urllib_parse.urlsplit(url.strip())
@@ -218,7 +224,14 @@ def _normalize_url_for_citation(url: str) -> str:
         return ""
     host = parsed.netloc.lower()
     path = parsed.path.rstrip("/")
-    return f"{host}{path}"
+    kept_query = [
+        (k, v)
+        for k, v in urllib_parse.parse_qsl(parsed.query, keep_blank_values=False)
+        if not (k.lower().startswith("utm_") or k.lower() in _TRACKING_QUERY_PARAMS)
+    ]
+    kept_query.sort()
+    query_str = urllib_parse.urlencode(kept_query)
+    return f"{host}{path}?{query_str}" if query_str else f"{host}{path}"
 
 
 def _safe_searxng_origin(url: str) -> str:

@@ -10,7 +10,7 @@ PERMISSIVE_RE = re.compile(
     r"^(?:"
     r"mit(?:-0)?|apache-2\.0|apache\s+2\.0|bsd-[023]-clause(?:-clear)?|0bsd|"
     r"isc|unlicense|cc0-1\.0|zlib|bsl-1\.0|wtfpl|artistic-2\.0|psf-2\.0|python-2\.0|"
-    r"curl|ofl-1\.1(?:-no-rfn|-rfn)?|cc-by-(?:3\.0|4\.0)|public-domain"
+    r"curl|ofl-1\.1(?:-no-rfn|-rfn)?|cc-by-(?:3\.0|4\.0)|(?:licenseref-scancode-)?public-domain"
     r")$",
     re.IGNORECASE,
 )
@@ -23,14 +23,52 @@ STRONG_COPYLEFT_RE = re.compile(
     re.IGNORECASE,
 )
 SOURCE_AVAILABLE_RE = re.compile(
-    r"(?:busl-1\.1|sspl-1\.0|elastic-2\.0|"
+    r"(?:busl-1\.1|bsl-1\.1|sspl-1\.0|elastic-2\.0|sul-1\.0|"
+    r"(?:licenseref-(?:scancode-)?)?sustainable-use(?:-license)?(?:-\d+(?:\.\d+)*)?|"
+    r"(?:licenseref-(?:scancode-)?)?faircode|"
     r"fsl-1\.1(?:-(?:alv2|apache-2\.0|mit))?|"
     r"(?:licenseref-scancode-)?rsal(?:v?2)?|"
-    r"(?:licenseref-)?commons-clause|"
+    r"(?:licenseref-scancode-)?tsl(?:-\d+)?|"
+    r"(?:licenseref-)?timescale(?:-license)?|"
+    r"(?:licenseref-scancode-)?cockroachdb(?:-[0-9-]+)?|"
+    r"(?:licenseref-)?cockroachdb(?:-software-license)?|"
+    r"(?:licenseref-(?:scancode-)?)?commons-clause|"
     r"polyform-(?:noncommercial|strict)-\d+(?:\.\d+)+)",
     re.IGNORECASE,
 )
+_KNOWN_PERMISSIVE_OR_LINKING_EXCEPTIONS = frozenset({
+    "classpath-exception-2.0",
+    "gcc-exception-3.1",
+    "autoconf-exception-2.0",
+    "autoconf-exception-3.0",
+    "bison-exception-2.2",
+    "font-exception-2.0",
+    "libtool-exception",
+    "llvm-exception",
+    "openssl-exception",
+    "openjdk-assembly-exception-1.0",
+    "licenseref-scancode-oracle-openjdk-exception-2.0",
+    "swift-exception",
+    "universal-foss-exception-1.0",
+    "wxwindows-exception-3.1",
+    "qt-gpl-exception-1.0",
+    "qt-lgpl-exception-1.1",
+    "fltk-exception",
+    "mif-exception",
+    "freertos-exception-2.0",
+    "openvpn-openssl-exception",
+    "u-boot-exception-2.0",
+    "linux-syscall-note",
+    "gnu-javamail-exception",
+    "ecos-exception-2.0",
+})
+_RESTRICTIVE_SOURCE_AVAILABLE_EXCEPTIONS = frozenset({
+    "commons-clause",
+    "licenseref-commons-clause",
+    "licenseref-scancode-commons-clause",
+})
 CC_SHARE_ALIKE_RE = re.compile(r"cc-by(?:-nc)?-sa(?:-\d+\.\d+)?", re.IGNORECASE)
+CC_NO_DERIVATIVES_RE = re.compile(r"cc-by(?:-nc)?-nd(?:-\d+\.\d+)?", re.IGNORECASE)
 
 NON_COMMERCIAL_PATTERN = re.compile(
     r"(cc-by-nc|by-nc|non-?commercial|personal[-_\s]+use[-_\s]+only|academic[-_\s]+only)",
@@ -105,6 +143,7 @@ _AND_SEVERITY = {
     "other": 50,
     "source_available": 45,
     "strong_copyleft": 40,
+    "no_derivatives": 35,
     "weak_copyleft": 30,
     "share_alike": 29,
     "dual_or_choice": 25,
@@ -148,6 +187,8 @@ def _classify_atom(atom: str) -> str:
         return "weak_copyleft"
     if CC_SHARE_ALIKE_RE.fullmatch(cleaned):
         return "share_alike"
+    if CC_NO_DERIVATIVES_RE.fullmatch(cleaned):
+        return "no_derivatives"
     if PERMISSIVE_RE.fullmatch(cleaned):
         return "permissive"
     return "other"
@@ -155,9 +196,13 @@ def _classify_atom(atom: str) -> str:
 
 def _obligations_for_atom(atom: str, category: str) -> frozenset[str]:
     _, mapped = _normalize_url_atom(atom)
-    share_alike = frozenset({"share_alike_required", "retain_copyright_and_license"}) if CC_SHARE_ALIKE_RE.fullmatch(mapped or atom.strip()) else frozenset()
+    effective = mapped or atom.strip()
+    share_alike = frozenset({"share_alike_required", "retain_copyright_and_license"}) if CC_SHARE_ALIKE_RE.fullmatch(effective) else frozenset()
+    no_deriv = frozenset({"no_derivatives_restriction", "retain_copyright_and_license"}) if CC_NO_DERIVATIVES_RE.fullmatch(effective) else frozenset()
     if category == "non_commercial":
-        return frozenset({"non_commercial_restriction"}) | share_alike
+        return frozenset({"non_commercial_restriction"}) | share_alike | no_deriv
+    if category == "no_derivatives":
+        return no_deriv
     if category == "share_alike":
         return share_alike
     if category == "source_available":
@@ -176,7 +221,7 @@ def _obligations_for_atom(atom: str, category: str) -> frozenset[str]:
         return frozenset({"weak_copyleft_modification_disclosure", "retain_copyright_and_license"})
     if category == "permissive":
         low = atom.strip().lower()
-        if low in {"public-domain", "unlicense", "cc0-1.0"}:
+        if low in {"public-domain", "licenseref-scancode-public-domain", "unlicense", "cc0-1.0"}:
             return frozenset()
         obs = {"retain_copyright_and_license"}
         if "apache-2.0" in low or "apache 2.0" in low:
@@ -253,14 +298,27 @@ def _eval_ast_full(node: Any) -> _ExprAnalysis:
         atom = node[1]
         cat = _classify_atom(atom)
         obligations = _obligations_for_atom(atom, cat)
-        if kind == "WITH" and node[2].lower() in {"commons-clause", "licenseref-commons-clause"}:
-            cat = "source_available"
-            obligations |= _obligations_for_atom(node[2], cat)
+        has_unknown = cat in {"unknown", "other", "missing"}
+        cats_seen = {cat}
+        if kind == "WITH":
+            exc_raw = str(node[2]).strip()
+            exc_low = exc_raw.lower()
+            if exc_low in _RESTRICTIVE_SOURCE_AVAILABLE_EXCEPTIONS:
+                cat = "source_available"
+                cats_seen.add(cat)
+                obligations |= _obligations_for_atom(exc_raw, cat)
+            elif exc_low in _KNOWN_PERMISSIVE_OR_LINKING_EXCEPTIONS:
+                obligations |= {"linking_or_special_exception_present"}
+            else:
+                has_unknown = True
+                cats_seen.add("unknown")
+                obligations |= {"unknown_license_exception"}
+                cat = max((cat, "unknown"), key=lambda c: _AND_SEVERITY.get(c, 50))
         return _ExprAnalysis(
             category=cat,
             obligations=obligations,
-            categories_seen=frozenset({cat}),
-            has_unknown=cat in {"unknown", "other", "missing"},
+            categories_seen=frozenset(cats_seen),
+            has_unknown=has_unknown,
             has_or=False,
         )
     if kind == "AND":
@@ -392,8 +450,16 @@ def _extract_expr_atoms(expression: str | None) -> tuple[set[str], bool]:
     def _walk(node: Any) -> None:
         nonlocal has_or
         kind = node[0]
-        if kind in {"ATOM", "WITH"}:
+        if kind == "ATOM":
             atoms.add(str(node[1]).strip().lower())
+            return
+        if kind == "WITH":
+            base_low = str(node[1]).strip().lower()
+            exc_low = str(node[2]).strip().lower()
+            if exc_low in _KNOWN_PERMISSIVE_OR_LINKING_EXCEPTIONS:
+                atoms.add(base_low)
+            else:
+                atoms.add(f"{base_low} with {exc_low}")
             return
         if kind == "OR":
             has_or = True
@@ -766,8 +832,12 @@ def evaluate_license_finding(
         return "needs_information", risk, sorted(conditions_set), missing_evidence, recommendations
 
     if category in {"missing", "unknown"}:
-        missing_evidence.append("未识别到明确的标准化许可证标识")
-        recommendations.append("补充明确的 SPDX 许可证标识与完整 LICENSE 文件，并人工核实来源")
+        if "unknown_license_exception" in conditions_set:
+            missing_evidence.append("许可证表达式包含未识别的 WITH 例外条款，无法自动核验附加限制或豁免范围")
+            recommendations.append("人工核查 WITH 例外条款全文，确认不存在类似 Commons Clause 等商业限制")
+        else:
+            missing_evidence.append("未识别到明确的标准化许可证标识")
+            recommendations.append("补充明确的 SPDX 许可证标识与完整 LICENSE 文件，并人工核实来源")
         return "needs_information", "medium", sorted(conditions_set), missing_evidence, recommendations
 
     if raw_score is not None and raw_score < 90.0:
@@ -783,6 +853,11 @@ def evaluate_license_finding(
         if usage.distribution == "unknown":
             missing_evidence.append("未明确分发方式（内部/公开/对外分发），无法核验 Copyleft 触发条件")
         return "candidate_match", "medium", sorted(conditions_set), missing_evidence, recommendations
+
+    if category == "no_derivatives":
+        conditions_set.update({"no_derivatives_restriction", "retain_copyright_and_license"})
+        recommendations.append("禁止演绎（CC NoDerivatives）：仅允许原样分发并保留署名，禁止公开传播改编、剪辑或派生版本")
+        return "candidate_match", "low", sorted(conditions_set), missing_evidence, recommendations
 
     if category == "share_alike":
         risk = "medium" if usage.modifications == "yes" else "low"
@@ -806,7 +881,7 @@ def evaluate_license_finding(
 
     if category == "permissive":
         low_expr = (expression or "").strip().lower()
-        is_pd_like = low_expr in {"public-domain", "unlicense", "cc0-1.0"}
+        is_pd_like = low_expr in {"public-domain", "licenseref-scancode-public-domain", "unlicense", "cc0-1.0"}
         if not is_pd_like:
             conditions_set.add("retain_copyright_and_license")
         if expression and ("apache-2.0" in low_expr or "apache 2.0" in low_expr):

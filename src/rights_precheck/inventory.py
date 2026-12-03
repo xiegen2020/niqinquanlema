@@ -15,7 +15,7 @@ DEFAULT_EXCLUDED_DIRS = frozenset({".git", ".hg", ".svn", "__pycache__"})
 CODE_EXTENSIONS = {
     ".bat", ".c", ".cc", ".cfg", ".cjs", ".cmake", ".cpp", ".cs", ".css",
     ".cts", ".dart", ".ets", ".go", ".gradle", ".graphql", ".h", ".hpp",
-    ".ini", ".java", ".js", ".json", ".json5", ".jsx", ".kt", ".less",
+    ".ini", ".java", ".js", ".json", ".json5", ".jsx", ".kt", ".kts", ".less",
     ".license", ".lock", ".lua", ".m", ".mjs", ".mm", ".mts", ".php", ".pl",
     ".pm", ".proto", ".ps1", ".py", ".r", ".rb", ".rs", ".sass", ".scala",
     ".scss", ".sh", ".sql", ".svelte", ".swift", ".toml", ".ts", ".tsx",
@@ -42,12 +42,13 @@ VIDEO_EXTENSIONS = {
     ".webm", ".wmv",
 }
 LICENSE_FILENAMES = {
-    "authors", "copying", "copying.lesser", "copying.md", "copying.txt",
+    "authors", "bsdl", "copying", "copying.lesser", "copying.md", "copying.txt",
     "license", "license.md", "license.rst", "license.txt",
     "notice", "notice.md", "notice.txt", "patents", "reuse.toml",
     "unlicense", "unlicense.md", "unlicense.txt",
 }
 SPECIAL_CODE_FILENAMES = {
+    "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts",
     "cmakelists.txt", "dockerfile", "gemfile", "justfile", "makefile",
     "procfile", "go.mod", "go.sum", "go.work", "cargo.toml", "cargo.lock",
     "podfile", "podfile.lock", "pipfile", "pipfile.lock", "composer.json",
@@ -96,13 +97,26 @@ class InventoryResult:
     warnings: list[dict[str, Any]] = field(default_factory=list)
 
 
+_NON_LICENSE_BINARY_EXTENSIONS = (
+    IMAGE_EXTENSIONS
+    | AUDIO_EXTENSIONS
+    | VIDEO_EXTENSIONS
+    | FONT_EXTENSIONS
+    | DOCUMENT_EXTENSIONS
+    | {".zip", ".tar", ".gz", ".bz2", ".xz", ".7z", ".rar", ".exe", ".dll", ".so", ".dylib", ".bin", ".pyc", ".class", ".o"}
+)
+
+
 def is_license_artifact(path: Path) -> bool:
     lower_name = path.name.lower()
+    ext = path.suffix.lower()
+    if ext in _NON_LICENSE_BINARY_EXTENSIONS:
+        return False
     return (
         lower_name in LICENSE_FILENAMES
-        or path.suffix.lower() == ".license"
-        or lower_name.startswith(("license-", "license_", "copying.", "copying-", "notice.", "unlicense-", "unlicense_"))
-        or (path.parent.name.lower() == "licenses" and path.suffix.lower() in {".txt", ".md"})
+        or ext == ".license"
+        or lower_name.startswith(("license-", "license_", "license.", "copying.", "copying-", "notice.", "unlicense-", "unlicense_"))
+        or (path.parent.name.lower() == "licenses" and ext in {".txt", ".md"})
     )
 
 
@@ -248,15 +262,52 @@ def _read_item(path: Path, relative: str, *, source_url: str | None = None) -> I
     return InventoryItem(asset=asset, absolute_path=path)
 
 
+def resolve_git_changed_paths(repo_root: Path, git_ref: str | None = None) -> set[str]:
+    """Return POSIX paths relative to repo_root changed vs git_ref (or working tree changes if git_ref is None)."""
+    import subprocess
+
+    root = repo_root.resolve()
+    changed: set[str] = set()
+    cmds: list[list[str]] = []
+    if git_ref:
+        cmds.append(["git", "-C", str(root), "diff", "--name-only", "--diff-filter=ACMR", git_ref])
+    else:
+        cmds.append(["git", "-C", str(root), "diff", "--name-only", "--diff-filter=ACMR", "HEAD"])
+    cmds.append(["git", "-C", str(root), "diff", "--cached", "--name-only", "--diff-filter=ACMR"])
+    cmds.append(["git", "-C", str(root), "ls-files", "--others", "--exclude-standard"])
+
+    any_ok = False
+    last_err = ""
+    for cmd in cmds:
+        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        if proc.returncode == 0:
+            any_ok = True
+            for line in proc.stdout.splitlines():
+                cleaned = line.strip().strip('"').replace("\\", "/")
+                if cleaned:
+                    changed.add(cleaned)
+        else:
+            last_err = (proc.stderr or proc.stdout).strip()[:200]
+    if not any_ok:
+        raise ValueError(f"git incremental scan failed in {root}: {last_err or 'not a git repository'}")
+    return changed
+
+
 def scan_inventory(
     input_path: Path,
     output_root: Path,
     *,
     excluded_dirs: frozenset[str] = DEFAULT_EXCLUDED_DIRS,
     source_url: str | None = None,
+    include_paths: set[str] | None = None,
 ) -> InventoryResult:
     result = InventoryResult()
     output_root = output_root.resolve()
+    normalized_include = (
+        {p.strip().replace("\\", "/").lstrip("./") for p in include_paths}
+        if include_paths is not None
+        else None
+    )
 
     if is_symlink_or_reparse(input_path):
         result.warnings.append(_warning("symlink_skipped", "Symbolic link or reparse point was not followed", input_path))
@@ -322,8 +373,24 @@ def scan_inventory(
             if _is_within(resolved_cand, output_root):
                 continue
             relative = candidate.relative_to(input_path).as_posix()
+            is_context_only = False
+            if normalized_include is not None:
+                is_root_context_file = (
+                    "/" not in relative
+                    and (
+                        is_license_artifact(candidate)
+                        or name.lower() in {"package.json", "pyproject.toml", "cargo.toml", "go.mod", "composer.json", "reuse.toml"}
+                    )
+                )
+                if relative not in normalized_include:
+                    if not is_root_context_file:
+                        continue
+                    is_context_only = True
             try:
-                result.items.append(_read_item(candidate, relative))
+                inv_item = _read_item(candidate, relative)
+                if is_context_only:
+                    inv_item.asset.metadata["changed_only_context_only"] = True
+                result.items.append(inv_item)
             except PermissionError as exc:
                 result.errors.append(ErrorRecord("permission_denied", str(exc), relative))
             except OSError as exc:

@@ -37,10 +37,9 @@
 
 ### 完整依赖版本
 
-- [ ] 引入 ORT Analyzer／Downloader 解析直接与传递依赖并获取源码。
-- [ ] 用 ORT Scanner 编排 ScanCode，用 Evaluator 执行版本化政策。
-- [ ] 配置允许、禁止、需复核的许可证和项目例外。
-- [ ] 按需生成 SPDX／CycloneDX 与 attribution／notice 文档。
+- [x] 支持纯离线锁文件传递依赖解析（`package-lock.json` / `pnpm-lock.yaml` / `Cargo.lock` / `go.sum` / `uv.lock` / `poetry.lock` / `composer.lock` 及本地 `node_modules`/`vendor`/`.venv`）；重型跨生态源码拉取仍可按需对接 ORT。
+- [x] 配置允许、禁止、需复核的许可证、项目例外（`--policy`）与 SHA-256 防篡改人工豁免闭环（`--waivers` / `waiver apply` / `--fail-on`）。
+- [x] 按需生成 SPDX 2.3、CycloneDX 1.5、`THIRD-PARTY-NOTICES.md` 与 SARIF 2.1.0（`--export-all`）。
 - [ ] 容器场景再评估 Syft，安全扫描场景再评估 Trivy，不默认叠加。
 
 ### 验收

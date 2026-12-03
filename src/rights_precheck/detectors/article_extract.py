@@ -22,7 +22,18 @@ from ..inventory import guess_mime, is_safe_child_path, kind_for, sha256_file
 from ..models import ComponentRecord, UsageContext, make_asset_id
 from .base import AvailabilityResult, Detector, RunContext, WorkspaceDetectorResult
 from .cli_tool import find_executable, run_cli
-from .policy import classify_license_expression, expressions_compatible_for_conflict, normalize_license_fields
+from .office_pdf_extract import (
+    classify_document_fonts,
+    extract_pdf_document,
+    extract_pptx_document,
+    extract_xlsx_document,
+)
+from .policy import (
+    classify_license_expression,
+    evaluate_expression_usage_restrictions,
+    expressions_compatible_for_conflict,
+    normalize_license_fields,
+)
 
 if TYPE_CHECKING:
     from ..inventory import InventoryItem
@@ -46,11 +57,59 @@ def _read_zip_member_bounded(archive: zipfile.ZipFile, member: str, limit: int) 
     return data
 
 CC_OR_LICENSE_INLINE_RE = re.compile(
-    r"\b(CC[- ]BY(?:[- ]NC)?(?:[- ]SA|[- ]ND)?(?:[- ]\d\.\d)?|CC0[- ]1\.0|"
+    r"(?:\b(CC[- ]BY(?:[- ]NC)?(?:[- ]SA|[- ]ND)?(?:[- ]\d\.\d)?|CC0[- ]1\.0|"
     r"MIT|Apache[- ]2\.0|GPL[- ]\d\.\d(?:-(?:only|or-later))?|AGPL[- ]\d\.\d|"
-    r"BSD-[23]-Clause|All Rights Reserved|禁止商业转载|非商业性使用)\b",
+    r"BSD-[23]-Clause|All Rights Reserved|Do Not Redistribute)\b|"
+    r"(禁止商业转载|非商业性使用|未经授权禁止商用))",
     re.IGNORECASE,
 )
+_INLINE_EMAIL_RE = re.compile(r"\b[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}\b")
+_INLINE_URL_HOST_RE = re.compile(r"https?://[^\s/]+", re.IGNORECASE)
+_MIT_LICENSE_CONTEXT_RE = re.compile(
+    r"\b(?:licen[cs]e[ds]?|under\s+(?:the\s+)?mit|spdx|mit\s+licen[cs]e)\b|许可|协议",
+    re.IGNORECASE,
+)
+_COPYRIGHT_ASSERTION_CONTEXT_RE = re.compile(
+    r"(?:copyright|©|\(c\)|版权所有|著作权归)",
+    re.IGNORECASE,
+)
+
+
+def _find_inline_license_expressions(text: str) -> list[str]:
+    """Scan inline article/footer/PDF text for license notices (handling PDF soft-line wraps) while ignoring email/host substrings and encyclopedic prose mentions."""
+    found: list[str] = []
+    seen: set[str] = set()
+    # Split on blank lines so cross-line PDF soft-wraps (e.g. "All rights\nreserved.", "CC-BY-\nNC-4.0") unwrap cleanly
+    for raw_para in re.split(r"\r?\n[ \t]*\r?\n+", text):
+        if not raw_para.strip():
+            continue
+        # Rejoin hyphenated wrapped tokens (e.g. "CC-BY-\nNC-4.0") then collapse single soft-wrap newlines to spaces
+        unwrapped = re.sub(r"-\s*\r?\n[ \t]*", "-", raw_para)
+        unwrapped = re.sub(r"[ \t]*\r?\n[ \t]*", " ", unwrapped)
+        sanitized = _INLINE_EMAIL_RE.sub(" ", unwrapped)
+        sanitized = _INLINE_URL_HOST_RE.sub(" ", sanitized)
+        for match in CC_OR_LICENSE_INLINE_RE.finditer(sanitized):
+            raw_tok = match.group(1) or match.group(2)
+            if not raw_tok:
+                continue
+            tok_low = raw_tok.lower()
+            local_ctx = sanitized[max(0, match.start() - 100) : min(len(sanitized), match.end() + 100)]
+            if tok_low == "mit" and not _MIT_LICENSE_CONTEXT_RE.search(local_ctx):
+                continue
+            if tok_low == "all rights reserved":
+                before = sanitized[: match.start()].rstrip()
+                after = sanitized[match.end() :].lstrip()
+                is_conceptual_mention = (
+                    before.endswith(("(", "（", '"', "'", "“", "「", "『", "`"))
+                    and after.startswith((")", "）", '"', "'", "”", "」", "』", "`"))
+                )
+                if is_conceptual_mention and not _COPYRIGHT_ASSERTION_CONTEXT_RE.search(local_ctx):
+                    continue
+            expr = _normalize_license_label(raw_tok)
+            if expr.lower() not in seen:
+                seen.add(expr.lower())
+                found.append(expr)
+    return found
 REPOST_HINT_RE = re.compile(
     r"(转载自|原文链接|原文地址|本文转自|摘自|来源[:：]|reposted from|originally published at|source[:：])",
     re.IGNORECASE,
@@ -82,9 +141,20 @@ class ExtractedArticle:
     links: list[dict[str, str]] = field(default_factory=list)
     blockquotes: list[dict[str, Any]] = field(default_factory=list)
     embedded_media: list[dict[str, Any]] = field(default_factory=list)
+    referenced_fonts: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     failed: bool = False
     failure_reason: str | None = None
+
+
+_JSONLD_MEDIA_TYPES = frozenset({
+    "imageobject", "videoobject", "audioobject", "photograph",
+    "mediaobject", "musicrecording", "visualartwork",
+})
+_JSONLD_PAGE_TYPES = frozenset({
+    "article", "newsarticle", "blogposting", "webpage",
+    "techarticle", "scholarlyarticle", "report", "book", "creativework",
+})
 
 
 def _normalize_license_label(raw: str) -> str:
@@ -92,6 +162,8 @@ def _normalize_license_label(raw: str) -> str:
     lowered = cleaned.lower()
     if "禁止商业转载" in cleaned or "非商业性使用" in cleaned:
         return "NonCommercial"
+    if "developer.mozilla.org" in lowered and "attrib_copyright_license" in lowered:
+        return "CC-BY-SA-2.5"
     if "creativecommons.org/licenses/" in lowered:
         match = re.search(r"licenses/([a-z-]+)/(\d\.\d)", lowered)
         if match:
@@ -100,6 +172,10 @@ def _normalize_license_label(raw: str) -> str:
         return "CC0-1.0"
     if lowered.startswith("cc "):
         return cleaned.replace(" ", "-").upper()
+    if lowered == "do not redistribute":
+        return "All Rights Reserved"
+    if cleaned == "未经授权禁止商用":
+        return "NonCommercial"
     return cleaned
 
 
@@ -111,6 +187,18 @@ def _add_unique(target: list[str], value: str | None) -> None:
         target.append(cleaned)
 
 
+def _jsonld_type_tokens(node: dict[str, Any]) -> set[str]:
+    raw_type = node.get("@type")
+    entries = raw_type if isinstance(raw_type, list) else ([raw_type] if isinstance(raw_type, str) else [])
+    tokens: set[str] = set()
+    for entry in entries:
+        if isinstance(entry, str) and entry.strip():
+            tok = entry.strip().rsplit("/", 1)[-1].rsplit("#", 1)[-1].rsplit(":", 1)[-1].lower()
+            if tok:
+                tokens.add(tok)
+    return tokens
+
+
 def _walk_json_ld(node: Any, out: dict[str, Any]) -> None:
     if isinstance(node, list):
         for item in node:
@@ -120,6 +208,35 @@ def _walk_json_ld(node: Any, out: dict[str, Any]) -> None:
         return
     if "@graph" in node:
         _walk_json_ld(node["@graph"], out)
+    node_types = _jsonld_type_tokens(node)
+    is_media_only = bool(node_types and (node_types & _JSONLD_MEDIA_TYPES) and not (node_types & _JSONLD_PAGE_TYPES))
+
+    if is_media_only:
+        lic = node.get("license")
+        lic_entries = lic if isinstance(lic, list) else [lic]
+        media_kind = (
+            "video" if "videoobject" in node_types
+            else ("audio" if ("audioobject" in node_types or "musicrecording" in node_types) else "image")
+        )
+        media_src = str(node.get("contentUrl") or node.get("url") or "").strip()
+        for entry in lic_entries:
+            val: str | None = None
+            if isinstance(entry, str) and entry.strip():
+                val = entry.strip()
+            elif isinstance(entry, dict):
+                raw_v = entry.get("url") or entry.get("name")
+                if isinstance(raw_v, str) and raw_v.strip():
+                    val = raw_v.strip()
+            if val:
+                out.setdefault("media_licenses", []).append({
+                    "kind": media_kind,
+                    "src": media_src,
+                    "expression": _normalize_license_label(val),
+                    "url": val if val.startswith("http") else None,
+                    "scope": "json-ld-media",
+                })
+        return
+
     if not out.get("title"):
         for key in ("headline", "name"):
             if isinstance(node.get(key), str) and node[key].strip():
@@ -156,6 +273,10 @@ def _walk_json_ld(node: Any, out: dict[str, Any]) -> None:
         for entry in entries:
             if isinstance(entry, str) and entry.strip():
                 _add_unique(out["same_as"], entry)
+    for nested_key in ("image", "audio", "video", "associatedMedia", "thumbnail", "primaryImageOfPage"):
+        nested_val = node.get(nested_key)
+        if isinstance(nested_val, (dict, list)):
+            _walk_json_ld(nested_val, out)
 
 
 class _HtmlDomInspector(HTMLParser):
@@ -166,6 +287,10 @@ class _HtmlDomInspector(HTMLParser):
         r"navbox|catlinks|printfooter|site-footer|page-footer|mdn-footer|breadcrumb|toc|sidebar)\b",
         re.IGNORECASE,
     )
+    FOOTER_ATTR_RE = re.compile(
+        r"\b(?:mw-footer|site-footer|page-footer|mdn-footer|printfooter|footer)\b",
+        re.IGNORECASE,
+    )
     BLOCK_TAGS = {"p", "div", "article", "section", "h1", "h2", "h3", "h4", "h5", "h6", "li", "br", "blockquote", "figcaption"}
 
     def __init__(self, base_url: str | None = None) -> None:
@@ -174,8 +299,10 @@ class _HtmlDomInspector(HTMLParser):
         self.title_parts: list[str] = []
         self.text_chunks: list[str] = []
         self.all_text_chunks: list[str] = []
+        self.footer_text_chunks: list[str] = []
         self.authors: list[str] = []
         self.licenses: list[dict[str, Any]] = []
+        self.media_licenses: list[dict[str, Any]] = []
         self.canonical_url: str | None = None
         self.same_as: list[str] = []
         self.links: list[dict[str, str]] = []
@@ -185,6 +312,7 @@ class _HtmlDomInspector(HTMLParser):
         self._skip_depth = 0
         self._tag_depths: dict[str, int] = {}
         self._chrome_stack: list[tuple[str, int]] = []
+        self._footer_stack: list[tuple[str, int]] = []
         self._in_title = False
         self._in_json_ld = False
         self._json_ld_buf: list[str] = []
@@ -196,7 +324,6 @@ class _HtmlDomInspector(HTMLParser):
         self._paragraph_link: str | None = None
         self._previous_paragraph_citation: str | None = None
         self._sup_text: list[str] | None = None
-        self._footer_depth = 0
         self._in_figcaption = False
         self._figcaption_buf: list[str] = []
         self._figure_media_start: int | None = None
@@ -259,17 +386,19 @@ class _HtmlDomInspector(HTMLParser):
         if self._skip_depth:
             return
 
-        if lower == "footer":
-            self._footer_depth += 1
-            self._pending_quote = None
-            self._previous_paragraph_citation = None
+        attr_id_class = f"{attr_map.get('id', '')} {attr_map.get('class', '')}"
+        is_footer_elem = lower == "footer" or (
+            lower in {"div", "section", "aside"} and bool(self.FOOTER_ATTR_RE.search(attr_id_class))
+        )
         if lower in self.CHROME_TAGS or lower in {"div", "section", "ul", "ol"}:
             depth = self._tag_depths.get(lower, 0) + 1
             self._tag_depths[lower] = depth
-            if lower in self.CHROME_TAGS or self.CHROME_ATTR_RE.search(
-                f"{attr_map.get('id', '')} {attr_map.get('class', '')}"
-            ):
+            if lower in self.CHROME_TAGS or self.CHROME_ATTR_RE.search(attr_id_class):
                 self._chrome_stack.append((lower, depth))
+            if is_footer_elem:
+                self._footer_stack.append((lower, depth))
+                self._pending_quote = None
+                self._previous_paragraph_citation = None
         if lower == "p" and self._in_blockquote is None:
             self._paragraph_text = []
             self._paragraph_link = self._paragraph_citation = None
@@ -309,7 +438,7 @@ class _HtmlDomInspector(HTMLParser):
         elif lower == "a":
             href = self._resolve(attr_map.get("href"))
             rel = attr_map.get("rel", "")
-            self._in_a = {"href": href or "", "rel": rel, "text": [], "in_footer": bool(self._footer_depth)}
+            self._in_a = {"href": href or "", "rel": rel, "text": [], "in_footer": bool(self._footer_stack)}
         elif lower == "blockquote":
             self._pending_quote = None
             self._in_blockquote = {
@@ -324,7 +453,7 @@ class _HtmlDomInspector(HTMLParser):
             self._figcaption_buf = []
         elif lower == "img":
             src = self._resolve(attr_map.get("src") or attr_map.get("data-src"))
-            if src and not _is_page_chrome_image(src, attr_map, in_footer=bool(self._footer_depth)):
+            if src and not _is_page_chrome_image(src, attr_map, in_footer=bool(self._footer_stack)):
                 self.media.append({
                     "kind": "image",
                     "src": src,
@@ -357,6 +486,8 @@ class _HtmlDomInspector(HTMLParser):
 
         if lower in self.BLOCK_TAGS and self._skip_depth == 0:
             self.all_text_chunks.append("\n")
+            if self._footer_stack:
+                self.footer_text_chunks.append("\n")
             if not self._chrome_stack:
                 self.text_chunks.append("\n")
 
@@ -369,13 +500,14 @@ class _HtmlDomInspector(HTMLParser):
             if raw_json:
                 try:
                     parsed = json.loads(raw_json)
-                    bag: dict[str, Any] = {"title": None, "authors": [], "licenses": [], "same_as": []}
+                    bag: dict[str, Any] = {"title": None, "authors": [], "licenses": [], "media_licenses": [], "same_as": []}
                     _walk_json_ld(parsed, bag)
                     if bag["title"] and not self.title_parts:
                         self.title_parts.append(bag["title"])
                     for author in bag["authors"]:
                         _add_unique(self.authors, author)
                     self.licenses.extend(bag["licenses"])
+                    self.media_licenses.extend(bag["media_licenses"])
                     for item in bag["same_as"]:
                         _add_unique(self.same_as, item)
                 except json.JSONDecodeError:
@@ -437,8 +569,6 @@ class _HtmlDomInspector(HTMLParser):
                 self._previous_paragraph_citation = self._paragraph_link
             self._paragraph_text = None
             self._pending_quote = None
-        elif lower == "footer":
-            self._footer_depth = max(0, self._footer_depth - 1)
         elif lower == "figcaption" and self._in_figcaption:
             self._in_figcaption = False
             caption = re.sub(r"\s+", " ", "".join(self._figcaption_buf)).strip()
@@ -456,10 +586,16 @@ class _HtmlDomInspector(HTMLParser):
                 entry for entry in self._chrome_stack
                 if not (entry[0] == lower and entry[1] >= cur_depth)
             ]
+            self._footer_stack = [
+                entry for entry in self._footer_stack
+                if not (entry[0] == lower and entry[1] >= cur_depth)
+            ]
             self._tag_depths[lower] = cur_depth - 1
 
         if lower in self.BLOCK_TAGS and self._skip_depth == 0:
             self.all_text_chunks.append("\n")
+            if self._footer_stack:
+                self.footer_text_chunks.append("\n")
             if not self._chrome_stack:
                 self.text_chunks.append("\n")
 
@@ -487,6 +623,8 @@ class _HtmlDomInspector(HTMLParser):
             self._previous_paragraph_citation = None
         if self._in_figcaption:
             self._figcaption_buf.append(data)
+        if self._footer_stack:
+            self.footer_text_chunks.append(data)
         self.all_text_chunks.append(data)
         if not self._chrome_stack and not self._in_title:
             self.text_chunks.append(data)
@@ -569,6 +707,29 @@ def _extract_html(path: Path, source_url: str | None) -> ExtractedArticle:
         embedded_media=list(inspector.media),
     )
 
+    # Attach JSON-LD media-only object licenses to embedded_media without leaking onto page-level article license
+    for ml in inspector.media_licenses:
+        src = str(ml.get("src") or "").strip()
+        attached = False
+        if src:
+            for m in result.embedded_media:
+                if str(m.get("src") or "").strip() == src:
+                    m["license"] = ml["expression"]
+                    if ml.get("url"):
+                        m["license_url"] = ml["url"]
+                    attached = True
+                    break
+        if not attached:
+            result.embedded_media.append({
+                "kind": ml.get("kind") or "image",
+                "src": src,
+                "alt": "",
+                "caption": "",
+                "license": ml["expression"],
+                "license_url": ml.get("url"),
+                "container_path": f"jsonld:media[{len(result.embedded_media)}]",
+            })
+
     # Prefer Trafilatura for main-body extraction if installed
     traf_text, traf_ver = _try_trafilatura(html_text, source_url)
     if traf_text:
@@ -595,6 +756,24 @@ def _extract_html(path: Path, source_url: str | None) -> ExtractedArticle:
                         "expression": _normalize_license_label(content),
                         "url": content if content.startswith("http") else None,
                         "scope": "extruct:dublincore",
+                    })
+
+    # Visible HTML <footer> / footer-classed container license text fallback (strictly scoped to footer, never body prose)
+    if not result.declared_licenses:
+        footer_text = _clean_text("".join(inspector.footer_text_chunks))
+        if footer_text:
+            if PUBLIC_DOMAIN_NOTICE_RE.search(footer_text):
+                result.declared_licenses.append({
+                    "expression": "Public-Domain",
+                    "url": None,
+                    "scope": "html-footer-text",
+                })
+            for expr in _find_inline_license_expressions(footer_text[:2000]):
+                if not any(item["expression"].lower() == expr.lower() for item in result.declared_licenses):
+                    result.declared_licenses.append({
+                        "expression": expr,
+                        "url": None,
+                        "scope": "html-footer-text",
                     })
     return result
 
@@ -690,8 +869,7 @@ def _extract_markdown_or_text(path: Path) -> ExtractedArticle:
         })
 
     # Detect inline CC / license notices in prose
-    for match in CC_OR_LICENSE_INLINE_RE.finditer(body[:4000] + "\n" + body[-2000:]):
-        expr = _normalize_license_label(match.group(1))
+    for expr in _find_inline_license_expressions(body[:4000] + "\n" + body[-2000:]):
         if not any(item["expression"].lower() == expr.lower() for item in result.declared_licenses):
             result.declared_licenses.append({
                 "expression": expr,
@@ -736,6 +914,27 @@ def _extract_docx(path: Path, work_dir: Path | None) -> ExtractedArticle:
                 result.text = "\n".join(paragraphs)
                 if paragraphs and not result.title:
                     result.title = paragraphs[0][:120]
+                for elem in root.iter():
+                    if elem.tag.rsplit("}", 1)[-1] == "rFonts":
+                        for ak, av in elem.attrib.items():
+                            local_a = ak.rsplit("}", 1)[-1]
+                            if local_a in {"ascii", "hAnsi", "eastAsia", "cs"} and av and not av.startswith("+"):
+                                _add_unique(result.referenced_fonts, av.strip())
+
+            if "word/fontTable.xml" in names:
+                ft_bytes = _read_zip_member_bounded(archive, "word/fontTable.xml", 1024 * 1024)
+                total_extracted += len(ft_bytes)
+                ft_root = ET.fromstring(ft_bytes)
+                for elem in ft_root.iter():
+                    if elem.tag.rsplit("}", 1)[-1] == "font":
+                        for ak, av in elem.attrib.items():
+                            if ak.rsplit("}", 1)[-1] == "name" and av and not av.startswith("+"):
+                                _add_unique(result.referenced_fonts, av.strip())
+
+            if result.text:
+                for expr in _find_inline_license_expressions(result.text[:6000] + "\n" + result.text[-2000:]):
+                    if not any(d["expression"].lower() == expr.lower() for d in result.declared_licenses):
+                        result.declared_licenses.append({"expression": expr, "url": None, "scope": "docx:inline-text"})
 
             if "docProps/core.xml" in names:
                 core_bytes = _read_zip_member_bounded(archive, "docProps/core.xml", 1024 * 1024)
@@ -864,6 +1063,24 @@ def _extract_via_docling(
     return parsed
 
 
+def _dict_to_extracted_article(payload: dict[str, Any]) -> ExtractedArticle:
+    return ExtractedArticle(
+        title=payload.get("title"),
+        text=str(payload.get("text") or ""),
+        extractor_tool=str(payload.get("extractor_tool") or "builtin"),
+        extractor_version=str(payload.get("extractor_version") or __version__),
+        metadata_tool=str(payload.get("metadata_tool") or "builtin"),
+        authors=list(payload.get("authors") or []),
+        declared_licenses=list(payload.get("declared_licenses") or []),
+        links=list(payload.get("links") or []),
+        embedded_media=list(payload.get("embedded_media") or []),
+        referenced_fonts=list(payload.get("referenced_fonts") or []),
+        warnings=list(payload.get("warnings") or []),
+        failed=bool(payload.get("failed")),
+        failure_reason=payload.get("failure_reason"),
+    )
+
+
 def extract_article_document(
     path: Path,
     kind: str,
@@ -872,10 +1089,56 @@ def extract_article_document(
     work_dir: Path | None = None,
     network_allowed: bool = False,
 ) -> ExtractedArticle:
-    if kind == "webpage" or path.suffix.lower() in {".html", ".htm", ".xhtml"}:
+    ext = path.suffix.lower()
+    if kind == "webpage" or ext in {".html", ".htm", ".xhtml"}:
         return _extract_html(path, source_url=source_url)
-    if path.suffix.lower() == ".docx":
+    if ext == ".docx":
         return _extract_docx(path, work_dir=work_dir)
+    if ext == ".pptx":
+        return _dict_to_extracted_article(
+            extract_pptx_document(
+                path,
+                work_dir=work_dir,
+                normalize_license=_normalize_license_label,
+                find_inline_licenses=_find_inline_license_expressions,
+            )
+        )
+    if ext == ".xlsx":
+        return _dict_to_extracted_article(
+            extract_xlsx_document(
+                path,
+                work_dir=work_dir,
+                normalize_license=_normalize_license_label,
+                find_inline_licenses=_find_inline_license_expressions,
+            )
+        )
+    if ext == ".pdf":
+        # Prefer Docling if installed; always fall back to lightweight offline pypdf/stdlib PDF extractor!
+        if find_executable(["docling"], env_var="RIGHTS_PRECHECK_DOCLING"):
+            docling_res = _extract_via_docling(path, work_dir=work_dir, network_allowed=network_allowed)
+            if not docling_res.failed:
+                # Supplement with lightweight font/XMP metadata scan from raw PDF
+                pdf_meta = extract_pdf_document(
+                    path,
+                    work_dir=work_dir,
+                    normalize_license=_normalize_license_label,
+                    find_inline_licenses=_find_inline_license_expressions,
+                )
+                docling_res.referenced_fonts = list(pdf_meta.get("referenced_fonts") or [])
+                for lic in pdf_meta.get("declared_licenses") or []:
+                    if not any(d["expression"].lower() == lic["expression"].lower() for d in docling_res.declared_licenses):
+                        docling_res.declared_licenses.append(lic)
+                if not docling_res.embedded_media and pdf_meta.get("embedded_media"):
+                    docling_res.embedded_media.extend(pdf_meta["embedded_media"])
+                return docling_res
+        return _dict_to_extracted_article(
+            extract_pdf_document(
+                path,
+                work_dir=work_dir,
+                normalize_license=_normalize_license_label,
+                find_inline_licenses=_find_inline_license_expressions,
+            )
+        )
     if kind == "document":
         return _extract_via_docling(path, work_dir=work_dir, network_allowed=network_allowed)
     return _extract_markdown_or_text(path)
@@ -925,7 +1188,7 @@ class ArticleInspectionDetector(Detector):
             scope="workspace",
             requires_network=False,
             context_sensitive=False,
-            rules_version="article-rules-2026-12-v4",
+            rules_version="article-rules-2026-12-v9",
         )
 
     def check_available(self) -> AvailabilityResult:
@@ -1097,6 +1360,16 @@ class ArticleInspectionDetector(Detector):
                 })
 
             if extracted.embedded_media:
+                media_licenses = [
+                    {
+                        "kind": m.get("kind") or "image",
+                        "src": m.get("src") or "",
+                        "license": m.get("license"),
+                        "license_url": m.get("license_url"),
+                    }
+                    for m in extracted.embedded_media
+                    if isinstance(m.get("license"), str) and m.get("license").strip()
+                ]
                 findings_by_asset.setdefault(asset.asset_id, []).append({
                     "method": "article_embedded_media_inventory",
                     "status": "needs_information",
@@ -1105,12 +1378,34 @@ class ArticleInspectionDetector(Detector):
                     "evidence": {
                         "embedded_media_count": len(extracted.embedded_media),
                         "samples": [m.get("src", "") for m in extracted.embedded_media[:10]],
+                        **({"media_licenses": media_licenses[:10]} if media_licenses else {}),
                     },
                     "missing_evidence": [
                         f"文章内包含 {len(extracted.embedded_media)} 个内嵌图片/音视频引用，页面级许可不自动覆盖内嵌第三方素材"
                     ],
                     "recommendations": ["核实每张配图与音视频的独立来源与授权凭证；后续可交由图片/音频/视频检测器进一步核验"],
                 })
+
+            if extracted.referenced_fonts:
+                comm_fonts, other_fonts = classify_document_fonts(extracted.referenced_fonts)
+                if comm_fonts:
+                    findings_by_asset.setdefault(asset.asset_id, []).append({
+                        "method": "document_embedded_font_reference",
+                        "status": "needs_information",
+                        "risk": "medium",
+                        "_skip_policy": True,
+                        "evidence": {
+                            "commercial_risk_fonts": comm_fonts[:30],
+                            "other_fonts": other_fonts[:30],
+                            "total_referenced_fonts": len(comm_fonts) + len(other_fonts),
+                        },
+                        "missing_evidence": [
+                            f"文档内引用或嵌入了疑似商业/系统受限字库（{', '.join(comm_fonts[:8])}），对外商用分发须确认对应字库商业授权"
+                        ],
+                        "recommendations": [
+                            "核实文档所引用商业字体的正式商业授权，或将文档正文与母版统一替换为已审核开放字体（如 Noto Sans CJK / 思源黑体 / SIL OFL 1.1 字体）"
+                        ],
+                    })
 
             # 2. License declarations (prefer authoritative page-level scopes over incidental body anchor links)
             authoritative_entries = [
@@ -1172,7 +1467,14 @@ class ArticleInspectionDetector(Detector):
                         ],
                     },
                 })
-            elif len(extracted.text) >= 80:
+            elif (
+                len(extracted.text) >= 80
+                or (
+                    Path(asset.path).suffix.lower() in {".docx", ".pptx", ".xlsx", ".pdf"}
+                    and (bool(extracted.text.strip()) or bool(extracted.referenced_fonts) or bool(extracted.embedded_media))
+                )
+                or (asset.parent_asset_id is not None and len(extracted.text.strip()) >= 12)
+            ):
                 findings_by_asset.setdefault(asset.asset_id, []).append({
                     "method": "article_missing_declaration",
                     "status": "needs_information",
@@ -1249,10 +1551,40 @@ class ArticleInspectionDetector(Detector):
     ) -> WorkspaceDetectorResult:
         evaluated_map: dict[str, list[dict[str, Any]]] = {}
         for asset_key, templates in result.findings_by_asset.items():
-            evaluated_map[asset_key] = [
-                normalize_license_fields(deepcopy(template), usage, source_kind="article_declaration")
-                for template in templates
-            ]
+            out_list: list[dict[str, Any]] = []
+            for template in templates:
+                tpl = deepcopy(template)
+                if tpl.get("method") == "article_embedded_media_inventory":
+                    media_lics = tpl.get("evidence", {}).get("media_licenses") or []
+                    conflict_media: list[str] = []
+                    conflict_reasons: set[str] = set()
+                    for ml in media_lics:
+                        if not isinstance(ml, dict) or not ml.get("license"):
+                            continue
+                        m_state, m_reasons = evaluate_expression_usage_restrictions(str(ml["license"]), usage)
+                        if m_state == "conflict":
+                            src_lbl = ml.get("src") or ml.get("kind") or "embedded_media"
+                            conflict_media.append(f"{src_lbl} ({ml['license']})")
+                            conflict_reasons.update(m_reasons)
+                    if conflict_media:
+                        tpl["risk"] = "high"
+                        lic_block = dict(tpl.get("license") or {})
+                        lic_block["conditions"] = sorted(
+                            set(lic_block.get("conditions") or [])
+                            | conflict_reasons
+                            | {"embedded_media_license_conflict"}
+                        )
+                        tpl["license"] = lic_block
+                        tpl["missing_evidence"] = [
+                            f"文章内嵌媒体声明的许可与当前使用场景冲突：{'; '.join(conflict_media[:5])}（页面正文许可不覆盖内嵌媒体限制）",
+                            *list(tpl.get("missing_evidence") or []),
+                        ]
+                        tpl["recommendations"] = [
+                            "移除或替换存在非商用/禁止演绎冲突的内嵌配图或媒体，或向对应媒体权利人另行取得书面授权",
+                            *list(tpl.get("recommendations") or []),
+                        ]
+                out_list.append(normalize_license_fields(tpl, usage, source_kind="article_declaration"))
+            evaluated_map[asset_key] = out_list
         return WorkspaceDetectorResult(
             raw=result.raw,
             findings_by_asset=evaluated_map,

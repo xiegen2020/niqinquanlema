@@ -587,7 +587,7 @@ def _det_only_crop_has_text_structure(image_bgr: np.ndarray, bbox: list[float]) 
         return False
     edges = cv2.Canny(gray, 70, 150)
     edge_ratio = float(np.count_nonzero(edges)) / float(edges.size)
-    if edge_ratio < 0.015:
+    if edge_ratio < 0.015 or edge_ratio > 0.36:
         return False
     _, bw = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
     fg_frac = float(np.count_nonzero(bw)) / float(bw.size)
@@ -1751,7 +1751,7 @@ def select_discriminative_chars(
 # Part 2: Coarse-to-Fine Glyph Matcher, Multi-Char Voter & Detector
 # ---------------------------------------------------------------------------
 
-SCREEN_FONT_RULES_VERSION = "screen-font-2026-12-v4"
+SCREEN_FONT_RULES_VERSION = "screen-font-2026-12-v6"
 _FONT_HANDLE_CACHE_MAX = 64
 _GLYPH_FEATURE_CACHE_MAX = 4096
 _NOTDEF_PROBE_CHAR = "\U0010fffe"
@@ -2352,6 +2352,14 @@ def evaluate_screen_font_cluster(
         raw_cons = match_result.get("consensus", 0.0)
     consensus_ratio = float(raw_cons or 0.0)
 
+    raw_cov = match_result.get("coverage_ratio")
+    if raw_cov is not None:
+        coverage_ratio = float(raw_cov)
+    elif total_attempted > 0:
+        coverage_ratio = float(matched_chars) / float(total_attempted)
+    else:
+        coverage_ratio = 1.0 if matched_chars > 0 else 0.0
+
     # 1. Heavy artistic text / OCR recognition failure / no valid crops to compare
     if rec_failed or (artistic_text_detected and matched_chars == 0 and total_attempted == 0):
         conds = ["artistic_text_manual_review_required"] if artistic_text_detected else []
@@ -2466,9 +2474,10 @@ def evaluate_screen_font_cluster(
     latin_total = int(match_result.get("latin_total") or 0)
     is_pure_latin = cjk_total == 0 and latin_total > 0
     min_matched_chars = 4 if is_pure_latin else 3
-    min_top1_score = 0.91 if is_pure_latin else 0.82
+    min_top1_score = 0.91 if is_pure_latin else 0.87
     is_high_confidence = (
         matched_chars >= min_matched_chars
+        and coverage_ratio >= 0.70
         and comparable_fonts >= 3
         and top1_score >= min_top1_score
         and margin is not None
@@ -2538,12 +2547,16 @@ def evaluate_screen_font_cluster(
     if matched_chars < min_matched_chars:
         if is_pure_latin:
             missing.append(
-                f"纯拉丁无衬线字形跨字库撞脸风险较高，有效可比对单字数不足（{matched_chars} < {min_matched_chars}），请核验原始设计源文件实际字体"
+                f"纯拉丁字形跨字库撞脸风险较高，有效可比对单字数不足（{matched_chars} < {min_matched_chars}），请核验原始设计源文件实际字体"
             )
         else:
             missing.append(
                 f"有效可比对单字数不足（{matched_chars} < 3，单字或极少字符易与商业字体撞脸，按存疑处理）"
             )
+    if coverage_ratio < 0.70:
+        missing.append(
+            f"有效可比对单字覆盖率不足（{coverage_ratio:.0%} < 70%，部分字符缺失或字形提取失败），不直接放行"
+        )
     if comparable_fonts < 3:
         missing.append(
             f"本地同文字体系对比字库样本不足（仅对比 {comparable_fonts} 套 < 3，避免闭集撞脸误放行；建议执行 `rights-precheck font-db sync` 补充更多开源样本）"
@@ -2551,7 +2564,7 @@ def evaluate_screen_font_cluster(
     if top1_score < min_top1_score:
         if is_pure_latin and top1_score >= 0.82:
             missing.append(
-                f"纯拉丁无衬线字形跨字库撞脸风险较高，最高候选得分（{top1_score:.3f} < {min_top1_score:.2f}）未达到纯拉丁直接放行阈值，请核验设计源文件实际字体"
+                f"纯拉丁字形跨字库撞脸风险较高，最高候选得分（{top1_score:.3f} < {min_top1_score:.2f}）未达到纯拉丁直接放行阈值，请核验设计源文件实际字体"
             )
         else:
             missing.append(f"最高候选得分处于中等区间（{top1_score:.3f} < {min_top1_score:.2f}）")

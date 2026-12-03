@@ -88,13 +88,14 @@ def _build_detector(
     enable_stem_separation: bool,
     font_catalog: FontCatalog | None,
     local_font_index: LocalFontIndex | None,
+    jobs: int = 1,
 ) -> Detector:
     if canonical == "builtin_code_declarations":
         return BuiltinCodeDeclarationDetector()
     if canonical == "icon_inspect":
         return IconInspectionDetector(rights_ledger=rights_ledger)
     if canonical == "scancode":
-        return ScanCodeDetector()
+        return ScanCodeDetector(processes=max(1, int(jobs)))
     if canonical == "reuse":
         return ReuseDetector()
     if canonical == "article_inspect":
@@ -147,6 +148,7 @@ def resolve_detectors(
     enable_stem_separation: bool = False,
     font_corpus_dir: Path | None = None,
     font_db_dir: Path | None = None,
+    jobs: int = 1,
 ) -> tuple[list[Detector], frozenset[str]]:
     """Resolve CLI --detectors specification into topologically ordered (detectors, optional_ids)."""
     cleaned = spec.strip().lower()
@@ -203,6 +205,7 @@ def resolve_detectors(
             enable_stem_separation=enable_stem_separation,
             font_catalog=font_catalog,
             local_font_index=local_font_index,
+            jobs=jobs,
         )
         for name in ordered_names
     ]

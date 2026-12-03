@@ -180,12 +180,12 @@ def test_pure_latin_requires_0_91_and_4_chars_for_low() -> None:
     assert (status_ok, risk_ok) == ("candidate_match", "low")
 
 
-def test_cjk_mixed_and_legacy_clusters_keep_0_82_and_3_char_thresholds() -> None:
-    """CJK, mixed CJK+Latin, and legacy dicts without script totals keep 0.82 & 3-char thresholds."""
+def test_cjk_mixed_and_legacy_clusters_keep_0_87_and_3_char_thresholds() -> None:
+    """CJK, mixed CJK+Latin, and legacy dicts use 0.87 score & 3-char thresholds (0.83 commercial lookalikes stay medium)."""
     usage = UsageContext(commercial_use="yes", distribution="public")
 
-    # CJK-only: 3 chars, 0.83 -> low
-    status_cjk, risk_cjk, _, _, _ = evaluate_screen_font_cluster(
+    # CJK-only: 3 chars, 0.83 (commercial Microsoft YaHei Bold lookalike band) -> stays medium!
+    status_cjk_low, risk_cjk_low, _, _, _ = evaluate_screen_font_cluster(
         {
             "matched_chars": 3,
             "total_chars_attempted": 3,
@@ -207,9 +207,34 @@ def test_cjk_mixed_and_legacy_clusters_keep_0_82_and_3_char_thresholds() -> None
         has_local_corpus=True,
         usage=usage,
     )
+    assert (status_cjk_low, risk_cjk_low) == ("candidate_match", "medium")
+
+    # CJK-only: 3 chars, 0.88 >= 0.87 -> low
+    status_cjk, risk_cjk, _, _, _ = evaluate_screen_font_cluster(
+        {
+            "matched_chars": 3,
+            "total_chars_attempted": 3,
+            "cjk_total": 3,
+            "latin_total": 0,
+            "distinct_fonts_compared": 6,
+            "same_script_fonts_compared": 6,
+            "top1_score": 0.88,
+            "top2_score": 0.76,
+            "margin": 0.12,
+            "consensus_ratio": 0.67,
+            "top_candidates": [
+                _make_candidate("source-han-sans-sc", "思源黑体", 0.88, char_matches=3, cjk_matched=3),
+                _make_candidate("lxgw-wenkai", "霞鹜文楷", 0.76, char_matches=3, cjk_matched=3),
+            ],
+        },
+        artistic_text_detected=False,
+        rec_failed=False,
+        has_local_corpus=True,
+        usage=usage,
+    )
     assert (status_cjk, risk_cjk) == ("candidate_match", "low")
 
-    # Mixed CJK + Latin: 0.83 -> low
+    # Mixed CJK + Latin: 0.88 >= 0.87 -> low
     status_mix, risk_mix, _, _, _ = evaluate_screen_font_cluster(
         {
             "matched_chars": 6,
@@ -218,15 +243,15 @@ def test_cjk_mixed_and_legacy_clusters_keep_0_82_and_3_char_thresholds() -> None
             "latin_total": 3,
             "distinct_fonts_compared": 6,
             "same_script_fonts_compared": 6,
-            "top1_score": 0.83,
+            "top1_score": 0.88,
             "top2_score": 0.76,
-            "margin": 0.07,
+            "margin": 0.12,
             "consensus_ratio": 0.80,
             "top_candidates": [
                 _make_candidate(
                     "source-han-sans-sc",
                     "思源黑体",
-                    0.83,
+                    0.88,
                     char_matches=6,
                     cjk_matched=3,
                     latin_matched=3,
@@ -241,18 +266,18 @@ def test_cjk_mixed_and_legacy_clusters_keep_0_82_and_3_char_thresholds() -> None
     )
     assert (status_mix, risk_mix) == ("candidate_match", "low")
 
-    # Legacy dict (no cjk_total / latin_total): 3 chars, 0.83 -> low
+    # Legacy dict (no cjk_total / latin_total): 3 chars, 0.88 >= 0.87 -> low
     status_leg, risk_leg, _, _, _ = evaluate_screen_font_cluster(
         {
             "matched_chars": 3,
             "total_chars_attempted": 3,
             "distinct_fonts_compared": 6,
-            "top1_score": 0.83,
+            "top1_score": 0.88,
             "top2_score": 0.76,
-            "margin": 0.07,
+            "margin": 0.12,
             "consensus_ratio": 0.67,
             "top_candidates": [
-                _make_candidate("source-han-sans-sc", "思源黑体", 0.83, char_matches=3),
+                _make_candidate("source-han-sans-sc", "思源黑体", 0.88, char_matches=3),
                 _make_candidate("lxgw-wenkai", "霞鹜文楷", 0.76, char_matches=3),
             ],
         },

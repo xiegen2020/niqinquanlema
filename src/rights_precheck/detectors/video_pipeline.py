@@ -34,20 +34,76 @@ SRT_TIME_RE = re.compile(
 VTT_TIME_RE = re.compile(
     r"(?:(\d{1,2}):)?(\d{2}):(\d{2})\.(\d{3})\s*-->\s*(?:(\d{1,2}):)?(\d{2}):(\d{2})\.(\d{3})"
 )
+ASS_TIME_RE = re.compile(r"^(\d{1,2}):(\d{2}):(\d{2})\.(\d{2,3})$")
 
 
 def _hms_to_ms(h: int, m: int, s: int, ms: int) -> int:
     return ((h * 3600) + (m * 60) + s) * 1000 + ms
 
 
+def _parse_ass_time_ms(token: str) -> int | None:
+    m = ASS_TIME_RE.match(token.strip())
+    if not m:
+        return None
+    h, mn, s, frac = m.groups()
+    ms = int(frac) * 10 if len(frac) == 2 else int(frac)
+    return _hms_to_ms(int(h), int(mn), int(s), ms)
+
+
 def _normalize_text(text: str) -> str:
-    no_tags = re.sub(r"<[^>]+>", "", text)
+    no_breaks = text.replace("\\N", " ").replace("\\n", " ").replace("\\h", " ")
+    no_tags = re.sub(r"<[^>]+>", "", no_breaks)
     no_ass = re.sub(r"\{[^}]+\}", "", no_tags)
     return re.sub(r"\s+", " ", no_ass).strip()
 
 
+def _parse_ass_ssa_builtin(raw_text: str) -> list[dict[str, Any]]:
+    """Parse ASS/SSA [Events] Dialogue lines using stdlib only."""
+    events: list[dict[str, Any]] = []
+    start_col = 1
+    end_col = 2
+    text_col = 9
+    in_events = False
+    for raw_line in raw_text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith(";"):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            in_events = line.lower() == "[events]"
+            continue
+        if in_events and line.lower().startswith("format:"):
+            cols = [c.strip().lower() for c in line.split(":", 1)[1].split(",")]
+            if "start" in cols:
+                start_col = cols.index("start")
+            if "end" in cols:
+                end_col = cols.index("end")
+            if "text" in cols:
+                text_col = cols.index("text")
+            continue
+        if line.lower().startswith("dialogue:"):
+            payload = line.split(":", 1)[1]
+            parts = payload.split(",", text_col)
+            if len(parts) <= max(start_col, end_col, text_col):
+                continue
+            s_ms = _parse_ass_time_ms(parts[start_col])
+            e_ms = _parse_ass_time_ms(parts[end_col])
+            if s_ms is None or e_ms is None:
+                continue
+            raw_body = parts[text_col].strip()
+            norm = _normalize_text(raw_body)
+            if norm:
+                events.append({
+                    "index": len(events),
+                    "start_ms": s_ms,
+                    "end_ms": e_ms,
+                    "text_raw": raw_body,
+                    "text_norm": norm,
+                })
+    return events
+
+
 def parse_subtitle_file(path: Path) -> tuple[list[dict[str, Any]], str, str]:
-    """Parse SRT/ASS/WebVTT via pysubs2 when installed, or built-in stdlib parser."""
+    """Parse SRT/ASS/SSA/WebVTT via pysubs2 when installed, or built-in stdlib parser."""
     try:
         pysubs2 = importlib.import_module("pysubs2")
         ver = importlib_metadata.version("pysubs2")
@@ -69,7 +125,12 @@ def parse_subtitle_file(path: Path) -> tuple[list[dict[str, Any]], str, str]:
     except Exception:
         pass
 
-    raw_text = path.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
+    raw_text = path.read_text(encoding="utf-8-sig", errors="replace").replace("\r\n", "\n")
+    if path.suffix.lower() in {".ass", ".ssa"} or "[events]" in raw_text.lower() or re.search(r"(?im)^dialogue:", raw_text):
+        ass_events = _parse_ass_ssa_builtin(raw_text)
+        if ass_events:
+            return ass_events, "builtin-ass-parser", __version__
+
     events = []
     blocks = re.split(r"\n\s*\n", raw_text)
     for idx, block in enumerate(blocks):
@@ -179,11 +240,14 @@ def _merge_sample_timestamps(
     if duration_ms <= 0:
         return [{"pts_ms": 0, "scene_id": 0, "source": "periodic"}]
 
-    periodic = list(range(0, duration_ms, max(500, interval_ms)))
-    if duration_ms > 500 and (not periodic or duration_ms - periodic[-1] > 500):
-        periodic.append(max(0, duration_ms - 250))
+    safe_end_ms = max(0, duration_ms - 500) if duration_ms > 800 else max(0, duration_ms - 100)
+    periodic = list(range(0, max(1, safe_end_ms + 1), max(500, interval_ms)))
+    if safe_end_ms > 500 and (not periodic or safe_end_ms - periodic[-1] > 500):
+        periodic.append(safe_end_ms)
 
-    raw_points: list[tuple[int, str]] = [(p, "scene") for p in scene_pts_ms if 0 <= p <= duration_ms]
+    raw_points: list[tuple[int, str]] = [
+        (min(p, safe_end_ms), "scene") for p in scene_pts_ms if 0 <= p <= duration_ms
+    ]
     raw_points.extend((p, "periodic") for p in periodic)
     raw_points.sort(key=lambda pair: pair[0])
 
@@ -544,7 +608,7 @@ class VideoPipelineDetector(Detector):
                 "demucs_fingerprint": _demucs_capability_fingerprint(self.enable_stem_separation),
                 "max_video_audio_streams": MAX_VIDEO_AUDIO_STREAMS,
             },
-            rules_version="video-pipeline-2026-12-v10",
+            rules_version="video-pipeline-2026-12-v13",
         )
 
     def _get_build_info(self) -> dict[str, Any]:
@@ -665,10 +729,52 @@ class VideoPipelineDetector(Detector):
                     "event_count": len(events),
                     "events": events[:200],
                 })
+                if events:
+                    sub_hash = asset.content_id.split(":", 1)[1] if ":" in asset.content_id else asset.content_id
+                    sub_derived_dir = derived_base / sub_hash
+                    sub_derived_dir.mkdir(parents=True, exist_ok=True)
+                    tmp_sub_txt = _unique_tmp(sub_derived_dir / "standalone_subtitle.txt", ".txt")
+                    tmp_sub_txt.write_text("\n".join(ev["text_norm"] for ev in events), encoding="utf-8")
+                    plain_sub_txt, st_cid = _publish_content_addressed(
+                        tmp_sub_txt, sub_derived_dir, "standalone_subtitle", ".txt"
+                    )
+                    st_container = "subtitle:dialogue_text"
+                    st_path = f"{asset.path}#{st_container}"
+                    st_asset_id = make_asset_id(st_path, st_container, st_cid)
+                    derived_assets.append({
+                        "asset_id": st_asset_id,
+                        "content_id": st_cid,
+                        "kind": "text",
+                        "path": st_path,
+                        "source_path": asset.path,
+                        "container_path": st_container,
+                        "parent_asset_id": asset.asset_id,
+                        "location": {"start_ms": events[0]["start_ms"], "end_ms": events[-1]["end_ms"]},
+                        "mime": "text/plain",
+                        "size": plain_sub_txt.stat().st_size,
+                        "metadata": {
+                            "local_extracted_path": str(plain_sub_txt),
+                            "subtitle_event_count": len(events),
+                        },
+                        "extraction": {
+                            "tool": sub_tool,
+                            "version": sub_ver,
+                            "parameters": {},
+                            "warnings": [],
+                        },
+                        "coverage": "out_of_scope",
+                    })
+                    sub_missing = ["字幕文本已解析时间轴并派生文本送入下游查重，请核验台词/翻译脚本及引用来源授权"]
+                    sub_recs = ["结合文章相似度与授权台账核验字幕文本版权与翻译授权"]
+                    sub_risk = "needs_evidence"
+                else:
+                    sub_missing = ["未能从字幕文件中解析出有效时间轴对白（subtitle_event_count=0），可能为空文件、损坏文件或不受支持的字幕格式"]
+                    sub_recs = ["人工检查字幕文件格式与编码，或安装 pysubs2 后重新扫描"]
+                    sub_risk = "medium"
                 findings_by_asset.setdefault(asset.asset_id, []).append({
                     "method": "subtitle_timeline_parse",
                     "status": "needs_information",
-                    "risk": "needs_evidence",
+                    "risk": sub_risk,
                     "location": (
                         {"start_ms": events[0]["start_ms"], "end_ms": events[-1]["end_ms"]}
                         if events
@@ -681,15 +787,34 @@ class VideoPipelineDetector(Detector):
                         "subtitle_event_count": len(events),
                         "sample_lines": [ev["text_norm"][:120] for ev in events[:5]],
                     },
-                    "missing_evidence": ["字幕文本已解析时间轴，请核验台词/翻译脚本及引用来源授权"],
-                    "recommendations": ["结合文章相似度与授权台账核验字幕文本版权与翻译授权"],
+                    "missing_evidence": sub_missing,
+                    "recommendations": sub_recs,
                 })
                 continue
 
             if not ffmpeg_bin or not ffprobe_bin:
                 raise ToolMissingError("ffmpeg/ffprobe executable not found on PATH")
 
-            probe = ffprobe_media(item.absolute_path)
+            try:
+                probe = ffprobe_media(item.absolute_path)
+            except Exception as exc:
+                failed_asset_ids.append(asset.asset_id)
+                err_msg = f"ffprobe 探测视频失败（文件可能损坏或格式不支持）：{exc}"
+                video_errors.append({
+                    "code": "video_probe_failed",
+                    "path": asset.path,
+                    "message": err_msg[:260],
+                    "retryable": True,
+                })
+                raw_videos.append({"asset_id": asset.asset_id, "path": asset.path, "error": err_msg})
+                findings_by_asset.setdefault(asset.asset_id, []).append({
+                    "method": "video_probe",
+                    "status": "not_detectable",
+                    "risk": "not_assessable",
+                    "missing_evidence": [err_msg],
+                    "recommendations": ["确认视频文件未损坏且编码有效后重新扫描"],
+                })
+                continue
             fmt = probe.get("format") or {}
             streams = probe.get("streams") or []
             duration_ms = int(round(float(fmt.get("duration") or 0) * 1000))
@@ -734,6 +859,9 @@ class VideoPipelineDetector(Detector):
 
             for a_stream in audio_streams[:MAX_VIDEO_AUDIO_STREAMS]:
                 a_idx = int(a_stream.get("index", 0))
+                a_tags = a_stream.get("tags") if isinstance(a_stream.get("tags"), dict) else {}
+                a_lang = str(a_tags.get("language") or a_tags.get("LANGUAGE") or "").strip() or None
+                a_title = str(a_tags.get("title") or a_tags.get("TITLE") or "").strip() or None
                 orig_channels = int(a_stream.get("channels") or 1)
                 extract_ac = "2" if orig_channels >= 2 else "1"
                 tmp_audio = _unique_tmp(video_derived_dir / f"audio_stream_{a_idx}.wav", ".wav")
@@ -777,7 +905,7 @@ class VideoPipelineDetector(Detector):
                     separation_method = "silent_audio_track"
                     mid_mean_db = orig_mean_db
                     isolation_notes.append(
-                        f"[stream:{a_idx}] 音轨接近纯静音（max={orig_max_db:.1f}dB <= -55dB），跳过解说/配乐分离与商业音乐清权派发"
+                        f"[stream:{a_idx}] 音轨接近纯静音（max={orig_max_db:.1f}dB <= {SILENT_AUDIO_MAX_DB:.0f}dB），跳过解说/配乐分离与商业音乐清权派发"
                     )
                     narration_asr_status = "silent_audio"
                     narration_asr_truncated = False
@@ -900,6 +1028,8 @@ class VideoPipelineDetector(Detector):
                     "metadata": {
                         "local_extracted_path": str(audio_out),
                         "stream_index": a_idx,
+                        "stream_language": a_lang,
+                        "stream_title": a_title,
                         "codec_orig": a_stream.get("codec_name"),
                         "time_base": a_stream.get("time_base"),
                         "audio_role": "mixed_original",
@@ -986,6 +1116,8 @@ class VideoPipelineDetector(Detector):
                             "metadata": {
                                 "local_extracted_path": str(nar_txt_out),
                                 "stream_index": a_idx,
+                                "stream_language": a_lang,
+                                "stream_title": a_title,
                                 "source_role": "narration_speech_transcript",
                                 "segment_count": len(nar_segments),
                                 "truncated": narration_asr_truncated,
@@ -1042,6 +1174,8 @@ class VideoPipelineDetector(Detector):
                         track_meta: dict[str, Any] = {
                             "local_extracted_path": str(track_file),
                             "stream_index": a_idx,
+                            "stream_language": a_lang,
+                            "stream_title": a_title,
                             "codec_orig": a_stream.get("codec_name"),
                             "time_base": a_stream.get("time_base"),
                             "audio_role": role_name,
@@ -1091,6 +1225,8 @@ class VideoPipelineDetector(Detector):
 
                 audio_isolations.append({
                     "stream_index": a_idx,
+                    "stream_language": a_lang,
+                    "stream_title": a_title,
                     "original_channels": orig_channels,
                     "separation_method": separation_method,
                     "side_bgm_skipped_low_energy": side_bgm_skipped_low_energy,
@@ -1107,12 +1243,124 @@ class VideoPipelineDetector(Detector):
 
             audio_isolation_info = audio_isolations[0] if audio_isolations else {}
 
-            # 2. Export & parse text subtitle streams; flag bitmap subtitles for OCR path
+            # 2. Export & parse text subtitle streams; render bitmap subtitles onto canvas for offline OCR
             for sub in subtitle_streams:
                 s_idx = int(sub.get("index", 0))
+                s_tags = sub.get("tags") if isinstance(sub.get("tags"), dict) else {}
+                s_lang = str(s_tags.get("language") or s_tags.get("LANGUAGE") or "").strip() or None
+                s_title = str(s_tags.get("title") or s_tags.get("TITLE") or "").strip() or None
                 codec = str(sub.get("codec_name") or "").lower()
                 if codec in BITMAP_SUBTITLE_CODECS:
-                    bitmap_subtitle_streams.append({"stream_index": s_idx, "codec": codec})
+                    bmp_dir = video_work_dir / f"bitmap_sub_{s_idx}"
+                    bmp_dir.mkdir(parents=True, exist_ok=True)
+                    dur_sec = max(1.0, min(600.0, float(duration_ms) / 1000.0 if duration_ms > 0 else 10.0))
+                    pattern_png = bmp_dir / "sub_%03d.png"
+                    bmp_sample_fps = 0.5
+                    bmp_max_frames = 12
+                    bmp_res = run_cli(
+                        [
+                            ffmpeg_bin, "-y", "-v", "error", "-protocol_whitelist", "file,pipe,lavfi",
+                            "-f", "lavfi", "-i", f"color=c=black:s=1280x720:d={dur_sec:.2f}",
+                            "-i", str(item.absolute_path),
+                            "-filter_complex", f"[0:v][1:{s_idx}]overlay=(W-w)/2:H-h:shortest=1,fps={bmp_sample_fps}",
+                            "-frames:v", str(bmp_max_frames), str(pattern_png),
+                        ],
+                        timeout_seconds=90.0,
+                    )
+                    bmp_lines: list[str] = []
+                    bmp_engine: str | None = None
+                    bmp_frame_count = 0
+                    if not bmp_res.timed_out and bmp_res.returncode == 0:
+                        png_frames = sorted(bmp_dir.glob("sub_*.png"))
+                        bmp_frame_count = len(png_frames)
+                        for f_idx, png_frame in enumerate(png_frames):
+                            boxes, eng = _try_rapidocr_on_frame(png_frame)
+                            if eng:
+                                bmp_engine = eng
+                            frame_text = " ".join(b["text_norm"] for b in boxes if b.get("text_norm")).strip()
+                            confs = [float(b["ocr_conf"]) for b in boxes if isinstance(b.get("ocr_conf"), (int, float))]
+                            mean_conf = round(sum(confs) / len(confs), 4) if confs else None
+                            if frame_text and (not bmp_lines or bmp_lines[-1] != frame_text):
+                                bmp_lines.append(frame_text)
+                                timeline_events.append({
+                                    "event_id": f"bmpsub_{s_idx}_{f_idx}",
+                                    "asset_id": asset.asset_id,
+                                    "source": "bitmap_subtitle_ocr",
+                                    "stream_id": s_idx,
+                                    "scene_id": None,
+                                    "start_ms": f_idx * 2000,
+                                    "end_ms": min(duration_ms or (f_idx + 1) * 2000, (f_idx + 1) * 2000),
+                                    "pts_ms": f_idx * 2000,
+                                    "timing_basis": "sampled_frame_pts",
+                                    "text_raw": frame_text,
+                                    "text_norm": _normalize_text(frame_text),
+                                    "bbox_norm": None,
+                                    "ocr_conf": mean_conf,
+                                    "style_cluster_id": None,
+                                    "frame_refs": [],
+                                    "audio_match_refs": extracted_audio_refs,
+                                    "tool_versions": tool_versions,
+                                })
+                    bmp_status = "ocr_extracted" if bmp_lines else ("ocr_empty" if bmp_engine else "ocr_unavailable_or_render_failed")
+                    if bmp_lines:
+                        tmp_bmp_txt = _unique_tmp(video_derived_dir / f"bitmap_subtitle_stream_{s_idx}.txt", ".txt")
+                        tmp_bmp_txt.write_text("\n".join(bmp_lines), encoding="utf-8")
+                        plain_bmp, bt_cid = _publish_content_addressed(
+                            tmp_bmp_txt, video_derived_dir, f"bitmap_subtitle_stream_{s_idx}", ".txt"
+                        )
+                        bt_container = f"stream:bitmap_subtitle_ocr:{s_idx}"
+                        bt_path = f"{asset.path}#{bt_container}"
+                        bt_asset_id = make_asset_id(bt_path, bt_container, bt_cid)
+                        extracted_subtitle_refs.append(bt_asset_id)
+                        derived_assets.append({
+                            "asset_id": bt_asset_id,
+                            "content_id": bt_cid,
+                            "kind": "text",
+                            "path": bt_path,
+                            "source_path": asset.path,
+                            "container_path": bt_container,
+                            "parent_asset_id": asset.asset_id,
+                            "location": {"start_ms": 0, "end_ms": duration_ms},
+                            "mime": "text/plain",
+                            "size": plain_bmp.stat().st_size,
+                            "metadata": {
+                                "local_extracted_path": str(plain_bmp),
+                                "stream_index": s_idx,
+                                "stream_language": s_lang,
+                                "stream_title": s_title,
+                                "subtitle_codec": codec,
+                                "subtitle_event_count": len(bmp_lines),
+                                "ocr_sample_fps": bmp_sample_fps,
+                                "ocr_max_frames": bmp_max_frames,
+                                "ocr_frame_count": bmp_frame_count,
+                                "ocr_timing_basis": "sampled_frame_pts",
+                            },
+                            "extraction": {
+                                "tool": f"ffmpeg+{bmp_engine or 'rapidocr'}",
+                                "version": str(build_info.get("version")),
+                                "parameters": {
+                                    "stream_index": s_idx,
+                                    "bitmap_subtitle": True,
+                                    "sample_fps": bmp_sample_fps,
+                                    "max_frames": bmp_max_frames,
+                                },
+                                "warnings": [],
+                            },
+                            "coverage": "out_of_scope",
+                        })
+                    bitmap_subtitle_streams.append({
+                        "stream_index": s_idx,
+                        "stream_language": s_lang,
+                        "stream_title": s_title,
+                        "codec": codec,
+                        "ocr_status": bmp_status,
+                        "ocr_line_count": len(bmp_lines),
+                        "ocr_engine": bmp_engine,
+                        "ocr_sample_fps": bmp_sample_fps,
+                        "ocr_max_frames": bmp_max_frames,
+                        "ocr_frame_count": bmp_frame_count,
+                        "ocr_timing_basis": "sampled_frame_pts",
+                    })
                     continue
                 if codec in TEXT_SUBTITLE_CODECS or not codec:
                     tmp_srt = _unique_tmp(video_derived_dir / f"subtitle_stream_{s_idx}.srt", ".srt")
@@ -1165,6 +1413,8 @@ class VideoPipelineDetector(Detector):
                                 "local_extracted_path": str(plain_txt),
                                 "srt_path": str(srt_out),
                                 "stream_index": s_idx,
+                                "stream_language": s_lang,
+                                "stream_title": s_title,
                                 "subtitle_event_count": len(events),
                             },
                             "extraction": {
@@ -1297,9 +1547,28 @@ class VideoPipelineDetector(Detector):
                 pts_ms = int(pick["pts_ms"])
                 staged_frame = _unique_tmp(video_work_dir / f"frame_{f_idx:02d}_{pts_ms}ms.png", ".png")
                 # Always regenerate atomically from original video and publish by content SHA-256
+                effective_pts = pts_ms
                 extracted_ok = self._extract_full_res_frame(ffmpeg_bin, item.absolute_path, pts_ms, staged_frame)
+                if (not extracted_ok or not staged_frame.is_file()) and pts_ms > 0:
+                    # Near-EOF container vs video-stream duration skew fallback: step back to earlier valid PTS
+                    for fallback_pts in (max(0, pts_ms - 1000), max(0, pts_ms // 2), 0):
+                        if fallback_pts == effective_pts:
+                            continue
+                        staged_frame.unlink(missing_ok=True)
+                        if self._extract_full_res_frame(ffmpeg_bin, item.absolute_path, fallback_pts, staged_frame):
+                            effective_pts = fallback_pts
+                            extracted_ok = True
+                            break
                 if not extracted_ok or not staged_frame.is_file():
                     staged_frame.unlink(missing_ok=True)
+                    if extracted_frame_refs:
+                        video_warnings.append({
+                            "code": "frame_extract_eof_skipped",
+                            "detector": self.detector_id,
+                            "path": f"{asset.path}#frame:pts_{pts_ms}ms",
+                            "message": f"ffmpeg skipped near-EOF frame at {pts_ms}ms (other representative frames extracted)",
+                        })
+                        continue
                     failed_asset_ids.append(asset.asset_id)
                     video_errors.append({
                         "code": "frame_extract_failed",
@@ -1308,6 +1577,7 @@ class VideoPipelineDetector(Detector):
                         "retryable": True,
                     })
                     continue
+                pts_ms = effective_pts
                 frame_out, f_cid = _publish_content_addressed(
                     staged_frame, video_derived_dir, f"frame_{f_idx:02d}_{pts_ms}ms", ".png"
                 )
@@ -1386,6 +1656,8 @@ class VideoPipelineDetector(Detector):
             for iso in audio_isolations:
                 for n in iso.get("notes") or []:
                     missing_notes.append(str(n))
+                if iso.get("audio_silent"):
+                    continue
                 if not iso.get("narration_transcript_dispatched"):
                     missing_notes.append(
                         f"音轨 {iso.get('stream_index')} 解说人声轨未派发转写文本（narration_asr_status={iso.get('narration_asr_status', 'unknown')}），请人工核验解说词版权"

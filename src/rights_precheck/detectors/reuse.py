@@ -38,17 +38,22 @@ def _extract_id_list(raw: Any) -> list[str]:
     return []
 
 
+_INVALID_SPDX_LITERAL_RE = re.compile(r"(?:\\[sSwWdDbBnrt]|[\"']\s*$|^\s*[\"']|[\[\]{}*+?^$])")
+
+
 def _extract_values(entries: Any) -> list[str]:
     values: list[str] = []
     if not isinstance(entries, list):
         return values
     for entry in entries:
-        if isinstance(entry, str) and entry.strip():
-            values.append(entry.strip())
-        elif isinstance(entry, dict):
-            val = entry.get("value")
-            if isinstance(val, str) and val.strip():
-                values.append(val.strip())
+        raw_val = entry if isinstance(entry, str) else (entry.get("value") if isinstance(entry, dict) else None)
+        if not isinstance(raw_val, str) or not raw_val.strip():
+            continue
+        cleaned = raw_val.strip()
+        # Filter regex/string-literal false positives returned by external reuse lint (e.g. r"SPDX-License-Identifier:\s*GPL-3.0-only")
+        if _INVALID_SPDX_LITERAL_RE.search(cleaned):
+            continue
+        values.append(cleaned)
     return values
 
 
@@ -326,7 +331,13 @@ class ReuseDetector(Detector):
             copyrights = _extract_values(file_entry.get("copyrights"))
             if not exprs:
                 continue
-            combined_expr = " AND ".join(dict.fromkeys(exprs))
+            unique_exprs = list(dict.fromkeys(e.strip() for e in exprs if isinstance(e, str) and e.strip()))
+            if len(unique_exprs) > 1:
+                combined_expr = " AND ".join(
+                    f"({e})" if " " in e else e for e in unique_exprs
+                )
+            else:
+                combined_expr = unique_exprs[0]
             sources = [
                 {
                     "source": e.get("source"),

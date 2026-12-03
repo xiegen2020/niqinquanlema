@@ -19,6 +19,7 @@ from .base import AvailabilityResult, Detector, RunContext, WorkspaceDetectorRes
 from .cli_tool import find_executable, run_cli
 from .icon_inspect import (
     _extract_svg_embedded_licenses_with_status,
+    _inspect_svg_embedded_rasters,
     _read_bounded_svg_text,
 )
 from .policy import (
@@ -33,6 +34,7 @@ if TYPE_CHECKING:
 
 FACE_NOTICE = "检测到人脸，可能涉及人像授权，请确认素材授权是否覆盖当前用途。"
 XMP_RE = re.compile(rb"<x:xmpmeta\b.*?</x:xmpmeta>", re.DOTALL | re.IGNORECASE)
+RDF_RE = re.compile(rb"<rdf:RDF\b.*?</rdf:RDF>", re.DOTALL | re.IGNORECASE)
 RIGHTS_XML_KEYS = (
     "rights",
     "usageterms",
@@ -329,10 +331,37 @@ def _builtin_image_metadata(path: Path) -> dict[str, Any]:
                             meta["fields"][f"png:{key.lower()}"] = val[:400]
             pos = data_end + 4
 
+    # WebP RIFF chunks: XMP / ICOP / IART / INAM
+    if len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        pos = 12
+        while pos + 8 <= len(raw):
+            chunk_id = raw[pos : pos + 4]
+            chunk_size = struct.unpack("<I", raw[pos + 4 : pos + 8])[0]
+            data_start = pos + 8
+            data_end = data_start + chunk_size
+            if data_end > len(raw):
+                break
+            chunk = raw[data_start:data_end]
+            if chunk_id == b"XMP ":
+                meta["fields"].update(_extract_xmp_fields(chunk))
+            elif chunk_id == b"ICOP":
+                val = chunk.rstrip(b"\x00").decode("utf-8", errors="replace").strip()
+                if val:
+                    meta["fields"]["webp:copyright"] = val[:400]
+            elif chunk_id == b"IART":
+                val = chunk.rstrip(b"\x00").decode("utf-8", errors="replace").strip()
+                if val:
+                    meta["fields"]["webp:artist"] = val[:400]
+            elif chunk_id == b"INAM":
+                val = chunk.rstrip(b"\x00").decode("utf-8", errors="replace").strip()
+                if val:
+                    meta["fields"]["webp:title"] = val[:400]
+            pos = data_end + (chunk_size & 1)
+
     # Generic XMP / IPTC / Pillow EXIF scan for raster images;
     # SVGs are handled strictly via the shared namespace-aware SVG extractor so unrelated namespaces never pollute license evidence!
     if ext != ".svg":
-        xmp_match = XMP_RE.search(raw)
+        xmp_match = XMP_RE.search(raw) or RDF_RE.search(raw)
         if xmp_match:
             meta["fields"].update(_extract_xmp_fields(xmp_match.group(0)))
         iptc_fields = _extract_iptc_fields(raw)
@@ -426,7 +455,17 @@ def _check_c2pa(
     if res.returncode != 0:
         stderr = (res.stderr or res.stdout).strip()[:300]
         lowered = stderr.lower()
-        if "no claim" in lowered or "no jumb" in lowered or "no manifest" in lowered or "not found" in lowered:
+        if (
+            "no claim" in lowered
+            or "no jumb" in lowered
+            or "no manifest" in lowered
+            or "not found" in lowered
+            or "remote" in lowered
+        ):
+            builtin_c2pa = _detect_c2pa_jumbf_builtin(path, meta_fields=meta_fields)
+            if isinstance(builtin_c2pa, dict) and builtin_c2pa.get("present"):
+                builtin_c2pa["c2patool_note"] = stderr
+                return builtin_c2pa
             return {"tool": "c2patool", "status": "no_manifest", "present": False, "note": stderr}
         return {"tool": "c2patool", "status": "error", "present": False, "error": stderr}
     try:
@@ -471,6 +510,35 @@ def _check_c2pa(
         return {"tool": "c2patool", "status": "error", "present": False, "error": "non-JSON output"}
 
 
+def _flatten_alpha_to_rgb(pil_image_mod: Any, img: Any) -> Any:
+    """Composite transparent RGBA/LA/palette images onto a solid white background so alpha visibility affects hashes."""
+    has_alpha = (
+        img.mode in {"RGBA", "LA", "PA"}
+        or (img.mode == "P" and "transparency" in (getattr(img, "info", None) or {}))
+    )
+    if has_alpha:
+        rgba = img.convert("RGBA")
+        bg = pil_image_mod.new("RGB", rgba.size, (255, 255, 255))
+        bg.paste(rgba, mask=rgba.getchannel("A"))
+        return bg
+    return img.convert("RGB")
+
+
+def _is_uniform_grayscale(gray_img: Any) -> bool:
+    """Return True for completely flat/blank/invisible solid-color frames whose degenerate 0-hash falsely matches sparse graphics."""
+    try:
+        lo, hi = gray_img.getextrema()
+        if int(hi) - int(lo) <= 2:
+            return True
+    except Exception:
+        pass
+    try:
+        stat_mod = importlib.import_module("PIL.ImageStat")
+        return float(stat_mod.Stat(gray_img).stddev[0]) < 2.0
+    except Exception:
+        return False
+
+
 def _compute_perceptual_hashes(path: Path) -> dict[str, Any] | None:
     if path.suffix.lower() == ".svg":
         return None
@@ -481,7 +549,8 @@ def _compute_perceptual_hashes(path: Path) -> dict[str, Any] | None:
     try:
         imagehash = importlib.import_module("imagehash")
         with pil_image.open(path) as img:
-            rgb = img.convert("RGB")
+            rgb = _flatten_alpha_to_rgb(pil_image, img)
+            is_uniform = _is_uniform_grayscale(rgb.convert("L"))
             ph = imagehash.phash(rgb)
             dh = imagehash.dhash(rgb)
             return {
@@ -493,16 +562,19 @@ def _compute_perceptual_hashes(path: Path) -> dict[str, Any] | None:
                 "_dhash_obj": dh,
                 "width": rgb.width,
                 "height": rgb.height,
+                "is_uniform": is_uniform,
             }
     except Exception:
         pass
     # Pure-Pillow + NumPy/OpenCV 64-bit 2D DCT pHash + dHash offline fallback when `imagehash` is not installed
     try:
         with pil_image.open(path) as img:
-            w, h = img.width, img.height
+            rgb = _flatten_alpha_to_rgb(pil_image, img)
+            w, h = rgb.width, rgb.height
             resampling = getattr(pil_image, "Resampling", pil_image)
             lanczos = getattr(resampling, "LANCZOS", getattr(pil_image, "ANTIALIAS", 1))
-            gray_img = img.convert("L")
+            gray_img = rgb.convert("L")
+            is_uniform = _is_uniform_grayscale(gray_img)
             gray_d = gray_img.resize((9, 8), lanczos)
             px_d = list(gray_d.getdata())
             d_bits = 0
@@ -576,6 +648,7 @@ def _compute_perceptual_hashes(path: Path) -> dict[str, Any] | None:
                 "_dhash_obj": dh_obj,
                 "width": w,
                 "height": h,
+                "is_uniform": is_uniform,
             }
     except Exception:
         return None
@@ -755,6 +828,27 @@ def _extract_declared_from_fields(fields: dict[str, Any]) -> tuple[str | None, s
     return license_val, author_val, source_val
 
 
+def _extract_all_declared_licenses_from_fields(fields: dict[str, Any]) -> list[str]:
+    """Collect ALL license/rights/usageterms declarations across PNG/XMP/EXIF/IPTC so conflicting NC/ND tags are never masked."""
+    all_licenses: list[str] = []
+    seen_lower: set[str] = set()
+    for key, raw_val in fields.items():
+        val = str(raw_val).strip()
+        if not val:
+            continue
+        lk = key.lower()
+        if _ICC_KEY_RE.search(lk):
+            continue
+        if any(tok in lk for tok in ("license", "usageterms")) or (
+            any(tok in lk for tok in ("copyright", "rights")) and _COPYRIGHT_LICENSE_HINT_RE.search(val)
+        ):
+            low = val.lower()
+            if low not in seen_lower:
+                seen_lower.add(low)
+                all_licenses.append(val)
+    return all_licenses
+
+
 class ImageInspectionDetector(Detector):
     """Image metadata (ExifTool/builtin), C2PA provenance, perceptual near-duplicates, minimal face notice, and ledger checks."""
 
@@ -779,7 +873,7 @@ class ImageInspectionDetector(Detector):
                 "ledger_fingerprint": self.rights_ledger.fingerprint(),
                 "c2pa_network_enabled": bool(network_enabled),
             },
-            rules_version="image-rules-2026-12-v9",
+            rules_version="image-rules-2026-12-v12",
         )
 
     def _resolve_tools(self) -> tuple[str | None, str | None]:
@@ -898,6 +992,7 @@ class ImageInspectionDetector(Detector):
             })
 
             meta_lic, meta_author, meta_src = _extract_declared_from_fields(meta.get("fields", {}))
+            raster_declared_licenses = _extract_all_declared_licenses_from_fields(meta.get("fields", {}))
             svg_embedded_licenses: list[str] = []
             svg_metadata_incomplete = False
             if item.absolute_path.suffix.lower() == ".svg":
@@ -905,9 +1000,57 @@ class ImageInspectionDetector(Detector):
                 svg_embedded_licenses, svg_xml_err = (
                     _extract_svg_embedded_licenses_with_status(svg_text) if svg_text else ([], False)
                 )
+                svg_raster_lics, _ = _inspect_svg_embedded_rasters(svg_text) if svg_text else ([], [])
+                for rl in svg_raster_lics:
+                    if rl.lower() not in {x.lower() for x in svg_embedded_licenses}:
+                        svg_embedded_licenses.append(rl)
                 svg_metadata_incomplete = bool(svg_trunc or svg_dec_err or svg_xml_err)
-                # For SVGs, derive license evidence EXCLUSIVELY from the namespace-aware SVG extractor
-                meta_lic = " AND ".join(svg_embedded_licenses) if svg_embedded_licenses else None
+                # For SVGs, derive license evidence EXCLUSIVELY from the namespace-aware SVG extractor + embedded rasters
+                meta_lic = (
+                    " AND ".join(f"({e})" if " " in e else e for e in svg_embedded_licenses)
+                    if len(svg_embedded_licenses) > 1
+                    else (svg_embedded_licenses[0] if svg_embedded_licenses else None)
+                )
+                embedded_declared_licenses = svg_embedded_licenses
+            else:
+                embedded_declared_licenses = raster_declared_licenses
+
+            eff_w = meta.get("width") or (phash_info.get("width") if phash_info else None)
+            eff_h = meta.get("height") or (phash_info.get("height") if phash_info else None)
+            is_raster = item.absolute_path.suffix.lower() != ".svg"
+            face_decode_failed = isinstance(face_info, dict) and face_info.get("status") in {"decode_failed", "error"}
+            has_any_metadata_signal = bool(meta_lic or embedded_declared_licenses or (c2pa and c2pa.get("present")))
+            if (
+                is_raster
+                and phash_info is None
+                and face_decode_failed
+                and not has_any_metadata_signal
+                and ledger_entry is None
+                and (eff_w is None or eff_h is None or not meta.get("fields"))
+            ):
+                if asset.asset_id not in failed_asset_ids:
+                    failed_asset_ids.append(asset.asset_id)
+                errors.append({
+                    "code": "image_decode_failed",
+                    "path": asset.path,
+                    "message": "图片文件无法解码（可能损坏、截断或非有效图像编码）",
+                    "retryable": False,
+                })
+                findings_by_asset.setdefault(asset.asset_id, []).append({
+                    "method": "image_decode",
+                    "status": "not_detectable",
+                    "risk": "not_assessable",
+                    "_skip_policy": True,
+                    "evidence": {
+                        "metadata_tool": meta.get("tool"),
+                        "face_signal_status": face_info.get("status") if isinstance(face_info, dict) else None,
+                        "c2pa_status": c2pa.get("status") if c2pa else "not_installed",
+                    },
+                    "missing_evidence": ["图片文件无法解码（可能损坏、截断或格式异常），无法执行元数据、感知哈希与人脸核查"],
+                    "recommendations": ["确认图片文件未损坏且编码有效后重新扫描"],
+                })
+                continue
+
             findings_by_asset.setdefault(asset.asset_id, []).append({
                 "method": "image_metadata_and_rights",
                 "candidate": {
@@ -918,8 +1061,16 @@ class ImageInspectionDetector(Detector):
                     "landing_page": ledger_entry.get("landing_page") if ledger_entry else None,
                 },
                 "license": {
-                    "declared": (ledger_entry.get("license") if ledger_entry else None) or meta_lic,
-                    "detected": None,
+                    "declared": (
+                        (ledger_entry.get("license") if ledger_entry else None)
+                        or meta_lic
+                        or (" AND ".join(embedded_declared_licenses) if embedded_declared_licenses else None)
+                    ),
+                    "detected": (
+                        " AND ".join(embedded_declared_licenses)
+                        if embedded_declared_licenses
+                        else meta_lic
+                    ),
                     "concluded": None,
                     "license_url": ledger_entry.get("license_url") if ledger_entry else None,
                     "conditions": [],
@@ -934,7 +1085,7 @@ class ImageInspectionDetector(Detector):
                     "c2pa_status": c2pa.get("status") if c2pa else "not_installed",
                     "perceptual_hash": phash_info["phash"] if phash_info else None,
                     "meta_declared_license": meta_lic,
-                    "embedded_declared_licenses": svg_embedded_licenses,
+                    "embedded_declared_licenses": embedded_declared_licenses,
                     "svg_metadata_incomplete": svg_metadata_incomplete,
                     "ledger_record": summarize_ledger_record(ledger_entry),
                     "ledger_match_basis": (
@@ -980,6 +1131,8 @@ class ImageInspectionDetector(Detector):
                         continue
                     ha = hash_entries[i]["hash"]
                     hb = hash_entries[j]["hash"]
+                    if ha.get("is_uniform") or hb.get("is_uniform"):
+                        continue
                     dist_p = int(ha["_phash_obj"] - hb["_phash_obj"])
                     dist_d = int(ha["_dhash_obj"] - hb["_dhash_obj"])
                     wa, h_a = ha.get("width") or 0, ha.get("height") or 0
@@ -1068,6 +1221,16 @@ class ImageInspectionDetector(Detector):
                 )
 
                 # Joint NC / ND / OR-alternative conflict from embedded metadata OR exact-SHA256 ledger -> confirmed_conflict
+                trigger_exprs: list[str] = []
+                if meta_state in {"conflict", "needs_info"}:
+                    for trig in (_meta_triggers or ([meta_declared] if meta_declared else [])):
+                        if isinstance(trig, str) and trig.strip() and trig.strip() not in trigger_exprs:
+                            trigger_exprs.append(trig.strip())
+                if ledger_state in {"conflict", "needs_info"} and isinstance(ledger_lic, str) and ledger_lic.strip():
+                    if ledger_lic.strip() not in trigger_exprs:
+                        trigger_exprs.append(ledger_lic.strip())
+                trigger_expr_str = " AND ".join(trigger_exprs) if trigger_exprs else None
+
                 if meta_state == "conflict" or ledger_state == "conflict":
                     extra_invalid: list[str] = []
                     if isinstance(ledger, dict):
@@ -1076,6 +1239,10 @@ class ImageInspectionDetector(Detector):
                     conds = sorted(set(meta_reasons) | set(ledger_reasons))
                     template["status"] = "confirmed_conflict"
                     template["risk"] = "high"
+                    if trigger_expr_str:
+                        template["license"]["detected"] = trigger_expr_str
+                        if not template["license"].get("declared"):
+                            template["license"]["declared"] = trigger_expr_str
                     template["license"]["concluded"] = None
                     template["license"]["conditions"] = conds
                     template["license"]["scope_checked"] = bool(
@@ -1102,6 +1269,10 @@ class ImageInspectionDetector(Detector):
                     conds = sorted(set(meta_reasons) | set(ledger_reasons))
                     template["status"] = "needs_information"
                     template["risk"] = "medium"
+                    if trigger_expr_str:
+                        template["license"]["detected"] = trigger_expr_str
+                        if not template["license"].get("declared"):
+                            template["license"]["declared"] = trigger_expr_str
                     template["license"]["concluded"] = None
                     template["license"]["conditions"] = conds
                     template["license"]["scope_checked"] = False

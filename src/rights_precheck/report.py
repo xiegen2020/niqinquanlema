@@ -318,6 +318,7 @@ def _review_csv(
     fields = [
         "entry_type", "entry_id", "location", "asset_id", "status", "risk",
         "rights_implicated", "reason", "recommendation",
+        "review_status", "reviewer", "notes", "expires_at",
     ]
     temporary = path.with_name(f"{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
     with temporary.open("w", encoding="utf-8", newline="") as target:
@@ -325,6 +326,7 @@ def _review_csv(
         writer.writeheader()
         for finding in findings:
             raw_loc = asset_paths.get(finding.asset_id, finding.asset_id)
+            waiver = finding.evidence.get("waiver") if isinstance(finding.evidence.get("waiver"), dict) else {}
             writer.writerow({
                 "entry_type": "finding",
                 "entry_id": _csv_safe(finding.finding_id),
@@ -335,6 +337,10 @@ def _review_csv(
                 "rights_implicated": _csv_safe(format_rights_summary(finding.rights_implicated)),
                 "reason": _csv_safe("；".join(finding.missing_evidence)),
                 "recommendation": _csv_safe("；".join(finding.recommendations)),
+                "review_status": _csv_safe(finding.review_status),
+                "reviewer": _csv_safe(waiver.get("reviewer") or ""),
+                "notes": _csv_safe(waiver.get("reason") or ""),
+                "expires_at": _csv_safe(waiver.get("expires_at") or ""),
             })
         for error in errors:
             writer.writerow({
@@ -347,6 +353,10 @@ def _review_csv(
                 "rights_implicated": "",
                 "reason": _csv_safe(error.message),
                 "recommendation": "Retry after correcting the error" if error.retryable else "Manual review",
+                "review_status": "unreviewed",
+                "reviewer": "",
+                "notes": "",
+                "expires_at": "",
             })
         for warning in warnings:
             writer.writerow({

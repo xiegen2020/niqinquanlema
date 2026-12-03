@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python-version: ["3.11", "3.12"]
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install package and test runner
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Check documentation and links
+        run: python scripts/check_docs.py
+
+      - name: Check packaged skill bundle sync
+        run: python scripts/package_skill.py --check
+
+      - name: Run unit and regression test suite
+        run: pytest -q
+
+      - name: Dogfood scan repository itself
+        run: |
+          python scripts/rights_precheck.py scan . --output .ci-dogfood-out --detectors code,icons --export-all

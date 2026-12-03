@@ -2501,9 +2501,17 @@
       "id": "microsoft_proprietary_system",
       "foundry": "Microsoft / 北大方正（微软专有系统字库）",
       "patterns": [
-        "(microsoft\\s*yahei|微软雅黑|msyh|(?<![a-z])(?:simhei|simsun|nsimsun|kaiti|fangsong)\\b|dengxian|等线|segoe\\s*ui|calibri|cambria|consolas|arial\\s+unicode|microsoft\\s+supplied\\s+font)"
+        "(microsoft\\s*yahei|微软雅黑|msyh|(?<![a-z])(?:simhei|simsun|nsimsun|kaiti|fangsong)\\b|dengxian|等线|segoe\\s*ui|calibri|cambria|consolas|arial\\s+unicode|microsoft\\s+supplied\\s+font|microsoft\\s+corp(?:oration)?\\.?[^|]{0,80}all\\s+rights\\s+reserved)"
       ],
       "risk_note": "Windows 预装系统字体须严格区分“已渲染内容输出”与“字库文件嵌入/再分发”：微软 Font FAQ 明确禁止未经另行授权提取、修改、Webfont 转换或打包分发字库文件本身；且微软雅黑等字形由微软委托北大方正设计，在部分商业宣传/独立发布场景存在字库厂商维权风险，请按具体版本许可条款核验或改用已审核开放字体"
+    },
+    {
+      "id": "urw_stephenson_classic",
+      "foundry": "URW / Stephenson Blake / Bitstream 经典商业字库",
+      "patterns": [
+        "(baskerville\\s+old\\s+face|baskoldface|stephenson\\s+blake|\\burw(?:\\+\\+|\\b)|bitstream\\s+inc\\.?|agfa\\s+monotype)"
+      ],
+      "risk_note": "URW / Stephenson Blake / Bitstream 经典商业字库（含 Windows 预装 Baskerville Old Face 等）受商业专有许可约束，禁止未经权利人书面授权提取、打包嵌入软件/网页或商业再分发"
     },
     {
       "id": "stone_type",

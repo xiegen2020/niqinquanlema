@@ -180,13 +180,15 @@ python "$SKILL_DIR/scripts/rights_precheck.py" font-db sync --profile zh-core
 常用可选参数：
 - `--rights-ledger "$LEDGER_JSON"` / `--lyrics-corpus "$LYRICS_JSON_OR_DIR"` / `--font-whitelist "$FONT_WHITELIST_JSON"` / `--font-corpus-dir "$LOCAL_FREE_FONTS_DIR"` / `--reference-corpus "$REF_DIR"` / `--search-config "$SEARCH_CFG_JSON"` / `--audio-recognition-config "$AUDIO_REC_CFG_JSON"`
 - `--detectors auto|none|all|code|icons|articles|audio|images|fonts|screen_font|video|<comma-list>`
-- `--export-spdx`（导出含 SHA-1 与 SHA-256 的 SPDX 2.3 JSON 补充件）
+- 合规交付物导出：`--export-spdx`（SPDX 2.3）、`--export-cyclonedx`（CycloneDX 1.5 SBOM，含锁文件传递依赖）、`--export-notices`（发版用 `THIRD-PARTY-NOTICES.md`）、`--export-sarif`（SARIF 2.1.0，支持 GitHub Code Scanning 及豁免抑制）、或 `--export-all` 一键全导出
+- 企业治理与 CI 门禁：`--policy "$POLICY_JSON_OR_YAML"`（自定义 `allow_licenses` / `deny_licenses` / `review_licenses` / `exceptions`）、`--waivers "$WAIVERS_JSON_OR_REVIEW_CSV"`（SHA-256 防篡改绑定与过期校验的人工复核豁免闭环）、`--fail-on none|low|medium|high`（命中未豁免风险时返回门禁退出码 `2`）、`--git-diff <ref>` / `--changed-only`（Git 增量扫描）、`--jobs <N>`（并发数）
+- 脚手架子命令（自动算 SHA-256 与双层结构，无需手写 JSON）：`ledger init/add`、`whitelist add`、`waiver apply --review-csv <review-queue.csv> --output <waivers.json>`
 - `--enable-stem-separation`（可选：配合 `RIGHTS_PRECHECK_DEMUCS_REPO` 本地权重仓库启用离线 Demucs 做深度视频人声/伴奏分离；绝不联网下载权重）
 - URL 快照、SearXNG、LRCLIB、AcoustID 与国内付费听歌识曲 API 等其他可选联网功能默认关闭。须明确要求，并同时开启 `--allow-network` 与使用场景中的 `allow_external_services: true`。相关可选参数包括 `--allow-lyrics-search`、`--allow-audio-recognition`、`--searxng-url` 和 `--allow-private-urls`。
 
 4. 解析 stdout JSON 摘要（含 `report_path` 与 `web_search_queries_path`），读取 `report.md` 汇报覆盖统计、高/中风险发现、**可能涉及的具体法定权利**与 `review-queue.csv`。
 5. **可选联网补查（宿主 Agent 优先）**：仅当用户明确要求补充联网核查（如搜歌词找对应歌曲、查歌曲版权方与商业授权、查未知文章原文出处或未知商业字体授权）时，优先由宿主 Agent 读取 `web-search-queries.json` 并调用**自身内置免费联网搜索工具**逐条核查；若宿主 Agent 无内置搜索，则提示用户按 `references/search-providers.template.json` 填入任一主流搜索 API 槽位。
-6. 退出码：`0` 完成；`4` `completed_with_errors`（读取部分报告并明确说明，**不自动重试**）；`2/3/5` 错误。
+6. 退出码：`0` 完成；`2` 命中 `--fail-on` 风险门禁（CI 阻断）；`4` `completed_with_errors`（读取部分报告并明确说明，**不自动重试**）；`3/5` 参数或运行时错误。
 
 ## 结论边界
 

@@ -12,6 +12,7 @@ from ..inventory import SPECIAL_CODE_FILENAMES
 from ..models import ComponentRecord, UsageContext
 from ..spdx_export import KNOWN_SPDX_BY_LOWER, LICENSE_REF_RE
 from .base import AvailabilityResult, Detector, RunContext, WorkspaceDetectorResult
+from .lockfile_deps import LOCKFILE_FILENAMES, evaluate_lockfile_finding, inspect_lockfile
 from .policy import (
     _extract_expr_atoms,
     classify_license_expression,
@@ -33,6 +34,7 @@ MAX_READ_BYTES = 512 * 1024
 
 LICENSE_TEXT_HINTS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("BUSL-1.1", ("business source license 1.1",)),
+    ("SUL-1.0", ("sustainable use license",)),
     ("FSL-1.1-ALv2", ("functional source license, version 1.1", "apache 2.0 future license")),
     ("FSL-1.1-ALv2", ("fsl-1.1-apache-2.0",)),
     ("FSL-1.1-ALv2", ("fsl-1.1-alv2",)),
@@ -47,19 +49,33 @@ LICENSE_TEXT_HINTS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("Elastic-2.0", ("elastic license 2.0",)),
     ("RSALv2", ("redis source available license", "rsalv2")),
     ("RSALv2", ("redis source available license 2.0",)),
+    ("LicenseRef-Timescale", ("timescale license",)),
+    ("LicenseRef-CockroachDB", ("cockroachdb software license",)),
+    ("LicenseRef-CockroachDB", ("cockroachdb enterprise license",)),
+    ("Ruby OR BSD-2-Clause", ("ruby is copyrighted free software", "2-clause bsdl")),
     ("Unlicense", ("this is free and unencumbered software released into the public domain",)),
+    ("PSF-2.0", ("psf license agreement for python",)),
+    ("PSF-2.0", ("python software foundation license version 2",)),
+    ("PSF-2.0", ("python software foundation license", "history of the software")),
+    ("BSL-1.0", ("boost software license - version 1.0",)),
+    ("BSL-1.0", ("boost software license", "permission is hereby granted, free of charge")),
+    ("EPL-2.0", ("eclipse public license - v 2.0",)),
+    ("EPL-2.0", ("eclipse public license 2.0",)),
+    ("Zlib", ("this software is provided 'as-is', without any express or implied warranty", "altered source versions must be plainly marked as such")),
     ("curl", ("permission to use, copy, modify, and distribute this software for any purpose with or without fee is hereby granted", "the name of a copyright holder shall not be used in advertising")),
     ("MIT", ("permission is hereby granted, free of charge", "the mit license")),
     ("MIT", ("permission is hereby granted, free of charge", "furnished to do so, subject to the following conditions")),
     ("Apache-2.0", ("apache license", "version 2.0, january 2004")),
     ("GPL-3.0-only", ("gnu general public license", "version 3, 29 june 2007")),
     ("AGPL-3.0-only", ("gnu affero general public license", "version 3, 19 november 2007")),
+    ("GPL-2.0-or-later", ("gnu general public license", "either version 2 of the license, or (at your option) any later version")),
     ("GPL-2.0-only", ("gnu general public license", "version 2, june 1991")),
     ("LGPL-2.1-only", ("gnu lesser general public license", "version 2.1, february 1999")),
     ("BSD-3-Clause", ("redistribution and use in source and binary forms", "neither the name of")),
     ("BSD-2-Clause", ("redistribution and use in source and binary forms", "redistributions in binary form")),
     ("ISC", ("permission to use, copy, modify, and/or distribute this software for any purpose",)),
     ("MPL-2.0", ("mozilla public license version 2.0",)),
+    ("MPL-2.0", ("mozilla public license, version 2.0",)),
     ("CC-BY-NC-SA-4.0", ("attribution-noncommercial-sharealike 4.0",)),
     ("CC-BY-NC-ND-4.0", ("attribution-noncommercial-noderivatives 4.0",)),
     ("CC-BY-SA-4.0", ("attribution-sharealike 4.0",)),
@@ -88,9 +104,13 @@ def _read_text_limited(path: Path) -> str | None:
     try:
         with path.open("rb") as source:
             chunk = source.read(MAX_READ_BYTES)
+        if chunk.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
+            return chunk.decode("utf-32", errors="replace")
+        if chunk.startswith((b"\xff\xfe", b"\xfe\xff")):
+            return chunk.decode("utf-16", errors="replace")
         if b"\x00" in chunk[:4096]:
             return None
-        return chunk.decode("utf-8", errors="replace")
+        return chunk.decode("utf-8-sig", errors="replace")
     except OSError:
         return None
 
@@ -106,6 +126,8 @@ def _license_hint_family(spdx_id: str) -> str:
         return "agpl-3.0"
     if spdx_id in {"GPL-3.0-only", "GPL-3.0-or-later"}:
         return "gpl-3.0"
+    if spdx_id in {"GPL-2.0-only", "GPL-2.0-or-later"}:
+        return "gpl-2.0"
     if spdx_id in {"LGPL-2.1-only", "LGPL-2.1-or-later"}:
         return "lgpl-2.1"
     if spdx_id.startswith("FSL-1.1"):
@@ -128,6 +150,9 @@ def _guess_license_file_hint(text: str) -> str | None:
             seen_families.add(family)
     if not distinct_matches:
         return None
+    if "PSF-2.0" in distinct_matches and "ISC" in distinct_matches:
+        # CPython's PSF-2.0 LICENSE quotes historical CWI/BeOpen wording that overlaps ISC boilerplate
+        distinct_matches = [m for m in distinct_matches if m != "ISC"]
     if len(distinct_matches) >= 2 and _MULTI_LICENSE_CHOICE_RE.search(lowered):
         return " OR ".join(distinct_matches)
     return distinct_matches[0]
@@ -240,7 +265,38 @@ def _parse_package_json(path: Path) -> dict[str, Any]:
     }
 
 
-def _parse_cargo_toml(path: Path) -> dict[str, Any]:
+def _resolve_cargo_workspace_package(path: Path, input_root: Path | None) -> dict[str, Any]:
+    """Walk ancestor Cargo.toml files up to input_root to resolve [workspace.package] inheritance."""
+    root_resolved = input_root.resolve() if input_root else None
+    cur = path.resolve().parent
+    while True:
+        parent = cur.parent
+        if parent == cur:
+            break
+        if root_resolved is not None:
+            try:
+                parent.relative_to(root_resolved)
+            except ValueError:
+                if parent != root_resolved:
+                    break
+        candidate = parent / "Cargo.toml"
+        if candidate.is_file():
+            ws_text = _read_text_limited(candidate)
+            if ws_text:
+                try:
+                    ws_data = tomllib.loads(ws_text)
+                except tomllib.TOMLDecodeError:
+                    ws_data = {}
+                ws_pkg = (ws_data.get("workspace") or {}).get("package") if isinstance(ws_data.get("workspace"), dict) else None
+                if isinstance(ws_pkg, dict):
+                    return ws_pkg
+        if root_resolved is not None and parent == root_resolved:
+            break
+        cur = parent
+    return {}
+
+
+def _parse_cargo_toml(path: Path, input_root: Path | None = None) -> dict[str, Any]:
     raw_text = _read_text_limited(path)
     if raw_text is None:
         return {}
@@ -250,19 +306,87 @@ def _parse_cargo_toml(path: Path) -> dict[str, Any]:
         return {"parse_error": str(exc)}
     package = data.get("package")
     if not isinstance(package, dict):
+        ws = data.get("workspace")
+        if isinstance(ws, dict) and isinstance(ws.get("package"), dict):
+            ws_pkg = ws["package"]
+            ws_lic = ws_pkg.get("license")
+            ws_declared = ws_lic.strip() if isinstance(ws_lic, str) and ws_lic.strip() else None
+            ws_deps = ws.get("dependencies") if isinstance(ws.get("dependencies"), dict) else {}
+            if ws_declared or ws_deps:
+                return {
+                    "ecosystem": "cargo",
+                    "name": path.parent.name,
+                    "version": ws_pkg.get("version") if isinstance(ws_pkg.get("version"), str) else None,
+                    "declared": ws_declared,
+                    "license_file": ws_pkg.get("license-file") if isinstance(ws_pkg.get("license-file"), str) else None,
+                    "dependency_count": len(ws_deps),
+                    "dependencies": sorted(ws_deps.keys())[:50],
+                }
         return {}
     raw_license = package.get("license")
     declared = raw_license.strip() if isinstance(raw_license, str) and raw_license.strip() else None
     license_file = package.get("license-file") if isinstance(package.get("license-file"), str) else None
+    raw_version = package.get("version")
+    version = raw_version if isinstance(raw_version, str) else None
+    if (
+        (isinstance(raw_license, dict) and raw_license.get("workspace") is True)
+        or (isinstance(package.get("license-file"), dict) and package["license-file"].get("workspace") is True)
+        or (isinstance(raw_version, dict) and raw_version.get("workspace") is True)
+    ):
+        ws_pkg = _resolve_cargo_workspace_package(path, input_root)
+        if not declared and isinstance(raw_license, dict) and raw_license.get("workspace") is True:
+            ws_lic = ws_pkg.get("license")
+            if isinstance(ws_lic, str) and ws_lic.strip():
+                declared = ws_lic.strip()
+        if not license_file and isinstance(package.get("license-file"), dict) and package["license-file"].get("workspace") is True:
+            ws_lf = ws_pkg.get("license-file")
+            if isinstance(ws_lf, str) and ws_lf.strip():
+                license_file = ws_lf.strip()
+        if not version and isinstance(raw_version, dict) and raw_version.get("workspace") is True:
+            ws_ver = ws_pkg.get("version")
+            if isinstance(ws_ver, str) and ws_ver.strip():
+                version = ws_ver.strip()
     deps = data.get("dependencies") if isinstance(data.get("dependencies"), dict) else {}
     return {
         "ecosystem": "cargo",
         "name": package.get("name"),
-        "version": package.get("version"),
+        "version": version,
         "declared": declared,
         "license_file": license_file,
         "dependency_count": len(deps),
         "dependencies": sorted(deps.keys())[:50],
+    }
+
+
+def _parse_composer_json(path: Path) -> dict[str, Any]:
+    raw_text = _read_text_limited(path)
+    if raw_text is None:
+        return {}
+    try:
+        data = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        return {"parse_error": str(exc)}
+    if not isinstance(data, dict):
+        return {}
+    raw_license = data.get("license")
+    declared: str | None = None
+    if isinstance(raw_license, str) and raw_license.strip():
+        declared = raw_license.strip()
+    elif isinstance(raw_license, list):
+        parts = [str(item).strip() for item in raw_license if isinstance(item, str) and item.strip()]
+        if parts:
+            declared = " OR ".join(parts)
+    req = data.get("require") if isinstance(data.get("require"), dict) else {}
+    req_dev = data.get("require-dev") if isinstance(data.get("require-dev"), dict) else {}
+    direct_deps = sorted(k for k in req.keys() if not k.lower().startswith(("php", "ext-", "lib-", "composer-")))
+    return {
+        "ecosystem": "composer",
+        "name": data.get("name"),
+        "version": data.get("version"),
+        "declared": declared,
+        "dependency_count": len(direct_deps),
+        "dev_dependency_count": len(req_dev),
+        "dependencies": direct_deps[:50],
     }
 
 
@@ -271,10 +395,13 @@ def _parse_go_mod(path: Path) -> dict[str, Any]:
     if raw_text is None:
         return {}
     module_name: str | None = None
-    deps: list[str] = []
+    direct_deps: list[str] = []
+    indirect_deps: list[str] = []
     in_require = False
     for raw_line in raw_text.splitlines():
-        line = raw_line.split("//", 1)[0].strip()
+        code_part, sep, comment_part = raw_line.partition("//")
+        line = code_part.strip()
+        is_indirect = bool(sep and re.search(r"\bindirect\b", comment_part, re.IGNORECASE))
         if not line:
             continue
         if line.startswith("module "):
@@ -284,19 +411,24 @@ def _parse_go_mod(path: Path) -> dict[str, Any]:
         elif in_require and line == ")":
             in_require = False
         elif in_require:
-            deps.append(line.split()[0])
+            dep_mod = line.split()[0]
+            (indirect_deps if is_indirect else direct_deps).append(dep_mod)
         elif line.startswith("require "):
             parts = line.split()
             if len(parts) >= 2:
-                deps.append(parts[1])
+                (indirect_deps if is_indirect else direct_deps).append(parts[1])
     return {
         "ecosystem": "golang",
         "name": module_name,
         "version": None,
         "declared": None,
-        "dependency_count": len(deps),
-        "dependencies": deps[:50],
+        "dependency_count": len(direct_deps),
+        "indirect_dependency_count": len(indirect_deps),
+        "dependencies": direct_deps[:50],
     }
+
+
+_VALID_SPDX_HEADER_EXPR_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.+() \t-]{0,160}$")
 
 
 def _scan_header_declarations(path: Path) -> dict[str, Any]:
@@ -308,15 +440,19 @@ def _scan_header_declarations(path: Path) -> dict[str, Any]:
     for line_number, line in enumerate(raw_text.splitlines()[:MAX_HEADER_LINES], start=1):
         for match in SPDX_LICENSE_RE.finditer(line):
             expr = match.group(1).strip().rstrip("*/").strip()
-            if expr:
+            if expr and _VALID_SPDX_HEADER_EXPR_RE.fullmatch(expr):
                 spdx_licenses.append({"expression": expr, "line": line_number, "text": line.strip()[:200]})
         spdx_copy = SPDX_COPYRIGHT_RE.search(line)
         if spdx_copy:
-            copyrights.append({"holder": spdx_copy.group(1).strip(), "line": line_number, "source": "spdx"})
+            holder = spdx_copy.group(1).strip()
+            if holder and not any(tok in holder for tok in ("\\s", "\\r", "\\n", "[^")):
+                copyrights.append({"holder": holder, "line": line_number, "source": "spdx"})
             continue
         plain_copy = COPYRIGHT_RE.search(line)
         if plain_copy:
-            copyrights.append({"holder": plain_copy.group(1).strip(), "line": line_number, "source": "header"})
+            holder = plain_copy.group(1).strip()
+            if holder and not any(tok in holder for tok in ("\\s", "\\r", "\\n", "[^")):
+                copyrights.append({"holder": holder, "line": line_number, "source": "header"})
     return {"spdx_licenses": spdx_licenses, "copyrights": copyrights}
 
 
@@ -331,7 +467,7 @@ class BuiltinCodeDeclarationDetector(Detector):
             scope="workspace",
             requires_network=False,
             context_sensitive=False,
-            rules_version="builtin-2026-12-v4",
+            rules_version="builtin-2026-12-v9",
         )
 
     def check_available(self) -> AvailabilityResult:
@@ -363,6 +499,9 @@ class BuiltinCodeDeclarationDetector(Detector):
         raw_headers: list[dict[str, Any]] = []
         raw_license_files: list[dict[str, Any]] = []
         declared_expressions: dict[str, list[str]] = {}
+        scoped_declarations: list[dict[str, Any]] = []
+        verbatim_license_findings: list[tuple[str, str, str, dict[str, Any]]] = []
+        manifest_grants_by_dir: dict[str, list[str]] = {}
 
         top_level_license_items: list[InventoryItem] = []
         has_substantive_code = False
@@ -386,20 +525,23 @@ class BuiltinCodeDeclarationDetector(Detector):
 
             if reuse_id or (is_top_level and (
                 lower_name in {
+                    "bsdl",
                     "license", "license.md", "license.txt", "license.rst",
                     "copying", "copying.md", "copying.txt",
                     "unlicense", "unlicense.md", "unlicense.txt",
                 }
-                or lower_name.startswith(("license-", "license_", "copying.", "copying-", "unlicense-", "unlicense_"))
+                or lower_name.startswith(("license-", "license_", "license.", "copying.", "copying-", "unlicense-", "unlicense_"))
             )):
                 top_level_license_items.append(item)
             if lower_name in {"notice", "notice.md", "notice.txt"} or rel_path.lower().endswith("/notice"):
                 has_notice_file = True
 
             # 1. Inspect LICENSE / COPYING / *.license files for heuristic text hint
+            dir_key = path.parent.as_posix()
             if item.asset.metadata.get("license_artifact"):
                 text = _read_text_limited(item.absolute_path) or ""
                 spdx_matches = [expression for m in SPDX_LICENSE_RE.finditer(text) if (expression := m.group(1).strip())]
+                from_verbatim = not spdx_matches and not reuse_id
                 hint = spdx_matches[0] if spdx_matches else reuse_id or _guess_license_file_hint(text)
                 raw_license_files.append({"path": rel_path, "hint": hint, "spdx_matches": spdx_matches})
                 if hint:
@@ -408,8 +550,7 @@ class BuiltinCodeDeclarationDetector(Detector):
                         fragments = [rel_path]
                     if not fragments:
                         fragments = _extract_license_hint_fragments(text, hint)
-                    declared_expressions.setdefault(hint, []).append(rel_path)
-                    findings_by_asset.setdefault(item.asset.asset_id, []).append({
+                    lic_finding: dict[str, Any] = {
                         "method": "license_file_declaration",
                         "license": {
                             "declared": hint,
@@ -429,7 +570,12 @@ class BuiltinCodeDeclarationDetector(Detector):
                             "database": "builtin-heuristic-headers",
                             "limitations": ["仅做关键词提示，不能替代 ScanCode 全文许可证规则匹配"],
                         },
-                    })
+                    }
+                    findings_by_asset.setdefault(item.asset.asset_id, []).append(lic_finding)
+                    scope_rec = {"dir": dir_key, "kind": "license_file", "path": rel_path, "expr": hint}
+                    scoped_declarations.append(scope_rec)
+                    if from_verbatim:
+                        verbatim_license_findings.append((dir_key, rel_path, hint, lic_finding))
                 elif lower_name.startswith(("license", "copying", "unlicense")):
                     findings_by_asset.setdefault(item.asset.asset_id, []).append({
                         "method": "license_file_declaration",
@@ -456,7 +602,9 @@ class BuiltinCodeDeclarationDetector(Detector):
             elif lower_name == "package.json":
                 manifest_info = _parse_package_json(item.absolute_path)
             elif lower_name == "cargo.toml":
-                manifest_info = _parse_cargo_toml(item.absolute_path)
+                manifest_info = _parse_cargo_toml(item.absolute_path, run_ctx.input_root)
+            elif lower_name == "composer.json":
+                manifest_info = _parse_composer_json(item.absolute_path)
             elif lower_name == "go.mod":
                 manifest_info = _parse_go_mod(item.absolute_path)
 
@@ -476,16 +624,32 @@ class BuiltinCodeDeclarationDetector(Detector):
                 else:
                     declared = manifest_info.get("declared")
                     if declared:
-                        declared_expressions.setdefault(declared, []).append(rel_path)
+                        manifest_grants_by_dir.setdefault(dir_key, []).append(declared)
+                        scoped_declarations.append({"dir": dir_key, "kind": "package_manifest", "path": rel_path, "expr": declared})
                     dep_count = int(manifest_info.get("dependency_count") or 0)
+                    indirect_count = int(manifest_info.get("indirect_dependency_count") or 0)
                     missing: list[str] = []
                     recs: list[str] = []
                     if not declared and lower_name != "go.mod":
                         missing.append(f"{lower_name} 中未声明 license 字段")
                         recs.append(f"在 {rel_path} 中补充明确的 SPDX 许可证声明")
-                    if dep_count > 0:
-                        missing.append(f"发现 {dep_count} 个直接依赖，但当前未执行传递依赖与源码下载解析")
+                    if dep_count > 0 or indirect_count > 0:
+                        if indirect_count > 0:
+                            missing.append(
+                                f"发现 {dep_count} 个直接依赖与 {indirect_count} 个间接依赖（// indirect），但当前未执行传递依赖与源码下载解析"
+                            )
+                        else:
+                            missing.append(f"发现 {dep_count} 个直接依赖，但当前未执行传递依赖与源码下载解析")
                         recs.append("接入 ORT 或对已落地依赖源码运行 ScanCode 核验第三方依赖许可")
+                    ev_payload: dict[str, Any] = {
+                        "raw_score": None,
+                        "calibrated_confidence": None,
+                        "ecosystem": manifest_info.get("ecosystem"),
+                        "dependency_count": dep_count,
+                        "dependencies_sample": manifest_info.get("dependencies", []),
+                    }
+                    if indirect_count > 0:
+                        ev_payload["indirect_dependency_count"] = indirect_count
                     findings_by_asset.setdefault(item.asset.asset_id, []).append({
                         "method": "package_manifest_declaration",
                         "candidate": {
@@ -503,13 +667,7 @@ class BuiltinCodeDeclarationDetector(Detector):
                             "conditions": [],
                             "scope_checked": False,
                         },
-                        "evidence": {
-                            "raw_score": None,
-                            "calibrated_confidence": None,
-                            "ecosystem": manifest_info.get("ecosystem"),
-                            "dependency_count": dep_count,
-                            "dependencies_sample": manifest_info.get("dependencies", []),
-                        },
+                        "evidence": ev_payload,
                         "coverage": {
                             "database": "builtin-manifest-parser",
                             "limitations": ["仅解析项目声明的直接清单字段，不下载或扫描传递依赖源码"],
@@ -518,6 +676,71 @@ class BuiltinCodeDeclarationDetector(Detector):
                         "recommendations": recs,
                     })
 
+            # 2b. Parse lockfiles offline for transitive dependencies (package-lock, pnpm, Cargo.lock, go.sum, uv/poetry, composer.lock)
+            if lower_name in LOCKFILE_FILENAMES:
+                lock_info = inspect_lockfile(item.absolute_path, run_ctx.input_root)
+                if lock_info:
+                    raw_manifests.append({"path": rel_path, "kind": "lockfile", **lock_info})
+                    if "parse_error" in lock_info:
+                        findings_by_asset.setdefault(item.asset.asset_id, []).append({
+                            "method": "lockfile_parse",
+                            "status": "not_detectable",
+                            "risk": "not_assessable",
+                            "_skip_policy": True,
+                            "evidence": {"parse_error": lock_info["parse_error"], "ecosystem": lock_info.get("ecosystem")},
+                            "missing_evidence": [f"锁文件解析失败：{lock_info['parse_error']}"],
+                            "recommendations": ["修复锁文件格式后重新扫描"],
+                        })
+                    elif int(lock_info.get("total_packages") or 0) > 0:
+                        dist_exprs = list((lock_info.get("license_distribution") or {}).keys())
+                        summary_lic = (
+                            " AND ".join(f"({e})" if " " in e else e for e in dist_exprs[:12])
+                            if dist_exprs
+                            else None
+                        )
+                        lock_ev: dict[str, Any] = {
+                            "raw_score": None,
+                            "calibrated_confidence": None,
+                            "ecosystem": lock_info.get("ecosystem"),
+                            "total_packages": lock_info["total_packages"],
+                            "resolved_license_count": lock_info["resolved_license_count"],
+                            "unresolved_license_count": lock_info["unresolved_license_count"],
+                            "license_distribution": lock_info["license_distribution"],
+                            "high_risk_packages": lock_info["high_risk_packages"],
+                            "copyleft_packages": lock_info["copyleft_packages"],
+                            "unresolved_sample": lock_info["unresolved_sample"],
+                            "packages": lock_info["packages"],
+                            "packages_truncated": bool(lock_info.get("packages_truncated")),
+                            "max_packages_limit": lock_info.get("max_packages_limit"),
+                        }
+                        for extra_k in ("go_mod_reconciled", "selected_direct_count", "selected_indirect_count", "checksum_only_count"):
+                            if extra_k in lock_info:
+                                lock_ev[extra_k] = lock_info[extra_k]
+                        findings_by_asset.setdefault(item.asset.asset_id, []).append({
+                            "method": "lockfile_transitive_dependencies",
+                            "_lockfile_eval": True,
+                            "candidate": {
+                                "title": f"{lock_info.get('ecosystem')} lockfile ({lock_info['total_packages']} deps)",
+                                "version": None,
+                                "author": None,
+                                "source_url": None,
+                                "landing_page": None,
+                            },
+                            "license": {
+                                "declared": None,
+                                "detected": summary_lic,
+                                "concluded": None,
+                                "license_url": None,
+                                "conditions": [],
+                                "scope_checked": False,
+                            },
+                            "evidence": lock_ev,
+                            "coverage": {
+                                "database": "builtin-offline-lockfile-parser",
+                                "limitations": ["纯离线解析锁文件字段及工作区内已落地的 node_modules/vendor/.venv；未落地的远程包需本地安装或接入 ORT 补齐"],
+                            },
+                        })
+
             # 3. Scan source/text header SPDX & Copyright lines
             if item.asset.kind == "code" and not item.asset.metadata.get("license_artifact"):
                 header = _scan_header_declarations(item.absolute_path)
@@ -525,7 +748,7 @@ class BuiltinCodeDeclarationDetector(Detector):
                     raw_headers.append({"path": rel_path, **header})
                 for spdx_hit in header["spdx_licenses"]:
                     expr = spdx_hit["expression"]
-                    declared_expressions.setdefault(expr, []).append(rel_path)
+                    scoped_declarations.append({"dir": dir_key, "kind": "source_header", "path": rel_path, "expr": expr})
                     authors = [entry["holder"] for entry in header["copyrights"]]
                     findings_by_asset.setdefault(item.asset.asset_id, []).append({
                         "method": "spdx_header_declaration",
@@ -557,7 +780,24 @@ class BuiltinCodeDeclarationDetector(Detector):
                         },
                     })
 
-        # 4. Workspace-level checks: missing LICENSE, missing NOTICE for Apache-2.0, conflicting declarations
+        # 3b. C4: Reconcile verbatim GPL/AGPL/LGPL license-text '-only' guesses against same-directory operative manifest '-or-later' grants
+        for v_dir, v_path, v_hint, v_finding in verbatim_license_findings:
+            if not v_hint.endswith("-only"):
+                continue
+            or_later = f"{v_hint[:-5]}-or-later"
+            dir_grants = manifest_grants_by_dir.get(v_dir, [])
+            if any(or_later.lower() in _extract_expr_atoms(g)[0] for g in dir_grants):
+                v_finding["license"]["declared"] = or_later
+                v_finding["evidence"]["reconciled_from_manifest_grant"] = True
+                v_finding["evidence"]["verbatim_text_guess"] = v_hint
+                for srec in scoped_declarations:
+                    if srec["path"] == v_path and srec["expr"] == v_hint:
+                        srec["expr"] = or_later
+
+        for srec in scoped_declarations:
+            declared_expressions.setdefault(srec["expr"], []).append(srec["path"])
+
+        # 4. Workspace-level checks: missing LICENSE, missing NOTICE for Apache-2.0, scoped vs cross-scope declarations
         workspace_findings: list[dict[str, Any]] = []
         if has_substantive_code and not top_level_license_items:
             workspace_findings.append({
@@ -594,20 +834,41 @@ class BuiltinCodeDeclarationDetector(Detector):
                 "recommendations": ["核实上游或本项目是否包含需保留的 Apache-2.0 NOTICE 声明"],
             })
 
+        # C2: Distinguish genuine same-package/same-directory declaration conflicts from legitimate cross-file / vendored multi-license coexistence
+        same_scope_conflicts: dict[str, dict[str, list[str]]] = {}
+        by_dir_pkg: dict[str, dict[str, list[str]]] = {}
+        for srec in scoped_declarations:
+            if srec["kind"] in {"license_file", "package_manifest"}:
+                by_dir_pkg.setdefault(srec["dir"], {}).setdefault(srec["expr"], []).append(srec["path"])
+        for d_key, expr_map in by_dir_pkg.items():
+            d_exprs = sorted(expr_map)
+            if len(d_exprs) > 1 and any(
+                not expressions_compatible_for_conflict(d_exprs[i], d_exprs[j])
+                for i in range(len(d_exprs))
+                for j in range(i + 1, len(d_exprs))
+            ):
+                same_scope_conflicts[d_key] = expr_map
+
         expr_list = sorted(declared_expressions)
-        has_incompatible_pair = False
-        for i in range(len(expr_list)):
-            for j in range(i + 1, len(expr_list)):
-                if not expressions_compatible_for_conflict(expr_list[i], expr_list[j]):
-                    has_incompatible_pair = True
-                    break
-            if has_incompatible_pair:
-                break
-        if len(declared_expressions) > 1 and has_incompatible_pair:
+        has_any_incompatible_pair = any(
+            not expressions_compatible_for_conflict(expr_list[i], expr_list[j])
+            for i in range(len(expr_list))
+            for j in range(i + 1, len(expr_list))
+        )
+
+        if same_scope_conflicts:
+            conflict_expr_map: dict[str, list[str]] = {}
+            for expr_map in same_scope_conflicts.values():
+                for e_k, p_list in expr_map.items():
+                    conflict_expr_map.setdefault(e_k, []).extend(p_list)
+            sorted_exprs = sorted(conflict_expr_map)
+            joined_conflict = " AND ".join(
+                f"({e})" if " " in e else e for e in sorted_exprs
+            )
             workspace_findings.append({
                 "method": "workspace_declaration_conflict",
                 "license": {
-                    "declared": " AND ".join(sorted(declared_expressions)),
+                    "declared": joined_conflict,
                     "detected": None,
                     "concluded": None,
                     "license_url": None,
@@ -618,13 +879,44 @@ class BuiltinCodeDeclarationDetector(Detector):
                     "raw_score": None,
                     "calibrated_confidence": None,
                     "license_conflict": True,
+                    "conflict_scope": "same_package_or_root_scope",
+                    "declarations_by_expression": conflict_expr_map,
+                    "conflicting_directories": sorted(same_scope_conflicts),
+                },
+                "missing_evidence": [
+                    f"同目录包清单与许可文件存在冲突声明：{', '.join(sorted_exprs)}"
+                ],
+                "recommendations": [
+                    "核对同一包/根目录下的 LICENSE 文件与包清单声明是否一致，消除同作用域许可冲突"
+                ],
+            })
+        elif len(declared_expressions) > 1 and has_any_incompatible_pair:
+            sorted_exprs = sorted(declared_expressions)
+            workspace_findings.append({
+                "method": "workspace_mixed_license_inventory",
+                "status": "needs_information",
+                "risk": "medium",
+                "_skip_policy": True,
+                "license": {
+                    "declared": None,
+                    "detected": " AND ".join(f"({e})" if " " in e else e for e in sorted_exprs),
+                    "concluded": None,
+                    "license_url": None,
+                    "conditions": ["multi_license_compatibility_review"],
+                    "scope_checked": False,
+                },
+                "evidence": {
+                    "raw_score": None,
+                    "calibrated_confidence": None,
+                    "license_conflict": False,
+                    "conflict_scope": "cross_file_or_subcomponent_coexistence",
                     "declarations_by_expression": declared_expressions,
                 },
                 "missing_evidence": [
-                    f"仓库内检测到多类可能冲突的许可声明：{', '.join(sorted(declared_expressions))}"
+                    f"仓库不同文件/子组件分别声明了多类许可证（{', '.join(sorted_exprs)}）；各文件独立许可可以共存，但对外合并分发须复核跨组件兼容性"
                 ],
                 "recommendations": [
-                    "逐项核对顶层 LICENSE、包清单与各源码文件的 SPDX 声明，确认兼容关系并完成人工复核"
+                    "按组件/目录边界确认各自适用许可与链接/组合兼容性，并保留对应文件或子目录的原始版权声明"
                 ],
             })
 
@@ -651,8 +943,12 @@ class BuiltinCodeDeclarationDetector(Detector):
     ) -> WorkspaceDetectorResult:
         evaluated_map: dict[str, list[dict[str, Any]]] = {}
         for asset_key, templates in result.findings_by_asset.items():
-            evaluated_map[asset_key] = [
-                normalize_license_fields(deepcopy(template), usage, source_kind="declaration_only")
-                for template in templates
-            ]
+            out_list: list[dict[str, Any]] = []
+            for template in templates:
+                copied = deepcopy(template)
+                if copied.pop("_lockfile_eval", False):
+                    out_list.append(evaluate_lockfile_finding(copied, usage))
+                else:
+                    out_list.append(normalize_license_fields(copied, usage, source_kind="declaration_only"))
+            evaluated_map[asset_key] = out_list
         return WorkspaceDetectorResult(raw=result.raw, findings_by_asset=evaluated_map)

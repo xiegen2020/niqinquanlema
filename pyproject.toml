@@ -4,10 +4,63 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "rights-precheck"
-version = "0.1.0"
-description = "Local, evidence-first cross-media rights and license precheck"
+version = "0.2.0"
+description = "Local, free-first, evidence-first cross-media copyright, trademark, and license precheck"
+readme = "README.md"
+license = { file = "LICENSE" }
 requires-python = ">=3.11"
 dependencies = []
+
+[project.optional-dependencies]
+articles = [
+    "rapidfuzz>=3.0",
+    "datasketch>=1.6",
+    "trafilatura>=1.8.0",
+    "extruct>=0.16",
+    "pypdf>=4.0",
+]
+images = [
+    "Pillow>=10.0",
+    "ImageHash>=4.3",
+    "opencv-python>=4.9",
+]
+fonts = [
+    "fonttools>=4.50",
+    "brotli>=1.1",
+    "Pillow>=10.0",
+    "rapidocr-onnxruntime>=1.3",
+    "scikit-learn>=1.4",
+]
+audio = [
+    "faster-whisper>=1.0",
+]
+video = [
+    "pysubs2>=1.7",
+    "scenedetect>=0.6",
+    "rapidocr-onnxruntime>=1.3",
+    "scikit-learn>=1.4",
+    "opencv-python>=4.9",
+]
+full = [
+    "rapidfuzz>=3.0",
+    "datasketch>=1.6",
+    "trafilatura>=1.8.0",
+    "extruct>=0.16",
+    "pypdf>=4.0",
+    "Pillow>=10.0",
+    "ImageHash>=4.3",
+    "opencv-python>=4.9",
+    "fonttools>=4.50",
+    "brotli>=1.1",
+    "rapidocr-onnxruntime>=1.3",
+    "scikit-learn>=1.4",
+    "faster-whisper>=1.0",
+    "pysubs2>=1.7",
+    "scenedetect>=0.6",
+]
+dev = [
+    "pytest>=8.0",
+]
 
 [project.scripts]
 rights-precheck = "rights_precheck.cli:main"

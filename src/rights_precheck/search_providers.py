@@ -392,10 +392,26 @@ _QUERY_SCRIPT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 
+_WHISPER_SUBTITLE_HALLUCINATION_RE = re.compile(
+    r"(?:"
+    r"редактор\s+субтитров|корректор\s+[а-яё]\.|субтитры\s+(?:делал|сделал|создавал|подогнал)|подпишитесь\s+на\s+канал|"
+    r"субтитры\s+добавил|продолжение\s+следует|"
+    r"amara\.org|subtitles\s+by|captioned\s+by|thanks\s+for\s+watching|thank\s+you\s+for\s+watching|"
+    r"请不吝点赞|订阅转发|打赏支持|字幕由.*提供|感谢观看|谢谢观看|"
+    r"ご視聴ありがとうございました|チャンネル登録|"
+    r"시청해\s*주셔서\s*감사합니다|구독과\s*좋아요|"
+    r"untertitel\s+(?:von|im\s+auftrag)|sous-titres\s+r[ée]alis[ée]s\s+par|subt[íi]tulos\s+realizados\s+por"
+    r")",
+    re.IGNORECASE,
+)
+
+
 def _is_garbled_query_text(text: str) -> bool:
     if not text or not text.strip():
         return True
     if len(_QUERY_ZERO_WIDTH_RE.findall(text)) >= 2:
+        return True
+    if _WHISPER_SUBTITLE_HALLUCINATION_RE.search(text):
         return True
     scripts = {name for name, pat in _QUERY_SCRIPT_PATTERNS if pat.search(text)}
     if len(scripts) >= 3:
@@ -511,7 +527,7 @@ def build_web_search_queries(
                                 "purpose": "核查疑似演讲/访谈/口播音频的原始出处与授权许可",
                             },
                         )
-                else:
+                elif not has_song_match:
                     for seg in transcripts[:6]:
                         if not isinstance(seg, dict):
                             continue

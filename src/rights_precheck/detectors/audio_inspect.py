@@ -34,7 +34,10 @@ from ..snapshot import SnapshotError, fetch_json_pinned
 from .base import AvailabilityResult, Detector, RunContext, WorkspaceDetectorResult
 from .cli_tool import find_executable, run_cli
 from .ffmpeg_utils import ffmpeg_component_record, ffprobe_media, inspect_ffmpeg_build
-from .policy import classify_license_expression
+from .policy import (
+    classify_license_expression,
+    evaluate_conjunctive_usage_restrictions,
+)
 
 if TYPE_CHECKING:
     from ..inventory import InventoryItem
@@ -236,7 +239,14 @@ def _fallback_wav_probe(path: Path) -> dict[str, Any] | None:
 
 def _extract_audio_metadata(path: Path, ffmpeg_build: dict[str, Any]) -> dict[str, Any]:
     if ffmpeg_build.get("ffprobe_path"):
-        payload = ffprobe_media(path)
+        try:
+            payload = ffprobe_media(path)
+        except Exception as exc:
+            return {
+                "tool": "ffprobe",
+                "failed": True,
+                "failure_reason": f"ffprobe 探测音频失败（文件可能损坏或格式不支持）：{exc}",
+            }
         fmt = payload.get("format") or {}
         streams = payload.get("streams") or []
         audio_stream = next((s for s in streams if isinstance(s, dict) and s.get("codec_type") == "audio"), {})
@@ -467,12 +477,28 @@ def whisper_capability_fingerprint() -> dict[str, Any]:
     }
 
 
+_WHISPER_SUBTITLE_CREDIT_RE = re.compile(
+    r"(?:"
+    r"редактор\s+субтитров|корректор\s+[а-яё]\.|субтитры\s+(?:делал|сделал|создавал|подогнал|добавил)|"
+    r"подпишитесь\s+на\s+канал|продолжение\s+следует|"
+    r"amara\.org|subtitles\s+by|captioned\s+by|thanks\s+for\s+watching|thank\s+you\s+for\s+watching|"
+    r"请不吝点赞|订阅转发|打赏支持|字幕由.*提供|感谢观看|谢谢观看|"
+    r"ご視聴ありがとうございました|チャンネル登録|"
+    r"시청해\s*주셔서\s*감사합니다|구독과\s*좋아요|"
+    r"untertitel\s+(?:von|im\s+auftrag)|sous-titres\s+r[ée]alis[ée]s\s+par|subt[íi]tulos\s+realizados\s+por"
+    r")",
+    re.IGNORECASE,
+)
+
+
 def _is_whisper_hallucination(text: str, seg: Any) -> bool:
-    """Filter obvious Whisper silence/music/mixed-script hallucination loops while keeping genuine short lyric lines."""
+    """Filter obvious Whisper silence/music/mixed-script/subtitle-credit hallucination loops while keeping genuine short lyric lines."""
     cleaned = text.strip()
     if not cleaned:
         return True
     if _is_garbled_asr_text(cleaned):
+        return True
+    if _WHISPER_SUBTITLE_CREDIT_RE.search(cleaned):
         return True
     no_speech = getattr(seg, "no_speech_prob", None)
     if isinstance(no_speech, (int, float)) and float(no_speech) >= 0.88:
@@ -937,7 +963,7 @@ class AudioInspectionDetector(Detector):
                 ),
                 "whisper_fingerprint": whisper_fp,
             },
-            rules_version="audio-rules-2026-12-v17",
+            rules_version="audio-rules-2026-12-v20",
         )
 
     def _get_build_info(self) -> dict[str, Any]:
@@ -1033,7 +1059,9 @@ class AudioInspectionDetector(Detector):
             asset = item.asset
             audio_role = str(asset.metadata.get("audio_role") or "standalone_audio")
             derived_from_video = bool(
-                asset.metadata.get("derived_from_video") or asset.parent_asset_id is not None
+                asset.metadata.get("derived_from_video") is True
+                or audio_role in {"video_mixed_audio", "music_bgm", "narration_speech"}
+                or (asset.container_path or "").startswith("stream:audio:")
             )
 
             meta = _extract_audio_metadata(item.absolute_path, build_info)
@@ -1046,13 +1074,19 @@ class AudioInspectionDetector(Detector):
                     "retryable": True,
                 })
                 raw_audio_entries.append({"asset_id": asset.asset_id, "path": asset.path, "error": meta["failure_reason"]})
+                has_ffprobe = bool(build_info.get("ffprobe_path"))
+                probe_rec = (
+                    "确认音频文件未损坏且编码格式有效后重新扫描"
+                    if has_ffprobe
+                    else "安装 FFmpeg/ffprobe 后重新扫描音频文件"
+                )
                 findings_by_asset.setdefault(asset.asset_id, []).append({
                     "method": "audio_probe",
                     "status": "not_detectable",
                     "risk": "not_assessable",
                     "_skip_policy": True,
                     "missing_evidence": [meta["failure_reason"]],
-                    "recommendations": ["安装 FFmpeg/ffprobe 后重新扫描音频文件"],
+                    "recommendations": [probe_rec],
                 })
                 continue
 
@@ -1720,16 +1754,27 @@ class AudioInspectionDetector(Detector):
         )
 
     @staticmethod
-    def _ledger_has_non_commercial_license(ledger: dict[str, Any] | None) -> bool:
+    def _collect_ledger_license_exprs(ledger: dict[str, Any] | None) -> list[str]:
         if not isinstance(ledger, dict):
-            return False
-        if classify_license_expression(ledger.get("license")) == "non_commercial":
-            return True
+            return []
+        exprs: list[str] = []
+        top_lic = ledger.get("license")
+        if isinstance(top_lic, str) and top_lic.strip():
+            exprs.append(top_lic.strip())
         for layer_key in ("recording_rights", "composition_rights"):
             layer = ledger.get(layer_key)
-            if isinstance(layer, dict) and classify_license_expression(layer.get("license")) == "non_commercial":
-                return True
-        return False
+            if isinstance(layer, dict):
+                l_lic = layer.get("license")
+                if isinstance(l_lic, str) and l_lic.strip() and l_lic.strip() not in exprs:
+                    exprs.append(l_lic.strip())
+        return exprs
+
+    @staticmethod
+    def _ledger_has_non_commercial_license(ledger: dict[str, Any] | None) -> bool:
+        return any(
+            classify_license_expression(expr) == "non_commercial"
+            for expr in AudioInspectionDetector._collect_ledger_license_exprs(ledger)
+        )
 
     @staticmethod
     def _extract_explicit_ledger_denials(
@@ -1742,19 +1787,20 @@ class AudioInspectionDetector(Detector):
         if not isinstance(ledger, dict):
             return []
         denials: list[str] = []
-        top_labels = (
-            ("cleared", "整体清权状态"),
-            ("sync_ok", "视频音画同步使用"),
-            ("commercial_ok", "商业使用"),
-            ("redistribution_ok", "对外再分发"),
-            ("modification_ok", "修改或二次创作"),
+        top_rules = (
+            ("cleared", True, "整体清权状态"),
+            ("sync_ok", require_video_sync, "视频音画同步使用"),
+            ("commercial_ok", usage.commercial_use == "yes", "商业使用"),
+            ("redistribution_ok", usage.distribution == "distribution", "对外再分发"),
+            ("modification_ok", usage.modifications == "yes", "修改或二次创作"),
         )
-        for flag_key, flag_label in top_labels:
+        for flag_key, is_active, flag_label in top_rules:
             if flag_key not in ledger:
                 continue
             val = ledger[flag_key]
             if val is False:
-                denials.append(f"授权台账顶层明确禁止{flag_label}（{flag_key} == false），嵌套层不得覆盖该限制")
+                if is_active:
+                    denials.append(f"授权台账顶层明确禁止{flag_label}（{flag_key} == false），嵌套层不得覆盖该限制")
             elif not isinstance(val, bool):
                 denials.append(f"授权台账顶层 {flag_key} 字段类型无效（不得为 null 或非布尔值，必须为 true/false）")
 
@@ -1835,20 +1881,21 @@ class AudioInspectionDetector(Detector):
 
         missing: list[str] = []
 
-        # Record-level explicit denials (false or invalid non-bool, including top-level cleared) ALWAYS block clearance unconditionally!
-        top_denial_labels = (
-            ("cleared", "整体清权状态"),
-            ("sync_ok", "视频音画同步使用"),
-            ("commercial_ok", "商业使用"),
-            ("redistribution_ok", "对外再分发"),
-            ("modification_ok", "修改或二次创作"),
+        # Record-level explicit denials (applicable false flags, top-level cleared==false, or invalid non-bool types) block clearance and cannot be overridden by nested layers.
+        top_denial_rules = (
+            ("cleared", True, "整体清权状态"),
+            ("sync_ok", require_video_sync, "视频音画同步使用"),
+            ("commercial_ok", usage.commercial_use == "yes", "商业使用"),
+            ("redistribution_ok", usage.distribution == "distribution", "对外再分发"),
+            ("modification_ok", usage.modifications == "yes", "修改或二次创作"),
         )
-        for flag_key, flag_label in top_denial_labels:
+        for flag_key, is_active, flag_label in top_denial_rules:
             if flag_key not in ledger:
                 continue
             flag_val = ledger[flag_key]
             if flag_val is False:
-                missing.append(f"授权台账顶层明确禁止{flag_label}（{flag_key} == false），嵌套层不得覆盖该限制")
+                if is_active:
+                    missing.append(f"授权台账顶层明确禁止{flag_label}（{flag_key} == false），嵌套层不得覆盖该限制")
             elif not isinstance(flag_val, bool):
                 missing.append(f"授权台账顶层 {flag_key} 字段类型无效（不得为 null 或非布尔值，必须为 true/false）")
 
@@ -1957,18 +2004,45 @@ class AudioInspectionDetector(Detector):
                         else None
                     )
                     tag_lic = evidence.get("tag_declared_license")
-                    tag_cat = classify_license_expression(tag_lic)
-                    exact_nc_conflict = usage.commercial_use == "yes" and (
-                        tag_cat == "non_commercial"
-                        or (file_identity_verified and self._ledger_has_non_commercial_license(ledger))
-                        or self._ledger_has_non_commercial_license(asset_exact_ledger)
+                    cand_exprs: list[str] = []
+                    if isinstance(tag_lic, str) and tag_lic.strip():
+                        cand_exprs.append(tag_lic.strip())
+                    if file_identity_verified:
+                        for l_expr in self._collect_ledger_license_exprs(ledger):
+                            if l_expr not in cand_exprs:
+                                cand_exprs.append(l_expr)
+                    for l_expr in self._collect_ledger_license_exprs(asset_exact_ledger):
+                        if l_expr not in cand_exprs:
+                            cand_exprs.append(l_expr)
+                    cand_expr_state, cand_expr_reasons, cand_expr_triggers = evaluate_conjunctive_usage_restrictions(
+                        cand_exprs, usage
                     )
+                    exact_nc_conflict = cand_expr_state == "conflict" or (
+                        usage.commercial_use == "yes"
+                        and (
+                            classify_license_expression(tag_lic) == "non_commercial"
+                            or (file_identity_verified and self._ledger_has_non_commercial_license(ledger))
+                            or self._ledger_has_non_commercial_license(asset_exact_ledger)
+                        )
+                    )
+                    if cand_expr_triggers:
+                        trig_joined = " AND ".join(dict.fromkeys(cand_expr_triggers))
+                        template["license"]["detected"] = trig_joined
+                        if not template["license"].get("declared"):
+                            template["license"]["declared"] = trig_joined
 
                     cleared, gaps = self._evaluate_two_layer_commercial_auth(
                         ledger,
                         usage,
                         require_video_sync=derived_from_video,
                     )
+                    asset_exact_cleared = False
+                    if ledger is None and asset_exact_ledger is not None:
+                        asset_exact_cleared, _asset_exact_gaps = self._evaluate_two_layer_commercial_auth(
+                            asset_exact_ledger,
+                            usage,
+                            require_video_sync=derived_from_video,
+                        )
                     ledger_denials = self._extract_explicit_ledger_denials(
                         ledger, usage, require_video_sync=derived_from_video
                     )
@@ -1983,6 +2057,7 @@ class AudioInspectionDetector(Detector):
                     all_gaps = list(dict.fromkeys([*gaps, *explicit_denials]))
                     if asset_denials:
                         cleared = False
+                        asset_exact_cleared = False
 
                     evidence["stage3_commercial_auth"] = {
                         "song_title": title,
@@ -1990,6 +2065,9 @@ class AudioInspectionDetector(Detector):
                         "ledger_match_basis": match_basis,
                         "song_level_ledger_cleared": bool(cleared and not exact_nc_conflict and not explicit_denials),
                         "master_recording_identity_verified": file_identity_verified,
+                        "asset_exact_sha256_cleared_different_title": bool(
+                            asset_exact_cleared and not exact_nc_conflict and not explicit_denials
+                        ),
                         "commercial_auth_cleared": bool(
                             cleared
                             and file_identity_verified
@@ -2017,13 +2095,17 @@ class AudioInspectionDetector(Detector):
 
                     cand_kind_label = "听歌识曲候选歌曲" if is_music_rec else "歌词候选歌曲"
                     if exact_nc_conflict:
+                        conflict_conds = sorted(
+                            set(cand_expr_reasons)
+                            | ({"non_commercial_restriction"} if not cand_expr_reasons else set())
+                        )
                         template["status"] = "confirmed_conflict"
                         template["risk"] = "high"
                         template["license"]["concluded"] = None
-                        template["license"]["conditions"] = ["non_commercial_restriction"]
+                        template["license"]["conditions"] = conflict_conds
                         template["license"]["scope_checked"] = bool(all_usage_dims_known and not explicit_denials)
                         template["missing_evidence"] = [
-                            f"{cand_kind_label} {song_label} 的音频元数据/精确台账声明限制非商业使用，与当前商业场景冲突",
+                            f"{cand_kind_label} {song_label} 的音频元数据/精确台账声明限制非商业或禁止演绎使用，与当前场景冲突",
                             *explicit_denials,
                         ]
                         template["recommendations"] = [
@@ -2037,6 +2119,22 @@ class AudioInspectionDetector(Detector):
                         template["missing_evidence"] = []
                         template["recommendations"] = [
                             f"{cand_kind_label} {song_label} 已按精确 SHA-256 文件台账核验录音权与词曲权商业授权；请留存授权合同与署名归档"
+                        ]
+                    elif asset_exact_cleared and not explicit_denials and cand_expr_state != "needs_info":
+                        reg_title = (
+                            (asset_exact_ledger or {}).get("song_title")
+                            or (asset_exact_ledger or {}).get("title")
+                            or "已登记文件"
+                        )
+                        template["status"] = "needs_information"
+                        template["risk"] = "medium"
+                        template["license"]["concluded"] = None
+                        template["license"]["scope_checked"] = False
+                        template["missing_evidence"] = [
+                            f"当前音频文件精确 SHA-256 台账（登记标题：{reg_title}）已核验当前场景两层商业授权，但登记曲名与{cand_kind_label} {song_label} 不一致，需人工确认是否系同一授权作品或误匹配"
+                        ]
+                        template["recommendations"] = [
+                            f"核实当前音频确为台账登记的授权作品（或将 song_title 补充为《{title}》），确认不存在未授权插曲/采样片段"
                         ]
                     elif cleared and match_basis in {"song_candidate_only", "path_candidate_only"}:
                         # Neither song-level nor path-only records verify master recording SHA-256 identity!
@@ -2093,28 +2191,69 @@ class AudioInspectionDetector(Detector):
                     out_list.append(template)
                     continue
 
-                # Explicit non-commercial declaration from independent audio tags OR sha256_verified ledger -> confirmed_conflict/high
-                # Evaluated BEFORE narration_speech branch so narration stems cannot bypass exact-hash/tag non-commercial conflicts!
+                # Explicit NC / ND usage conflicts from independent audio tags OR sha256_verified ledger -> confirmed_conflict/high
+                # Evaluated BEFORE narration_speech branch so narration stems cannot bypass exact-hash/tag restrictions!
                 match_basis = str(evidence.get("ledger_match_basis") or "none")
                 tag_lic = evidence.get("tag_declared_license")
-                tag_cat = classify_license_expression(tag_lic)
-                if usage.commercial_use == "yes" and (
-                    tag_cat == "non_commercial"
-                    or (match_basis == "sha256_verified" and self._ledger_has_non_commercial_license(ledger))
-                ):
+                exprs_to_check: list[str] = []
+                if isinstance(tag_lic, str) and tag_lic.strip():
+                    exprs_to_check.append(tag_lic.strip())
+                if match_basis == "sha256_verified":
+                    for l_expr in self._collect_ledger_license_exprs(ledger):
+                        if l_expr not in exprs_to_check:
+                            exprs_to_check.append(l_expr)
+                expr_state, expr_reasons, _expr_triggers = evaluate_conjunctive_usage_restrictions(exprs_to_check, usage)
+                trigger_expr_str = " AND ".join(dict.fromkeys(_expr_triggers)) if _expr_triggers else (
+                    tag_lic.strip() if isinstance(tag_lic, str) and tag_lic.strip() else None
+                )
+                if expr_state == "conflict":
                     extra_invalid = self._extract_explicit_ledger_denials(
                         ledger, usage, require_video_sync=derived_from_video
                     )
+                    conflict_desc_parts: list[str] = []
+                    if "non_commercial_restriction" in expr_reasons:
+                        conflict_desc_parts.append("非商业使用限制（NonCommercial）")
+                    if "no_derivatives_restriction" in expr_reasons:
+                        conflict_desc_parts.append("禁止演绎限制（NoDerivatives，禁止剪辑/修改后公开传播）")
+                    conflict_desc = "、".join(conflict_desc_parts) or "许可限制条款"
                     template["status"] = "confirmed_conflict"
                     template["risk"] = "high"
+                    if trigger_expr_str:
+                        template["license"]["detected"] = trigger_expr_str
+                        if not template["license"].get("declared"):
+                            template["license"]["declared"] = trigger_expr_str
                     template["license"]["concluded"] = None
-                    template["license"]["conditions"] = ["non_commercial_restriction"]
+                    template["license"]["conditions"] = sorted(set(expr_reasons))
                     template["license"]["scope_checked"] = bool(all_usage_dims_known and not extra_invalid)
                     template["missing_evidence"] = [
-                        "音频元数据/精确台账声明限制非商业使用，与当前商业场景冲突",
+                        f"音频元数据/精确台账声明包含{conflict_desc}，与当前使用场景冲突",
                         *extra_invalid,
                     ]
-                    template["recommendations"] = ["替换已获商业授权音频，或向录音与词曲权利人另行取得商业授权"]
+                    template["recommendations"] = [
+                        "替换允许当前商业与修改分发场景的已授权音频，或向录音与词曲权利人另行取得书面授权"
+                    ]
+                    out_list.append(template)
+                    continue
+                if expr_state == "needs_info" and match_basis == "sha256_verified" and isinstance(ledger, dict):
+                    extra_invalid = self._extract_explicit_ledger_denials(
+                        ledger, usage, require_video_sync=derived_from_video
+                    )
+                    template["status"] = "needs_information"
+                    template["risk"] = "medium" if usage.commercial_use == "yes" else "needs_evidence"
+                    if trigger_expr_str:
+                        template["license"]["detected"] = trigger_expr_str
+                        if not template["license"].get("declared"):
+                            template["license"]["declared"] = trigger_expr_str
+                    template["license"]["concluded"] = None
+                    template["license"]["conditions"] = sorted(set(expr_reasons))
+                    template["license"]["scope_checked"] = False
+                    template["missing_evidence"] = [
+                        "音频元数据/精确台账包含非商业或禁止演绎（NoDerivatives）条款，尚未明确商业/修改/分发场景，无法确认清权",
+                        *extra_invalid,
+                    ]
+                    template["recommendations"] = [
+                        "补充商业使用与修改分发场景信息；如涉及受限用途须替换或另行取得书面授权"
+                    ]
                     out_list.append(template)
                     continue
 

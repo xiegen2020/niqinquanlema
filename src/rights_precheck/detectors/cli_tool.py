@@ -354,6 +354,7 @@ OPTIONAL_PYTHON_PACKAGES: tuple[dict[str, str], ...] = (
     {"id": "extruct", "import_name": "extruct", "stage": "stage2-articles", "license": "BSD-3-Clause"},
     {"id": "datasketch", "import_name": "datasketch", "stage": "stage2-articles", "license": "MIT"},
     {"id": "rapidfuzz", "import_name": "rapidfuzz", "stage": "stage2-articles", "license": "MIT"},
+    {"id": "pypdf", "import_name": "pypdf", "stage": "stage2-articles", "license": "BSD-3-Clause"},
     {"id": "faster-whisper", "import_name": "faster_whisper", "stage": "stage3-audio", "license": "MIT (check checkpoint card)"},
     {"id": "imagehash", "import_name": "imagehash", "stage": "stage4-image", "license": "BSD-2-Clause"},
     {"id": "Pillow", "import_name": "PIL", "stage": "stage4-image", "license": "MIT-CMU"},
