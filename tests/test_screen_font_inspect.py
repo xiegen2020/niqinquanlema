@@ -1200,7 +1200,7 @@ def test_screen_font_detector_saves_crops_and_reuses_video_timeline(tmp_path: Pa
     )
     detector = ScreenFontInspectionDetector(font_db_dir=empty_db)
     assert detector.detector_id == "screen_font_inspect"
-    assert detector.rules_version == "screen-font-2026-12-v3"
+    assert detector.rules_version == "screen-font-2026-12-v4"
     for required_cfg in ("catalog_version", "local_index_fingerprint", "rapidocr_models_digest", "rules_version"):
         assert required_cfg in detector.config
     comp_names = {c.name for c in detector.components()}

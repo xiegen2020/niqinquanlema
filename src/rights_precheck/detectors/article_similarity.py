@@ -34,16 +34,51 @@ def _article_text_digest(text: str) -> str:
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
 
 
+_CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]+")
+_BOILERPLATE_FRAGMENT_RE = re.compile(
+    r"^(?:creative\s+commons(?:\s+attribution|\s+license|\s+zero)?|"
+    r"cc[- ]by(?:[- ](?:sa|nc|nd))?(?:\s+\d+\.\d+)?|"
+    r"all\s+rights\s+reserved|"
+    r"terms\s+of\s+use|privacy\s+policy|cookie\s+policy|"
+    r"text\s+is\s+available\s+under\s+the\s+creative\s+commons|"
+    r"content\s+available\s+under\s+a\s+creative\s+commons|"
+    r"portions\s+of\s+this\s+content\s+are\s+©)",
+    re.IGNORECASE,
+)
+
+
+def _is_boilerplate_fragment(excerpt: str) -> bool:
+    cleaned = " ".join(excerpt.strip().split())
+    if not cleaned:
+        return True
+    if len(cleaned) < 64 and _BOILERPLATE_FRAGMENT_RE.search(cleaned):
+        return True
+    return False
+
+
+def _min_span_for_excerpt(excerpt: str) -> int:
+    cjk_count = sum(len(m) for m in _CJK_RUN_RE.findall(excerpt))
+    if cjk_count >= 12:
+        return 24
+    return 40
+
+
 def _shingles(text: str, *, char_k: int = 5) -> set[str]:
-    compact = re.sub(r"[\s\W_]+", "", text.lower())
     result: set[str] = set()
-    if len(compact) >= char_k:
-        for i in range(0, len(compact) - char_k + 1):
-            result.add("c:" + compact[i : i + char_k])
+    cjk_compact = "".join(_CJK_RUN_RE.findall(text))
+    if len(cjk_compact) >= char_k:
+        for i in range(0, len(cjk_compact) - char_k + 1):
+            result.add("c:" + cjk_compact[i : i + char_k])
     words = re.findall(r"[a-z0-9]{2,}", text.lower())
     if len(words) >= 3:
         for i in range(0, len(words) - 2):
             result.add("w:" + " ".join(words[i : i + 3]))
+    if not result:
+        compact = re.sub(r"[\s\W_]+", "", text.lower())
+        fallback_k = max(char_k, 8)
+        if len(compact) >= fallback_k:
+            for i in range(0, len(compact) - fallback_k + 1):
+                result.add("f:" + compact[i : i + fallback_k])
     return result
 
 
@@ -109,19 +144,22 @@ def _align_fragments(source_text: str, candidate_text: str) -> tuple[list[dict[s
                 if alignment is None:
                     continue
                 score = float(alignment.score)
-                span_len = max(alignment.src_end - alignment.src_start, alignment.dest_end - alignment.dest_start)
+                span_len = min(alignment.src_end - alignment.src_start, alignment.dest_end - alignment.dest_start)
                 if score >= 78.0 and span_len >= 24:
+                    src_s = sp["start"] + alignment.src_start
+                    src_e = sp["start"] + alignment.src_end
+                    cand_s = cp["start"] + alignment.dest_start
+                    cand_e = cp["start"] + alignment.dest_end
+                    excerpt = source_text[src_s:src_e][:240]
+                    if span_len < _min_span_for_excerpt(excerpt) or _is_boilerplate_fragment(excerpt):
+                        continue
                     if best_local is None or score > best_local["ratio"]:
-                        src_s = sp["start"] + alignment.src_start
-                        src_e = sp["start"] + alignment.src_end
-                        cand_s = cp["start"] + alignment.dest_start
-                        cand_e = cp["start"] + alignment.dest_end
                         best_local = {
                             "ratio": round(score, 2),
                             "matched_chars": span_len,
                             "input_start": src_s,
                             "input_end": src_e,
-                            "input_excerpt": source_text[src_s:src_e][:240],
+                            "input_excerpt": excerpt,
                             "candidate_start": cand_s,
                             "candidate_end": cand_e,
                             "candidate_excerpt": candidate_text[cand_s:cand_e][:240],
@@ -141,6 +179,11 @@ def _align_fragments(source_text: str, candidate_text: str) -> tuple[list[dict[s
             matcher = SequenceMatcher(None, sp["text"], cp["text"], autojunk=False)
             longest = matcher.find_longest_match(0, len(sp["text"]), 0, len(cp["text"]))
             if longest.size >= 24:
+                src_s = sp["start"] + longest.a
+                src_e = src_s + longest.size
+                excerpt = source_text[src_s:src_e][:240]
+                if longest.size < _min_span_for_excerpt(excerpt) or _is_boilerplate_fragment(excerpt):
+                    continue
                 ratio = round(
                     max(
                         matcher.ratio() * 100.0,
@@ -149,8 +192,6 @@ def _align_fragments(source_text: str, candidate_text: str) -> tuple[list[dict[s
                     2,
                 )
                 if ratio >= 60.0 and (best_local is None or longest.size > best_local["matched_chars"]):
-                    src_s = sp["start"] + longest.a
-                    src_e = src_s + longest.size
                     cand_s = cp["start"] + longest.b
                     cand_e = cand_s + longest.size
                     best_local = {
@@ -158,7 +199,7 @@ def _align_fragments(source_text: str, candidate_text: str) -> tuple[list[dict[s
                         "matched_chars": longest.size,
                         "input_start": src_s,
                         "input_end": src_e,
-                        "input_excerpt": source_text[src_s:src_e][:240],
+                        "input_excerpt": excerpt,
                         "candidate_start": cand_s,
                         "candidate_end": cand_e,
                         "candidate_excerpt": candidate_text[cand_s:cand_e][:240],
@@ -367,7 +408,7 @@ class ArticleSimilarityDetector(Detector):
                 ),
                 "network_enabled": bool(network_enabled and self.searxng_url),
             },
-            rules_version="article-sim-2026-12-v6",
+            rules_version="article-sim-2026-12-v7",
         )
 
     def _compute_reference_fingerprint(self) -> str | None:

@@ -103,20 +103,53 @@ def _is_editor_or_encoder_tool_url(url: str, raw_tag_value: str = "") -> bool:
     return False
 
 
+_ZERO_WIDTH_OR_CTRL_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060\ufeff\ufffd]")
+_SCRIPT_FAMILY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("latin", re.compile(r"[A-Za-z\u00c0-\u024f]")),
+    ("ipa", re.compile(r"[\u0250-\u02af]")),
+    ("cjk", re.compile(r"[\u3400-\u9fff\uf900-\ufaff\u3040-\u30ff]")),
+    ("hangul", re.compile(r"[\uac00-\ud7af\u1100-\u11ff]")),
+    ("cyrillic", re.compile(r"[\u0400-\u04ff]")),
+    ("arabic", re.compile(r"[\u0600-\u06ff]")),
+    ("hebrew", re.compile(r"[\u0590-\u05ff]")),
+    ("ethiopic", re.compile(r"[\u1200-\u137f]")),
+    ("devanagari", re.compile(r"[\u0900-\u097f]")),
+    ("thai", re.compile(r"[\u0e00-\u0e7f]")),
+    ("greek", re.compile(r"[\u0370-\u03ff]")),
+)
+
+
+def _is_garbled_asr_text(text: str) -> bool:
+    """Detect mixed-script / zero-width Whisper hallucination gibberish (e.g. Ethiopic+ZWJ+IPA+CJK on choir singing)."""
+    if not text:
+        return True
+    if len(_ZERO_WIDTH_OR_CTRL_RE.findall(text)) >= 2:
+        return True
+    if len(text) <= 220:
+        scripts = {name for name, pat in _SCRIPT_FAMILY_PATTERNS if pat.search(text)}
+        if len(scripts) >= 3:
+            return True
+    return False
+
+
 def _looks_like_spoken_prose(transcript_segments: list[dict[str, Any]]) -> bool:
     """Heuristically identify continuous spoken prose (speeches/interviews/monologues) vs short sung lyric lines."""
     non_empty_texts: list[str] = []
+    logprobs: list[float] = []
     for seg in transcript_segments:
         if not isinstance(seg, dict):
             continue
         raw_text = str(seg.get("text") or "").strip()
         cleaned = _STAGE_CUE_RE.sub("", raw_text).strip()
-        if not cleaned:
+        if not cleaned or _is_garbled_asr_text(cleaned):
             continue
         compact = _CLEAN_LYRIC_RE.sub("", cleaned.lower())
         if not compact or compact in _NON_LYRIC_FILLER_COMPACT:
             continue
         non_empty_texts.append(cleaned)
+        lp = seg.get("avg_logprob")
+        if isinstance(lp, (int, float)):
+            logprobs.append(float(lp))
     if len(non_empty_texts) < 3:
         return False
     n_segs = len(non_empty_texts)
@@ -124,10 +157,27 @@ def _looks_like_spoken_prose(transcript_segments: list[dict[str, Any]]) -> bool:
         len(re.findall(r"[^\W_]+(?:['’-][^\W_]+)*", _CJK_CHAR_RE.sub(" ", txt)))
         for txt in non_empty_texts
     )
-    if total_words >= 40 and (total_words / float(n_segs)) >= 12.0:
+    avg_words = total_words / float(n_segs)
+    if total_words >= 40 and avg_words >= 12.0:
         return True
     total_cjk = sum(len(_CJK_CHAR_RE.findall(txt)) for txt in non_empty_texts)
     if total_cjk >= 80 and (total_cjk / float(n_segs)) >= 28.0:
+        return True
+
+    # Shorter-segmented continuous speeches (e.g. Eisenhower/Truman/Jimmy Odia: 7-11 words/seg,
+    # non-repetitive sentences, high Whisper speech confidence avg_logprob >= -0.38 vs singing <= -0.48)
+    norm_lines = [_CLEAN_LYRIC_RE.sub("", t.lower()) for t in non_empty_texts]
+    unique_ratio = len(set(norm_lines)) / float(n_segs)
+    punct_segs = sum(1 for t in non_empty_texts if re.search(r"[.?!。？！,;，；]", t))
+    punct_ratio = punct_segs / float(n_segs)
+    mean_lp = (sum(logprobs) / float(len(logprobs))) if logprobs else None
+    if (
+        total_words >= 45
+        and avg_words >= 7.0
+        and unique_ratio >= 0.80
+        and punct_ratio >= 0.45
+        and (mean_lp is None or mean_lp >= -0.38)
+    ):
         return True
     return False
 
@@ -418,12 +468,17 @@ def whisper_capability_fingerprint() -> dict[str, Any]:
 
 
 def _is_whisper_hallucination(text: str, seg: Any) -> bool:
-    """Filter obvious Whisper silence/music hallucination loops while keeping genuine short lyric lines."""
+    """Filter obvious Whisper silence/music/mixed-script hallucination loops while keeping genuine short lyric lines."""
     cleaned = text.strip()
     if not cleaned:
         return True
+    if _is_garbled_asr_text(cleaned):
+        return True
     no_speech = getattr(seg, "no_speech_prob", None)
     if isinstance(no_speech, (int, float)) and float(no_speech) >= 0.88:
+        return True
+    avg_logprob = getattr(seg, "avg_logprob", None)
+    if isinstance(avg_logprob, (int, float)) and float(avg_logprob) < -1.0:
         return True
     comp_ratio = getattr(seg, "compression_ratio", None)
     if isinstance(comp_ratio, (int, float)) and float(comp_ratio) >= 2.6:
@@ -882,7 +937,7 @@ class AudioInspectionDetector(Detector):
                 ),
                 "whisper_fingerprint": whisper_fp,
             },
-            rules_version="audio-rules-2026-12-v16",
+            rules_version="audio-rules-2026-12-v17",
         )
 
     def _get_build_info(self) -> dict[str, Any]:
@@ -1719,8 +1774,48 @@ class AudioInspectionDetector(Detector):
             if usage.modifications == "yes" and layer.get("modification_ok") is False:
                 denials.append(f"[{label}] 授权台账明确禁止修改或二次创作（modification_ok == false）")
             if require_video_sync and layer.get("sync_ok") is False:
-                denials.append(f"[{label}] 授权台账明确禁止视频音画同步使用（sync_ok == false）")
+                denials.append(f"[{label}] 授权台账明确禁止视频音画同步使用（sync_ok == false），平台通配符不得覆盖该限制")
         return list(dict.fromkeys(denials))
+
+    def _extract_explicit_scope_conflicts(
+        self,
+        ledger: dict[str, Any] | None,
+        usage: UsageContext,
+        *,
+        require_video_sync: bool,
+    ) -> tuple[list[str], list[str]]:
+        """Collect explicit boolean scope prohibitions (sync_ok/commercial_ok/redistribution_ok/modification_ok == false)."""
+        if not isinstance(ledger, dict):
+            return [], []
+        conditions: list[str] = []
+        messages: list[str] = []
+        top_checks = (
+            ("sync_ok", require_video_sync, "video_sync_prohibited", "授权台账顶层明确禁止视频音画同步使用（sync_ok == false），嵌套层不得覆盖该限制"),
+            ("commercial_ok", usage.commercial_use == "yes", "commercial_use_prohibited", "授权台账顶层明确禁止商业使用（commercial_ok == false），嵌套层不得覆盖该限制"),
+            ("redistribution_ok", usage.distribution == "distribution", "redistribution_prohibited", "授权台账顶层明确禁止对外再分发（redistribution_ok == false），嵌套层不得覆盖该限制"),
+            ("modification_ok", usage.modifications == "yes", "modification_prohibited", "授权台账顶层明确禁止修改或二次创作（modification_ok == false），嵌套层不得覆盖该限制"),
+        )
+        for key, active, cond, msg in top_checks:
+            if active and ledger.get(key) is False:
+                conditions.append(cond)
+                messages.append(msg)
+        for layer_key, label in (("recording_rights", "录音制品权"), ("composition_rights", "词曲作品权")):
+            layer = ledger.get(layer_key)
+            if not isinstance(layer, dict):
+                continue
+            if require_video_sync and layer.get("sync_ok") is False:
+                conditions.append("video_sync_prohibited")
+                messages.append(f"[{label}] 授权台账明确禁止视频音画同步使用（sync_ok == false），平台通配符不得覆盖该限制")
+            if usage.commercial_use == "yes" and layer.get("commercial_ok") is False:
+                conditions.append("commercial_use_prohibited")
+                messages.append(f"[{label}] 授权台账明确禁止商业使用（commercial_ok == false）")
+            if usage.distribution == "distribution" and layer.get("redistribution_ok") is False:
+                conditions.append("redistribution_prohibited")
+                messages.append(f"[{label}] 授权台账明确禁止对外再分发（redistribution_ok == false）")
+            if usage.modifications == "yes" and layer.get("modification_ok") is False:
+                conditions.append("modification_prohibited")
+                messages.append(f"[{label}] 授权台账明确禁止修改或二次创作（modification_ok == false）")
+        return list(dict.fromkeys(conditions)), list(dict.fromkeys(messages))
 
     def _evaluate_two_layer_commercial_auth(
         self,
@@ -2023,19 +2118,52 @@ class AudioInspectionDetector(Detector):
                     out_list.append(template)
                     continue
 
+                # Explicit boolean scope prohibitions (sync_ok/commercial_ok/redistribution_ok/modification_ok == false)
+                # on an exact SHA-256 verified ledger record -> confirmed_conflict / high (symmetric with NC conflict!)
+                if match_basis == "sha256_verified" and isinstance(ledger, dict):
+                    conflict_conds, conflict_msgs = self._extract_explicit_scope_conflicts(
+                        ledger, usage, require_video_sync=derived_from_video
+                    )
+                    if conflict_conds:
+                        all_denials = self._extract_explicit_ledger_denials(
+                            ledger, usage, require_video_sync=derived_from_video
+                        )
+                        has_type_err = any("类型无效" in m for m in all_denials)
+                        template["status"] = "confirmed_conflict"
+                        template["risk"] = "high"
+                        template["license"]["concluded"] = None
+                        template["license"]["conditions"] = conflict_conds
+                        template["license"]["scope_checked"] = bool(all_usage_dims_known and not has_type_err)
+                        template["missing_evidence"] = list(dict.fromkeys([*conflict_msgs, *all_denials]))
+                        if "video_sync_prohibited" in conflict_conds:
+                            template["recommendations"] = [
+                                "精确台账明确禁止该音频用于视频音画同步（sync_ok == false），请替换已获视频同步权（Sync License）的音频或另行向录音与词曲权利人取得书面同步授权"
+                            ]
+                        else:
+                            template["recommendations"] = [
+                                "精确台账明确禁止当前商业/分发/修改使用场景，请替换已获对应范围授权的音频或另行取得权利人书面授权"
+                            ]
+                        out_list.append(template)
+                        continue
+
                 # Narration speech isolated stem from video: focus on speech script & voiceover rights, not BGM song rights
                 if audio_role == "narration_speech":
                     t_count = int(evidence.get("stage1_transcript_count") or 0)
                     dispatched = evidence.get("narration_transcript_dispatched") is True
                     nar_asr_status = str(evidence.get("narration_asr_status") or evidence.get("stage1_asr_status") or "unknown")
+                    nar_cleared, nar_gaps = self._evaluate_two_layer_commercial_auth(
+                        ledger, usage, require_video_sync=derived_from_video
+                    )
                     nar_extra_invalid = self._extract_explicit_ledger_denials(
                         ledger, usage, require_video_sync=derived_from_video
                     )
                     template["status"] = "needs_information"
                     if nar_extra_invalid:
                         template["risk"] = "medium" if usage.commercial_use == "yes" else "needs_evidence"
-                    elif isinstance(ledger, dict) and match_basis == "sha256_verified":
+                    elif isinstance(ledger, dict) and match_basis == "sha256_verified" and nar_cleared:
                         template["risk"] = "low"
+                    elif isinstance(ledger, dict) and match_basis == "sha256_verified" and nar_gaps and usage.commercial_use == "yes":
+                        template["risk"] = "medium"
                     else:
                         template["risk"] = "needs_evidence"
                     if dispatched:

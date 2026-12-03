@@ -33,7 +33,22 @@ if TYPE_CHECKING:
 
 FACE_NOTICE = "检测到人脸，可能涉及人像授权，请确认素材授权是否覆盖当前用途。"
 XMP_RE = re.compile(rb"<x:xmpmeta\b.*?</x:xmpmeta>", re.DOTALL | re.IGNORECASE)
-RIGHTS_XML_KEYS = ("rights", "usageterms", "webstatement", "license", "copyright", "creator", "author", "source")
+RIGHTS_XML_KEYS = (
+    "rights",
+    "usageterms",
+    "webstatement",
+    "license",
+    "copyright",
+    "creator",
+    "author",
+    "source",
+    "provenance",
+)
+_C2PA_PROVENANCE_URL_RE = re.compile(
+    r"""(?:dcterms:provenance\s*=\s*["']([^"']+)["']|<dcterms:provenance\b[^>]*>([^<]+)</dcterms:provenance>)""",
+    re.IGNORECASE,
+)
+_ICC_KEY_RE = re.compile(r"(?:^|:)icc(?:_profile)?(?::|$)", re.IGNORECASE)
 
 
 def _extract_xmp_fields(xml_bytes: bytes) -> dict[str, str]:
@@ -149,8 +164,11 @@ def _extract_pillow_exif_fields(path: Path) -> tuple[int | None, int | None, dic
     return w, h, fields
 
 
-def _detect_c2pa_jumbf_builtin(path: Path) -> dict[str, Any]:
-    """Bounded pure-Python C2PA JUMBF container probe (JPEG APP11 / PNG caBX / WebP C2PA) when c2patool is absent."""
+def _detect_c2pa_jumbf_builtin(
+    path: Path,
+    meta_fields: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Bounded pure-Python C2PA JUMBF container & XMP remote provenance probe when c2patool is absent."""
     try:
         with path.open("rb") as fh:
             raw = fh.read(MAX_IMAGE_METADATA_BYTES)
@@ -210,6 +228,35 @@ def _detect_c2pa_jumbf_builtin(path: Path) -> dict[str, Any]:
             "network_trust_checked": False,
             "note": "检测到 C2PA JUMBF 内容凭证结构（未安装 c2patool，尚未校验密码学签名与断言详情）",
         }
+
+    # Check XMP dcterms:provenance remote C2PA manifest reference (e.g. PNG iTXt XMP pointing to *.c2pa)
+    remote_prov: str | None = None
+    if isinstance(meta_fields, dict):
+        for k in ("xmp:provenance", "xmp:provenance:url"):
+            val = str(meta_fields.get(k) or "").strip()
+            if val and ("c2pa" in val.lower() or val.lower().endswith(".c2pa")):
+                remote_prov = val
+                break
+    if remote_prov is None:
+        m_xmp = XMP_RE.search(raw)
+        if m_xmp:
+            xmp_txt = m_xmp.group(0).decode("utf-8", errors="replace")
+            m_prov = _C2PA_PROVENANCE_URL_RE.search(xmp_txt)
+            if m_prov:
+                cand_url = (m_prov.group(1) or m_prov.group(2) or "").strip()
+                if cand_url and ("c2pa" in cand_url.lower() or cand_url.lower().endswith(".c2pa")):
+                    remote_prov = cand_url
+    if remote_prov:
+        return {
+            "tool": "builtin-c2pa-probe",
+            "status": "remote_manifest_reference_unfetched",
+            "present": True,
+            "container": "xmp_dcterms_provenance_remote",
+            "remote_manifest_url": remote_prov[:300],
+            "network_trust_checked": False,
+            "note": "检测到 XMP dcterms:provenance 外置 C2PA 清单引用（离线模式未拉取远端清单与验签）",
+        }
+
     return {
         "tool": "builtin-c2pa-probe",
         "status": "no_manifest",
@@ -332,7 +379,9 @@ def _extract_image_metadata(path: Path, exiftool_bin: str | None) -> dict[str, A
                     interesting: dict[str, Any] = {}
                     for key, val in raw_tags.items():
                         lower = key.lower()
-                        if any(tok in lower for tok in ("copyright", "rights", "license", "author", "artist", "creator", "credit", "source", "usageterms", "webstatement", "comment")):
+                        if _ICC_KEY_RE.search(lower):
+                            continue
+                        if any(tok in lower for tok in ("copyright", "rights", "license", "author", "artist", "creator", "credit", "source", "usageterms", "webstatement", "comment", "provenance")):
                             interesting[key] = str(val)[:400]
                     return {
                         "tool": "exiftool",
@@ -352,9 +401,10 @@ def _check_c2pa(
     *,
     work_dir: Path | None = None,
     network_allowed: bool = False,
+    meta_fields: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     if not c2patool_bin:
-        return _detect_c2pa_jumbf_builtin(path)
+        return _detect_c2pa_jumbf_builtin(path, meta_fields=meta_fields)
     # Offline-safe invocation: explicitly disable remote manifest fetches and remote trust checks
     cmd = [c2patool_bin, str(path), "--no_trust"]
     if not network_allowed and work_dir is not None:
@@ -381,13 +431,40 @@ def _check_c2pa(
         return {"tool": "c2patool", "status": "error", "present": False, "error": stderr}
     try:
         payload = json.loads(res.stdout)
+        if not isinstance(payload, dict):
+            return {"tool": "c2patool", "status": "error", "present": False, "error": "unexpected JSON payload"}
+        active_manifest = payload.get("active_manifest")
+        manifests = payload.get("manifests")
+        if not active_manifest and not manifests:
+            return {
+                "tool": "c2patool",
+                "status": "no_manifest",
+                "present": False,
+                "network_trust_checked": False,
+                "remote_manifest_fetch_allowed": bool(network_allowed),
+                "active_manifest": None,
+                "raw": payload,
+            }
+        raw_val_status = payload.get("validation_status")
+        val_errors: list[str] = []
+        if isinstance(raw_val_status, list):
+            for entry in raw_val_status:
+                if not isinstance(entry, dict):
+                    continue
+                code = str(entry.get("code") or "")
+                low_code = code.lower()
+                # Under --no_trust, signingCredential.untrusted is expected offline; flag integrity/signature/expired/revoked failures
+                if any(tok in low_code for tok in ("mismatch", "invalid", "corrupt", "missing", "expired", "revoked", "failed", "error")):
+                    val_errors.append(code)
+        c2pa_status = "validation_errors_offline" if val_errors else "verified_offline"
         return {
             "tool": "c2patool",
-            "status": "verified_offline",
+            "status": c2pa_status,
             "present": True,
             "network_trust_checked": False,
             "remote_manifest_fetch_allowed": bool(network_allowed),
-            "active_manifest": payload.get("active_manifest") if isinstance(payload, dict) else None,
+            "active_manifest": active_manifest,
+            "validation_errors": val_errors,
             "raw": payload,
         }
     except json.JSONDecodeError:
@@ -419,13 +496,14 @@ def _compute_perceptual_hashes(path: Path) -> dict[str, Any] | None:
             }
     except Exception:
         pass
-    # Pure-Pillow 64-bit dHash + aHash offline fallback when `imagehash` is not installed
+    # Pure-Pillow + NumPy/OpenCV 64-bit 2D DCT pHash + dHash offline fallback when `imagehash` is not installed
     try:
         with pil_image.open(path) as img:
             w, h = img.width, img.height
             resampling = getattr(pil_image, "Resampling", pil_image)
             lanczos = getattr(resampling, "LANCZOS", getattr(pil_image, "ANTIALIAS", 1))
-            gray_d = img.convert("L").resize((9, 8), lanczos)
+            gray_img = img.convert("L")
+            gray_d = gray_img.resize((9, 8), lanczos)
             px_d = list(gray_d.getdata())
             d_bits = 0
             for row in range(8):
@@ -433,17 +511,64 @@ def _compute_perceptual_hashes(path: Path) -> dict[str, Any] | None:
                 for col in range(8):
                     if px_d[base + col] > px_d[base + col + 1]:
                         d_bits |= 1 << (row * 8 + col)
-            gray_a = img.convert("L").resize((8, 8), lanczos)
-            px_a = list(gray_a.getdata())
-            avg = sum(px_a) / 64.0
-            a_bits = 0
-            for idx, val in enumerate(px_a):
-                if val > avg:
-                    a_bits |= 1 << idx
-            ph_obj = _BitHash(a_bits)
+
+            gray_32 = gray_img.resize((32, 32), lanczos)
+            p_bits = 0
+            engine_name = "pillow-dct-phash-builtin"
+            try:
+                np_mod = importlib.import_module("numpy")
+                arr32 = np_mod.asarray(gray_32, dtype=np_mod.float32)
+                try:
+                    cv2_mod = importlib.import_module("cv2")
+                    dct2 = cv2_mod.dct(arr32)
+                except Exception:
+                    # Pure NumPy orthonormal 2D DCT-II (32x32)
+                    n = 32
+                    k = np_mod.arange(n, dtype=np_mod.float32)[:, None]
+                    i = np_mod.arange(n, dtype=np_mod.float32)[None, :]
+                    basis = np_mod.cos(np_mod.pi * (2.0 * i + 1.0) * k / (2.0 * n))
+                    basis[0, :] *= 1.0 / np_mod.sqrt(float(n))
+                    basis[1:, :] *= np_mod.sqrt(2.0 / float(n))
+                    dct2 = (basis @ arr32) @ basis.T
+                low = dct2[:8, :8].flatten()
+                med = float(np_mod.median(low[1:]))
+                for idx, val in enumerate(low):
+                    if float(val) > med:
+                        p_bits |= 1 << idx
+            except Exception:
+                # Pure stdlib fallback if numpy is absent
+                import math
+
+                px32 = list(gray_32.getdata())
+                rows32 = [px32[r * 32 : (r + 1) * 32] for r in range(32)]
+                cos_tbl = [
+                    [math.cos(math.pi * (2 * i + 1) * k / 64.0) for i in range(32)]
+                    for k in range(8)
+                ]
+                low_vals: list[float] = []
+                for u in range(8):
+                    for v in range(8):
+                        s = 0.0
+                        cu = cos_tbl[u]
+                        cv = cos_tbl[v]
+                        for y in range(32):
+                            ry = rows32[y]
+                            cy = cu[y]
+                            row_sum = 0.0
+                            for x in range(32):
+                                row_sum += ry[x] * cv[x]
+                            s += cy * row_sum
+                        low_vals.append(s)
+                sorted_ac = sorted(low_vals[1:])
+                med = 0.5 * (sorted_ac[31] + sorted_ac[30])
+                for idx, val in enumerate(low_vals):
+                    if val > med:
+                        p_bits |= 1 << idx
+
+            ph_obj = _BitHash(p_bits)
             dh_obj = _BitHash(d_bits)
             return {
-                "engine": "pillow-dhash-builtin",
+                "engine": engine_name,
                 "version": importlib_metadata.version("Pillow"),
                 "phash": str(ph_obj),
                 "dhash": str(dh_obj),
@@ -456,14 +581,34 @@ def _compute_perceptual_hashes(path: Path) -> dict[str, Any] | None:
         return None
 
 
+def _box_iou_xywh(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> float:
+    x1 = max(a[0], b[0])
+    y1 = max(a[1], b[1])
+    x2 = min(a[0] + a[2], b[0] + b[2])
+    y2 = min(a[1] + a[3], b[1] + b[3])
+    inter = max(0, x2 - x1) * max(0, y2 - y1)
+    union = a[2] * a[3] + b[2] * b[3] - inter
+    return float(inter) / float(max(1, union))
+
+
+def _dedup_face_boxes(boxes: list[tuple[int, int, int, int]], iou_thresh: float = 0.35) -> list[tuple[int, int, int, int]]:
+    ranked = sorted(boxes, key=lambda b: b[2] * b[3], reverse=True)
+    kept: list[tuple[int, int, int, int]] = []
+    for cand in ranked:
+        if any(_box_iou_xywh(cand, ex) >= iou_thresh for ex in kept):
+            continue
+        kept.append(cand)
+    return kept
+
+
 def _detect_face_presence_yunet(path: Path) -> dict[str, Any] | None:
-    """Minimal offline face existence signal (OpenCV YuNet when configured, else OpenCV built-in Haar alt2 + eye confirmation); never identifies or stores embeddings."""
+    """Minimal offline face existence signal (OpenCV YuNet when configured, else dual Haar alt2+alt with eye or skin consensus); never identifies or stores embeddings."""
     if path.suffix.lower() == ".svg":
         return None
     try:
         cv2 = importlib.import_module("cv2")
-    except Exception:
-        return None
+    except Exception as exc:
+        return {"detected": False, "face_count": 0, "engine": "unavailable", "status": "unavailable", "error": str(exc)}
 
     model_path_str = os.environ.get("RIGHTS_PRECHECK_YUNET_MODEL", "").strip()
     if model_path_str:
@@ -472,63 +617,109 @@ def _detect_face_presence_yunet(path: Path) -> dict[str, Any] | None:
             try:
                 img = cv2.imread(str(path))
                 if img is None:
-                    return None
+                    return {"detected": False, "face_count": 0, "engine": "opencv-yunet", "status": "decode_failed"}
                 h, w = img.shape[:2]
                 detector = cv2.FaceDetectorYN.create(str(model_path), "", (w, h), 0.7, 0.3, 50)
                 _, faces = detector.detect(img)
                 count = 0 if faces is None else int(len(faces))
-                return {"detected": count > 0, "face_count": count, "engine": "opencv-yunet"}
-            except Exception:
-                return None
+                return {"detected": count > 0, "face_count": count, "engine": "opencv-yunet", "status": "ok"}
+            except Exception as exc:
+                return {"detected": False, "face_count": 0, "engine": "opencv-yunet", "status": "error", "error": str(exc)}
 
-    # Built-in offline fallback using OpenCV's bundled Haar alt2 + eye verification (zero network/external downloads)
+    # Built-in offline fallback using OpenCV's bundled Haar alt2 + alt + eye/skin consensus (zero network/external downloads)
     try:
         hc_dir = Path(cv2.data.haarcascades)
-        face_xml = hc_dir / "haarcascade_frontalface_alt2.xml"
+        face_alt2_xml = hc_dir / "haarcascade_frontalface_alt2.xml"
+        face_alt_xml = hc_dir / "haarcascade_frontalface_alt.xml"
         eye_xml = hc_dir / "haarcascade_eye.xml"
         eye_glass_xml = hc_dir / "haarcascade_eye_tree_eyeglasses.xml"
-        if not face_xml.is_file():
-            return None
+        if not face_alt2_xml.is_file():
+            return {"detected": False, "face_count": 0, "engine": "opencv-haar-dual", "status": "cascade_missing"}
         # Support Unicode paths on Windows via numpy.fromfile + cv2.imdecode
         np_mod = importlib.import_module("numpy")
         buf = np_mod.fromfile(str(path), dtype=np_mod.uint8)
         img = cv2.imdecode(buf, cv2.IMREAD_COLOR) if buf.size > 0 else None
         if img is None:
-            return None
+            return {"detected": False, "face_count": 0, "engine": "opencv-haar-dual", "status": "decode_failed"}
         h, w = img.shape[:2]
         if min(h, w) < 64:
-            return {"detected": False, "face_count": 0, "engine": "opencv-haar-alt2"}
-        scale = min(1.0, 1000.0 / float(max(h, w)))
+            return {"detected": False, "face_count": 0, "engine": "opencv-haar-dual", "status": "ok"}
+        scale = min(1.0, 1400.0 / float(max(h, w)))
         if scale < 1.0:
             img = cv2.resize(img, (max(1, int(w * scale)), max(1, int(h * scale))))
-        gray = cv2.equalizeHist(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY))
-        face_clf = cv2.CascadeClassifier(str(face_xml))
-        min_face = max(36, int(min(gray.shape[:2]) * 0.05))
-        raw_faces = face_clf.detectMultiScale(
-            gray, scaleFactor=1.1, minNeighbors=5, minSize=(min_face, min_face)
-        )
-        if len(raw_faces) == 0:
-            return {"detected": False, "face_count": 0, "engine": "opencv-haar-alt2"}
+        gray_raw = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(gray_raw)
+        alt2_clf = cv2.CascadeClassifier(str(face_alt2_xml))
+        alt_clf = cv2.CascadeClassifier(str(face_alt_xml)) if face_alt_xml.is_file() else None
         eye_clf = cv2.CascadeClassifier(str(eye_xml)) if eye_xml.is_file() else None
         eye_g_clf = cv2.CascadeClassifier(str(eye_glass_xml)) if eye_glass_xml.is_file() else None
-        verified = 0
-        for (fx, fy, fw, fh) in raw_faces:
-            if eye_clf is None and eye_g_clf is None:
-                verified += 1
+
+        min_face = max(24, int(min(gray_raw.shape[:2]) * 0.03))
+        cand_raw = [
+            tuple(int(v) for v in box)
+            for box in alt2_clf.detectMultiScale(gray_raw, scaleFactor=1.08, minNeighbors=4, minSize=(min_face, min_face))
+        ]
+        cand_clahe = [
+            tuple(int(v) for v in box)
+            for box in alt2_clf.detectMultiScale(clahe, scaleFactor=1.08, minNeighbors=4, minSize=(min_face, min_face))
+        ]
+        alt2_boxes = _dedup_face_boxes(cand_raw + cand_clahe, iou_thresh=0.40)
+        if not alt2_boxes:
+            return {"detected": False, "face_count": 0, "engine": "opencv-haar-dual", "status": "ok"}
+
+        alt_boxes: list[tuple[int, int, int, int]] = []
+        if alt_clf is not None:
+            alt_raw = [
+                tuple(int(v) for v in box)
+                for box in alt_clf.detectMultiScale(gray_raw, scaleFactor=1.08, minNeighbors=4, minSize=(min_face, min_face))
+            ]
+            alt_cl = [
+                tuple(int(v) for v in box)
+                for box in alt_clf.detectMultiScale(clahe, scaleFactor=1.08, minNeighbors=4, minSize=(min_face, min_face))
+            ]
+            alt_boxes = _dedup_face_boxes(alt_raw + alt_cl, iou_thresh=0.40)
+
+        verified_boxes: list[tuple[int, int, int, int]] = []
+        for (fx, fy, fw, fh) in alt2_boxes:
+            has_eye = False
+            if eye_clf is not None or eye_g_clf is not None:
+                roi_raw = gray_raw[fy : fy + max(1, int(fh * 0.65)), fx : fx + fw]
+                roi_cl = clahe[fy : fy + max(1, int(fh * 0.65)), fx : fx + fw]
+                for roi in (roi_raw, roi_cl):
+                    if eye_clf is not None and len(eye_clf.detectMultiScale(roi, scaleFactor=1.1, minNeighbors=3, minSize=(6, 6))) >= 1:
+                        has_eye = True
+                        break
+                    if eye_g_clf is not None and len(eye_g_clf.detectMultiScale(roi, scaleFactor=1.1, minNeighbors=3, minSize=(6, 6))) >= 1:
+                        has_eye = True
+                        break
+            if has_eye:
+                verified_boxes.append((fx, fy, fw, fh))
                 continue
-            roi = gray[fy : fy + max(1, int(fh * 0.65)), fx : fx + fw]
-            eyes = (
-                eye_clf.detectMultiScale(roi, scaleFactor=1.1, minNeighbors=3, minSize=(8, 8))
-                if eye_clf is not None
-                else ()
-            )
-            if len(eyes) == 0 and eye_g_clf is not None:
-                eyes = eye_g_clf.detectMultiScale(roi, scaleFactor=1.1, minNeighbors=3, minSize=(8, 8))
-            if len(eyes) >= 1:
-                verified += 1
-        return {"detected": verified > 0, "face_count": verified, "engine": "opencv-haar-alt2"}
-    except Exception:
-        return None
+
+            # Secondary consensus path for small/group/glasses faces where Haar eye cascade misses:
+            # require independent alt-cascade spatial agreement AND plausible natural skin tone in color photos.
+            dual_agree = any(_box_iou_xywh((fx, fy, fw, fh), ab) >= 0.35 for ab in alt_boxes)
+            if dual_agree:
+                patch = img[fy : fy + fh, fx : fx + fw]
+                if patch.size > 0:
+                    hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
+                    sat_mean = float(hsv[:, :, 1].mean())
+                    ycrcb = cv2.cvtColor(patch, cv2.COLOR_BGR2YCrCb)
+                    cr = ycrcb[:, :, 1]
+                    cb = ycrcb[:, :, 2]
+                    skin_ratio = float(((cr >= 133) & (cr <= 178) & (cb >= 77) & (cb <= 128)).mean())
+                    if sat_mean >= 18.0 and sat_mean <= 145.0 and skin_ratio >= 0.35:
+                        verified_boxes.append((fx, fy, fw, fh))
+
+        verified_boxes = _dedup_face_boxes(verified_boxes, iou_thresh=0.35)
+        return {
+            "detected": len(verified_boxes) > 0,
+            "face_count": len(verified_boxes),
+            "engine": "opencv-haar-dual",
+            "status": "ok",
+        }
+    except Exception as exc:
+        return {"detected": False, "face_count": 0, "engine": "opencv-haar-dual", "status": "error", "error": str(exc)}
 
 
 _COPYRIGHT_LICENSE_HINT_RE = re.compile(
@@ -547,6 +738,9 @@ def _extract_declared_from_fields(fields: dict[str, Any]) -> tuple[str | None, s
         if not val:
             continue
         lk = key.lower()
+        # Never treat color profile ICC metadata (e.g. png:icc:copyright "Hewlett-Packard sRGB") as image author/license!
+        if _ICC_KEY_RE.search(lk):
+            continue
         if any(tok in lk for tok in ("license", "usageterms")) and license_val is None:
             license_val = val
         elif any(tok in lk for tok in ("copyright", "rights")):
@@ -585,7 +779,7 @@ class ImageInspectionDetector(Detector):
                 "ledger_fingerprint": self.rights_ledger.fingerprint(),
                 "c2pa_network_enabled": bool(network_enabled),
             },
-            rules_version="image-rules-2026-12-v8",
+            rules_version="image-rules-2026-12-v9",
         )
 
     def _resolve_tools(self) -> tuple[str | None, str | None]:
@@ -667,6 +861,7 @@ class ImageInspectionDetector(Detector):
                 c2patool,
                 work_dir=run_ctx.work_dir,
                 network_allowed=run_ctx.network_allowed,
+                meta_fields=meta.get("fields"),
             )
             if isinstance(c2pa, dict) and c2pa.get("status") == "error":
                 # Record transient c2patool failure/timeout as retryable error so engine does NOT cache a failed probe!
@@ -783,10 +978,19 @@ class ImageInspectionDetector(Detector):
                         and a_item.asset.parent_asset_id == b_item.asset.parent_asset_id
                     ):
                         continue
-                    dist_p = int(hash_entries[i]["hash"]["_phash_obj"] - hash_entries[j]["hash"]["_phash_obj"])
-                    dist_d = int(hash_entries[i]["hash"]["_dhash_obj"] - hash_entries[j]["hash"]["_dhash_obj"])
+                    ha = hash_entries[i]["hash"]
+                    hb = hash_entries[j]["hash"]
+                    dist_p = int(ha["_phash_obj"] - hb["_phash_obj"])
+                    dist_d = int(ha["_dhash_obj"] - hb["_dhash_obj"])
+                    wa, h_a = ha.get("width") or 0, ha.get("height") or 0
+                    wb, h_b = hb.get("width") or 0, hb.get("height") or 0
+                    aspect_ok = True
+                    if wa > 0 and h_a > 0 and wb > 0 and h_b > 0:
+                        ar_a = float(wa) / float(h_a)
+                        ar_b = float(wb) / float(h_b)
+                        aspect_ok = max(ar_a / max(1e-6, ar_b), ar_b / max(1e-6, ar_a)) <= 1.35
                     best_dist = min(dist_p, dist_d)
-                    if best_dist <= 8:
+                    if aspect_ok and dist_p <= 8 and dist_d <= 10:
                         findings_by_asset.setdefault(a_item.asset.asset_id, []).append({
                             "method": "image_near_duplicate",
                             "status": "candidate_match",

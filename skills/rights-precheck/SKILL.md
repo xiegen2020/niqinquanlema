@@ -105,7 +105,26 @@ description: Cross-media copyright, trademark, and license risk precheck for cod
 
 ### 4. 字体白名单 `--font-whitelist font_whitelist.json`（按官方文件 SHA-256 逐字体登记）
 
-需包含 `version`、`sha256`、`source_url`、`license`、`checked_at`、`platforms`、`regions` 及对应布尔字段（`commercial_use: true` 等）方可判定 `verified_license`；仅命中内置参考目录或 `nameID 13` 绝不自动放行。
+需包含精确 `sha256`、`version`（须与字体内嵌 SFNT `nameID 5` 版本号对齐，若发行版号与内部版本号不同可额外填写 `embedded_version` 映射）、`source_url`、`license`、`checked_at`、`platforms`、`regions` 及标准布尔权限字段（`commercial_use`、`redistribution_allowed`、`embedding_allowed`、`modification_allowed`，注意不要误写为 `*_ok`），方可判定 `verified_license`；仅命中内置参考目录或 `nameID 13` 绝不自动放行：
+
+```json
+[
+  {
+    "sha256": "64位十六进制SHA256",
+    "version": "3.0",
+    "embedded_version": "2.100",
+    "source_url": "https://github.com/example/font-repo",
+    "license": "OFL-1.1",
+    "checked_at": "2026-12-03",
+    "commercial_use": true,
+    "redistribution_allowed": true,
+    "embedding_allowed": true,
+    "modification_allowed": true,
+    "regions": ["global"],
+    "platforms": ["all"]
+  }
+]
+```
 
 ### 5. 联网搜索分层与主流 API 留空配置（优先宿主 Agent 自带搜索）
 

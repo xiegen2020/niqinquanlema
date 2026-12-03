@@ -12,7 +12,7 @@ from ..inventory import is_license_artifact
 from ..models import ComponentRecord, UsageContext
 from .base import AvailabilityResult, Detector, RunContext, WorkspaceDetectorResult
 from .cli_tool import ToolExecutionError, ToolMissingError, find_executable, run_cli
-from .policy import classify_license_expression, normalize_license_fields
+from .policy import expressions_compatible_for_conflict, normalize_license_fields
 
 if TYPE_CHECKING:
     from ..inventory import InventoryItem
@@ -193,7 +193,7 @@ class ScanCodeDetector(Detector):
             requires_network=False,
             context_sensitive=False,
             config={"processes": self.processes, "license_text": True, "policy_matches_schema": 2},
-            rules_version="scancode-builtin-rules-v4",
+            rules_version="scancode-builtin-rules-v5",
         )
 
     def _resolve_binary(self) -> str | None:
@@ -428,9 +428,7 @@ class ScanCodeDetector(Detector):
 
             has_conflict = False
             if detected and declared_from_pkg:
-                det_cat = classify_license_expression(str(detected))
-                dec_cat = classify_license_expression(declared_from_pkg)
-                if det_cat != dec_cat and det_cat not in {"missing", "unknown"} and dec_cat not in {"missing", "unknown"}:
+                if not expressions_compatible_for_conflict(str(detected), declared_from_pkg):
                     has_conflict = True
 
             first_pkg = pkg_summaries[0] if pkg_summaries else {}

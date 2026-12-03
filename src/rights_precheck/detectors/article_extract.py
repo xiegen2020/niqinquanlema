@@ -22,7 +22,7 @@ from ..inventory import guess_mime, is_safe_child_path, kind_for, sha256_file
 from ..models import ComponentRecord, UsageContext, make_asset_id
 from .base import AvailabilityResult, Detector, RunContext, WorkspaceDetectorResult
 from .cli_tool import find_executable, run_cli
-from .policy import classify_license_expression, normalize_license_fields
+from .policy import classify_license_expression, expressions_compatible_for_conflict, normalize_license_fields
 
 if TYPE_CHECKING:
     from ..inventory import InventoryItem
@@ -160,6 +160,12 @@ def _walk_json_ld(node: Any, out: dict[str, Any]) -> None:
 
 class _HtmlDomInspector(HTMLParser):
     SKIP_TAGS = {"script", "style", "noscript", "svg", "template"}
+    CHROME_TAGS = {"nav", "header", "footer", "aside"}
+    CHROME_ATTR_RE = re.compile(
+        r"\b(?:mw-footer|mw-navigation|mw-panel|vector-header|vector-column|vector-page-toolbar|"
+        r"navbox|catlinks|printfooter|site-footer|page-footer|mdn-footer|breadcrumb|toc|sidebar)\b",
+        re.IGNORECASE,
+    )
     BLOCK_TAGS = {"p", "div", "article", "section", "h1", "h2", "h3", "h4", "h5", "h6", "li", "br", "blockquote", "figcaption"}
 
     def __init__(self, base_url: str | None = None) -> None:
@@ -167,6 +173,7 @@ class _HtmlDomInspector(HTMLParser):
         self.base_url = base_url
         self.title_parts: list[str] = []
         self.text_chunks: list[str] = []
+        self.all_text_chunks: list[str] = []
         self.authors: list[str] = []
         self.licenses: list[dict[str, Any]] = []
         self.canonical_url: str | None = None
@@ -176,6 +183,8 @@ class _HtmlDomInspector(HTMLParser):
         self.media: list[dict[str, Any]] = []
 
         self._skip_depth = 0
+        self._tag_depths: dict[str, int] = {}
+        self._chrome_stack: list[tuple[str, int]] = []
         self._in_title = False
         self._in_json_ld = False
         self._json_ld_buf: list[str] = []
@@ -254,6 +263,13 @@ class _HtmlDomInspector(HTMLParser):
             self._footer_depth += 1
             self._pending_quote = None
             self._previous_paragraph_citation = None
+        if lower in self.CHROME_TAGS or lower in {"div", "section", "ul", "ol"}:
+            depth = self._tag_depths.get(lower, 0) + 1
+            self._tag_depths[lower] = depth
+            if lower in self.CHROME_TAGS or self.CHROME_ATTR_RE.search(
+                f"{attr_map.get('id', '')} {attr_map.get('class', '')}"
+            ):
+                self._chrome_stack.append((lower, depth))
         if lower == "p" and self._in_blockquote is None:
             self._paragraph_text = []
             self._paragraph_link = self._paragraph_citation = None
@@ -340,7 +356,9 @@ class _HtmlDomInspector(HTMLParser):
                 })
 
         if lower in self.BLOCK_TAGS and self._skip_depth == 0:
-            self.text_chunks.append("\n")
+            self.all_text_chunks.append("\n")
+            if not self._chrome_stack:
+                self.text_chunks.append("\n")
 
     def handle_endtag(self, tag: str) -> None:
         lower = tag.lower()
@@ -432,8 +450,18 @@ class _HtmlDomInspector(HTMLParser):
         elif lower in {"audio", "video"}:
             self._current_media_tag = None
 
+        if lower in self._tag_depths and self._tag_depths[lower] > 0:
+            cur_depth = self._tag_depths[lower]
+            self._chrome_stack = [
+                entry for entry in self._chrome_stack
+                if not (entry[0] == lower and entry[1] >= cur_depth)
+            ]
+            self._tag_depths[lower] = cur_depth - 1
+
         if lower in self.BLOCK_TAGS and self._skip_depth == 0:
-            self.text_chunks.append("\n")
+            self.all_text_chunks.append("\n")
+            if not self._chrome_stack:
+                self.text_chunks.append("\n")
 
     def handle_data(self, data: str) -> None:
         if self._in_json_ld:
@@ -459,7 +487,9 @@ class _HtmlDomInspector(HTMLParser):
             self._previous_paragraph_citation = None
         if self._in_figcaption:
             self._figcaption_buf.append(data)
-        self.text_chunks.append(data)
+        self.all_text_chunks.append(data)
+        if not self._chrome_stack and not self._in_title:
+            self.text_chunks.append(data)
 
 
 def _is_page_chrome_image(src: str, attrs: dict[str, str], *, in_footer: bool) -> bool:
@@ -520,9 +550,13 @@ def _extract_html(path: Path, source_url: str | None) -> ExtractedArticle:
     inspector.feed(html_text)
     inspector.close()
 
+    body_text = _clean_text("".join(inspector.text_chunks))
+    if len(body_text) < 20:
+        body_text = _clean_text("".join(inspector.all_text_chunks))
+
     result = ExtractedArticle(
         title="".join(inspector.title_parts).strip() or None,
-        text=_clean_text("".join(inspector.text_chunks)),
+        text=body_text,
         extractor_tool="builtin-html",
         extractor_version=__version__,
         metadata_tool="builtin-dom-jsonld",
@@ -891,7 +925,7 @@ class ArticleInspectionDetector(Detector):
             scope="workspace",
             requires_network=False,
             context_sensitive=False,
-            rules_version="article-rules-2026-12-v3",
+            rules_version="article-rules-2026-12-v4",
         )
 
     def check_available(self) -> AvailabilityResult:
@@ -1078,17 +1112,28 @@ class ArticleInspectionDetector(Detector):
                     "recommendations": ["核实每张配图与音视频的独立来源与授权凭证；后续可交由图片/音频/视频检测器进一步核验"],
                 })
 
-            # 2. License declarations
-            distinct_exprs = list(dict.fromkeys(entry["expression"] for entry in extracted.declared_licenses if entry.get("expression")))
+            # 2. License declarations (prefer authoritative page-level scopes over incidental body anchor links)
+            authoritative_entries = [
+                entry for entry in extracted.declared_licenses
+                if entry.get("expression") and entry.get("scope") != "a-license-link"
+            ]
+            referenced_body_entries = [
+                entry for entry in extracted.declared_licenses
+                if entry.get("expression") and entry.get("scope") == "a-license-link"
+            ]
+            effective_entries = authoritative_entries if authoritative_entries else referenced_body_entries
+            distinct_exprs = list(dict.fromkeys(entry["expression"] for entry in effective_entries if entry.get("expression")))
             if distinct_exprs:
-                categories = {
-                    classify_license_expression(expr)
-                    for expr in distinct_exprs
-                    if classify_license_expression(expr) not in {"missing", "unknown"}
-                }
-                has_conflict = len(categories) > 1
+                has_conflict = False
+                for i in range(len(distinct_exprs)):
+                    for j in range(i + 1, len(distinct_exprs)):
+                        if not expressions_compatible_for_conflict(distinct_exprs[i], distinct_exprs[j]):
+                            has_conflict = True
+                            break
+                    if has_conflict:
+                        break
                 primary = distinct_exprs[0] if not has_conflict else " AND ".join(distinct_exprs)
-                first_url = next((e.get("url") for e in extracted.declared_licenses if e.get("url")), None)
+                first_url = next((e.get("url") for e in effective_entries if e.get("url")), None)
                 findings_by_asset.setdefault(asset.asset_id, []).append({
                     "method": "article_license_declaration",
                     "candidate": {
@@ -1109,7 +1154,12 @@ class ArticleInspectionDetector(Detector):
                     "evidence": {
                         "raw_score": None,
                         "calibrated_confidence": None,
-                        "declarations": extracted.declared_licenses,
+                        "declarations": effective_entries,
+                        **(
+                            {"referenced_body_licenses": referenced_body_entries[:10]}
+                            if authoritative_entries and referenced_body_entries
+                            else {}
+                        ),
                         "license_conflict": has_conflict,
                         "extractor_tool": extracted.extractor_tool,
                         "metadata_tool": extracted.metadata_tool,
@@ -1200,7 +1250,7 @@ class ArticleInspectionDetector(Detector):
         evaluated_map: dict[str, list[dict[str, Any]]] = {}
         for asset_key, templates in result.findings_by_asset.items():
             evaluated_map[asset_key] = [
-                normalize_license_fields(deepcopy(template), usage, source_kind="declaration_only")
+                normalize_license_fields(deepcopy(template), usage, source_kind="article_declaration")
                 for template in templates
             ]
         return WorkspaceDetectorResult(

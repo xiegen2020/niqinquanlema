@@ -9,8 +9,8 @@ from ..models import UsageContext
 PERMISSIVE_RE = re.compile(
     r"^(?:"
     r"mit(?:-0)?|apache-2\.0|apache\s+2\.0|bsd-[023]-clause(?:-clear)?|0bsd|"
-    r"isc|unlicense|cc0-1\.0|zlib|bsl-1\.0|wtfpl|artistic-2\.0|psf-2\.0|"
-    r"ofl-1\.1(?:-no-rfn|-rfn)?|cc-by-(?:3\.0|4\.0)|public-domain"
+    r"isc|unlicense|cc0-1\.0|zlib|bsl-1\.0|wtfpl|artistic-2\.0|psf-2\.0|python-2\.0|"
+    r"curl|ofl-1\.1(?:-no-rfn|-rfn)?|cc-by-(?:3\.0|4\.0)|public-domain"
     r")$",
     re.IGNORECASE,
 )
@@ -23,7 +23,10 @@ STRONG_COPYLEFT_RE = re.compile(
     re.IGNORECASE,
 )
 SOURCE_AVAILABLE_RE = re.compile(
-    r"(?:busl-1\.1|sspl-1\.0|elastic-2\.0|(?:licenseref-)?commons-clause|"
+    r"(?:busl-1\.1|sspl-1\.0|elastic-2\.0|"
+    r"fsl-1\.1(?:-(?:alv2|apache-2\.0|mit))?|"
+    r"(?:licenseref-scancode-)?rsal(?:v?2)?|"
+    r"(?:licenseref-)?commons-clause|"
     r"polyform-(?:noncommercial|strict)-\d+(?:\.\d+)+)",
     re.IGNORECASE,
 )
@@ -158,7 +161,10 @@ def _obligations_for_atom(atom: str, category: str) -> frozenset[str]:
     if category == "share_alike":
         return share_alike
     if category == "source_available":
-        return frozenset({"source_available_commercial_restriction", "retain_copyright_and_license"})
+        obs = {"source_available_commercial_restriction", "retain_copyright_and_license"}
+        if atom.strip().lower().startswith("fsl-"):
+            obs.add("fsl_competing_use_restriction")
+        return frozenset(obs)
     if category == "proprietary":
         return frozenset({"explicit_authorization_required"})
     if category == "strong_copyleft":
@@ -169,8 +175,11 @@ def _obligations_for_atom(atom: str, category: str) -> frozenset[str]:
     if category == "weak_copyleft":
         return frozenset({"weak_copyleft_modification_disclosure", "retain_copyright_and_license"})
     if category == "permissive":
+        low = atom.strip().lower()
+        if low in {"public-domain", "unlicense", "cc0-1.0"}:
+            return frozenset()
         obs = {"retain_copyright_and_license"}
-        if "apache-2.0" in atom.lower() or "apache 2.0" in atom.lower():
+        if "apache-2.0" in low or "apache 2.0" in low:
             obs.add("preserve_notice_if_present")
         return frozenset(obs)
     return frozenset()
@@ -292,6 +301,14 @@ def _eval_ast_full(node: Any) -> _ExprAnalysis:
                 has_unknown=False,
                 has_or=True,
             )
+        if all(c in {"source_available", "strong_copyleft", "non_commercial", "proprietary"} for c in cats):
+            return _ExprAnalysis(
+                category="dual_or_choice",
+                obligations=frozenset({"dual_license_selection_required", "all_branches_restrictive"}),
+                categories_seen=frozenset(cats) | {"dual_or_choice"},
+                has_unknown=False,
+                has_or=True,
+            )
         return _ExprAnalysis(
             category="dual_or_choice",
             obligations=frozenset({"dual_license_selection_required"}),
@@ -355,6 +372,60 @@ def _analyze_license_expression(expression: str | None) -> _ExprAnalysis:
         if UNKNOWN_PATTERN.search(safe_fallback):
             return _ExprAnalysis("unknown", frozenset(), frozenset({"unknown"}), True, False)
         return _ExprAnalysis("other", frozenset(), frozenset({"other"}), True, False)
+
+
+def _extract_expr_atoms(expression: str | None) -> tuple[set[str], bool]:
+    """Return normalized lowercase SPDX atom identifiers and whether top/nested OR choice exists."""
+    if not expression or not expression.strip():
+        return set(), False
+    tokens = _EXPR_TOKEN_RE.findall(expression.strip())
+    if not tokens:
+        return set(), False
+    try:
+        ast = _SpdxExprParser(tokens).parse()
+    except ValueError:
+        return {expression.strip().lower()}, False
+
+    atoms: set[str] = set()
+    has_or = False
+
+    def _walk(node: Any) -> None:
+        nonlocal has_or
+        kind = node[0]
+        if kind in {"ATOM", "WITH"}:
+            atoms.add(str(node[1]).strip().lower())
+            return
+        if kind == "OR":
+            has_or = True
+        for child in node[1]:
+            _walk(child)
+
+    _walk(ast)
+    return atoms, has_or
+
+
+def expressions_compatible_for_conflict(expr_a: str | None, expr_b: str | None) -> bool:
+    """Return True when two license expressions are compatible (e.g., dual-OR branch match or both permissive)."""
+    if not expr_a or not expr_b:
+        return True
+    if expr_a.strip().lower() == expr_b.strip().lower():
+        return True
+    cat_a = classify_license_expression(expr_a)
+    cat_b = classify_license_expression(expr_b)
+    if cat_a in {"missing", "unknown"} or cat_b in {"missing", "unknown"}:
+        return True
+    if cat_a == cat_b and cat_a not in {"non_commercial", "proprietary"}:
+        return True
+    atoms_a, or_a = _extract_expr_atoms(expr_a)
+    atoms_b, or_b = _extract_expr_atoms(expr_b)
+    if atoms_a and atoms_b:
+        if or_a and atoms_b.issubset(atoms_a):
+            return True
+        if or_b and atoms_a.issubset(atoms_b):
+            return True
+        if atoms_a == atoms_b:
+            return True
+    return False
 
 
 NO_DERIVATIVES_PATTERN = re.compile(
@@ -589,6 +660,8 @@ def evaluate_license_finding(
     restricted_use = usage.commercial_use == "yes" or usage.distribution in {"public", "distribution"}
     if source_available:
         recommendations.append("核验适用的 Additional Use Grant（附加使用授权）、Change Date（变更日期）及生产使用、商业竞争或托管服务限制")
+        if "fsl_competing_use_restriction" in conditions_set:
+            recommendations.append("FSL 许可证限制商业竞争用途（Competing Use），需确认当前用途不构成竞争性使用，并核验两年后的 Apache-2.0/MIT 转换生效日期")
 
     if analysis.has_or and category != "dual_or_choice":
         conditions_set.add("dual_license_selection_required")
@@ -725,12 +798,27 @@ def evaluate_license_finding(
         conditions_set.add("dual_license_selection_required")
         missing_evidence.append("检测到多许可 OR 选择表达式，尚未记录项目选用的具体许可证")
         recommendations.append("在项目合规台账中显式选定并固定采用的许可证分支")
+        if "all_branches_restrictive" in conditions_set and restricted_use:
+            missing_evidence.append("多许可 OR 表达式的所有可选分支均含强约束（如源码可用、AGPL/GPL 强 Copyleft 或专有/非商用限制）")
+            recommendations.append("结合业务模式逐一评估各可选分支的源码披露或商业竞争限制条款，并在台账中固定选用分支")
+            return "needs_information", "high", sorted(conditions_set), missing_evidence, recommendations
         return "needs_information", "medium", sorted(conditions_set), missing_evidence, recommendations
 
     if category == "permissive":
-        conditions_set.add("retain_copyright_and_license")
-        if expression and ("apache-2.0" in expression.lower() or "apache 2.0" in expression.lower()):
+        low_expr = (expression or "").strip().lower()
+        is_pd_like = low_expr in {"public-domain", "unlicense", "cc0-1.0"}
+        if not is_pd_like:
+            conditions_set.add("retain_copyright_and_license")
+        if expression and ("apache-2.0" in low_expr or "apache 2.0" in low_expr):
             conditions_set.add("preserve_notice_if_present")
+        if source_kind == "article_declaration":
+            if is_pd_like:
+                missing_evidence.append("当前仅基于文章自身公有领域声明，建议核验原始发布页与适用法域公版有效性")
+                recommendations.append("核实原文公有领域声明来源与适用法域边界，注意保留引用出处")
+            else:
+                missing_evidence.append("当前仅基于网页/文章内嵌许可声明，尚未核验上游原始来源页与内嵌第三方配图授权")
+                recommendations.append("按适用开放许可保留署名、来源链接与许可声明，并独立核验配图等内嵌素材")
+            return "candidate_match", "needs_evidence", sorted(conditions_set), missing_evidence, recommendations
         if source_kind == "declaration_only":
             missing_evidence.append("当前仅基于清单或文件头声明，未经 ScanCode 全文与传递依赖核验")
             recommendations.append("保留版权声明与 LICENSE/NOTICE；建议结合 ScanCode 与依赖分析复核完整源码")
@@ -773,7 +861,17 @@ def normalize_license_fields(template: dict[str, Any], usage: UsageContext, sour
         matches=matches,
     )
     license_info["conditions"] = sorted(set(license_info.get("conditions", [])) | set(conditions))
-    license_info["scope_checked"] = usage.commercial_use != "unknown" or usage.distribution != "unknown"
+    expr_cat = classify_license_expression(expression)
+    has_usage_ctx = usage.commercial_use != "unknown" or usage.distribution != "unknown"
+    license_info["scope_checked"] = bool(
+        status == "confirmed_conflict"
+        or (
+            has_usage_ctx
+            and status != "needs_information"
+            and expr_cat not in {"missing", "unknown", "other"}
+            and (score_val is None or score_val >= 85.0)
+        )
+    )
 
     existing_missing = list(updated.get("missing_evidence", []))
     for item in missing:

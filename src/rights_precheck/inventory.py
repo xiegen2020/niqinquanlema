@@ -22,7 +22,7 @@ CODE_EXTENSIONS = {
     ".vue", ".xml", ".yaml", ".yml",
 }
 WEBPAGE_EXTENSIONS = {".htm", ".html", ".xhtml"}
-TEXT_EXTENSIONS = {".md", ".rst", ".txt"}
+TEXT_EXTENSIONS = {".adoc", ".asciidoc", ".md", ".rst", ".txt"}
 DOCUMENT_EXTENSIONS = {
     ".doc", ".docx", ".epub", ".odt", ".pdf", ".ppt", ".pptx", ".rtf",
     ".xls", ".xlsx",
@@ -42,9 +42,10 @@ VIDEO_EXTENSIONS = {
     ".webm", ".wmv",
 }
 LICENSE_FILENAMES = {
-    "authors", "copying", "copying.lesser", "license", "license.md",
-    "license.rst", "license.txt", "notice", "notice.md", "notice.txt",
-    "patents", "reuse.toml",
+    "authors", "copying", "copying.lesser", "copying.md", "copying.txt",
+    "license", "license.md", "license.rst", "license.txt",
+    "notice", "notice.md", "notice.txt", "patents", "reuse.toml",
+    "unlicense", "unlicense.md", "unlicense.txt",
 }
 SPECIAL_CODE_FILENAMES = {
     "cmakelists.txt", "dockerfile", "gemfile", "justfile", "makefile",
@@ -53,6 +54,8 @@ SPECIAL_CODE_FILENAMES = {
     "composer.lock", "pom.xml", "pubspec.yaml", "oh-package.json5",
 }
 FALLBACK_MIME_BY_EXTENSION = {
+    ".adoc": "text/asciidoc",
+    ".asciidoc": "text/asciidoc",
     ".avif": "image/avif",
     ".flac": "audio/flac",
     ".htm": "text/html",
@@ -98,15 +101,34 @@ def is_license_artifact(path: Path) -> bool:
     return (
         lower_name in LICENSE_FILENAMES
         or path.suffix.lower() == ".license"
-        or lower_name.startswith(("license-", "license_", "copying.", "notice."))
+        or lower_name.startswith(("license-", "license_", "copying.", "copying-", "notice.", "unlicense-", "unlicense_"))
         or (path.parent.name.lower() == "licenses" and path.suffix.lower() in {".txt", ".md"})
     )
+
+
+def _is_asciidoc_asc_file(path: Path) -> bool:
+    """Distinguish AsciiDoc `.asc` documents from ASCII-armored PGP signatures/keys."""
+    if path.suffix.lower() != ".asc":
+        return False
+    try:
+        with path.open("rb") as fh:
+            head = fh.read(512)
+    except OSError:
+        return False
+    if not head or b"\x00" in head:
+        return False
+    stripped = head.lstrip()
+    if stripped.startswith(b"-----BEGIN PGP ") or stripped.startswith(b"-----BEGIN "):
+        return False
+    return True
 
 
 def guess_mime(path: Path) -> str:
     extension = path.suffix.lower()
     if extension in FALLBACK_MIME_BY_EXTENSION:
         return FALLBACK_MIME_BY_EXTENSION[extension]
+    if extension == ".asc" and _is_asciidoc_asc_file(path):
+        return "text/asciidoc"
     if path.name.lower() == "go.mod":
         return "text/plain"
     guessed = mimetypes.guess_type(path.name)[0]
@@ -130,7 +152,7 @@ def kind_for(path: Path, mime: str) -> str:
         return "webpage"
     if extension in DOCUMENT_EXTENSIONS:
         return "document"
-    if extension in TEXT_EXTENSIONS:
+    if extension in TEXT_EXTENSIONS or (extension == ".asc" and _is_asciidoc_asc_file(path)):
         return "text"
     if extension in CODE_EXTENSIONS:
         return "code"

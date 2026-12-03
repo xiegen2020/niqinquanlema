@@ -186,7 +186,7 @@ def test_official_unmodified_rfn_fonts_verify_under_project_modifications_yes(
     )
     assert expected_advisory in finding["recommendations"]
     assert not any("Noto Sans CJK SC" in rec for rec in finding["recommendations"])
-    assert detector.rules_version == "font-rules-2026-12-v9"
+    assert detector.rules_version == "font-rules-2026-12-v10"
 
 
 def test_whitelisted_unmodified_rfn_font_verifies_under_modifications_yes(tmp_path: Path) -> None:

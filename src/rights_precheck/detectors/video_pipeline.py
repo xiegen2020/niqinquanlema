@@ -544,7 +544,7 @@ class VideoPipelineDetector(Detector):
                 "demucs_fingerprint": _demucs_capability_fingerprint(self.enable_stem_separation),
                 "max_video_audio_streams": MAX_VIDEO_AUDIO_STREAMS,
             },
-            rules_version="video-pipeline-2026-12-v9",
+            rules_version="video-pipeline-2026-12-v10",
         )
 
     def _get_build_info(self) -> dict[str, Any]:
@@ -886,7 +886,7 @@ class VideoPipelineDetector(Detector):
                 orig_path = f"{asset.path}#{orig_container}"
                 orig_asset_id = make_asset_id(orig_path, orig_container, orig_audio_cid)
                 extracted_audio_refs.append(orig_asset_id)
-                derived_assets.append({
+                orig_derived_entry: dict[str, Any] = {
                     "asset_id": orig_asset_id,
                     "content_id": orig_audio_cid,
                     "kind": "audio",
@@ -915,7 +915,8 @@ class VideoPipelineDetector(Detector):
                         "warnings": [],
                     },
                     "coverage": "out_of_scope",
-                })
+                }
+                derived_assets.append(orig_derived_entry)
 
                 narration_asr_status = "not_attempted"
                 narration_asr_truncated = False
@@ -936,6 +937,14 @@ class VideoPipelineDetector(Detector):
                     else:
                         narration_asr_status = raw_asr_status
 
+                    # Do NOT label centered mono choir/music as pure_speech_like when ASR yields zero coherent speech segments
+                    if side_bgm_skipped_low_energy and raw_asr_status not in {"local_model_not_cached", "error", "not_attempted"} and not nar_segments:
+                        pure_speech_like = False
+                        orig_derived_entry["metadata"]["pure_speech_like"] = False
+                        isolation_notes.append(
+                            f"[stream:{a_idx}] 侧声道能量虽低于阈值但中置轨未识别到有效口播语句（疑似单声道音乐/合唱或无对白），已取消 pure_speech_like 标记"
+                        )
+
                     if nar_segments:
                         tmp_nar_txt = _unique_tmp(video_derived_dir / f"narration_transcript_stream_{a_idx}.txt", ".txt")
                         tmp_nar_txt.write_text(
@@ -952,8 +961,8 @@ class VideoPipelineDetector(Detector):
                         narration_transcript_dispatched = True
                         tool_versions["narration_asr"] = f"faster-whisper@{nar_asr.get('model_id')}"
                         transcript_end_ms = (
-                            int(narration_asr_covered_end_ms)
-                            if (narration_asr_truncated and isinstance(narration_asr_covered_end_ms, int))
+                            min(duration_ms, int(narration_asr_covered_end_ms))
+                            if isinstance(narration_asr_covered_end_ms, int) and narration_asr_covered_end_ms > 0
                             else duration_ms
                         )
                         if narration_asr_truncated:

@@ -376,6 +376,59 @@ def _clean_query_phrase(text: str, max_len: int = 80) -> str:
     return compact[:max_len].strip()
 
 
+_QUERY_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060\ufeff\ufffd]")
+_QUERY_SCRIPT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("latin", re.compile(r"[A-Za-z\u00c0-\u024f]")),
+    ("ipa", re.compile(r"[\u0250-\u02af]")),
+    ("cjk", re.compile(r"[\u3400-\u9fff\uf900-\ufaff\u3040-\u30ff]")),
+    ("hangul", re.compile(r"[\uac00-\ud7af\u1100-\u11ff]")),
+    ("cyrillic", re.compile(r"[\u0400-\u04ff]")),
+    ("arabic", re.compile(r"[\u0600-\u06ff]")),
+    ("hebrew", re.compile(r"[\u0590-\u05ff]")),
+    ("ethiopic", re.compile(r"[\u1200-\u137f]")),
+    ("devanagari", re.compile(r"[\u0900-\u097f]")),
+    ("thai", re.compile(r"[\u0e00-\u0e7f]")),
+    ("greek", re.compile(r"[\u0370-\u03ff]")),
+)
+
+
+def _is_garbled_query_text(text: str) -> bool:
+    if not text or not text.strip():
+        return True
+    if len(_QUERY_ZERO_WIDTH_RE.findall(text)) >= 2:
+        return True
+    scripts = {name for name, pat in _QUERY_SCRIPT_PATTERNS if pat.search(text)}
+    if len(scripts) >= 3:
+        return True
+    return False
+
+
+def _format_icon_query_subject(ev: dict[str, Any]) -> tuple[str, str]:
+    """Return (clean_query_string, purpose) without leaking internal icon_source prefixes like brand-logo:."""
+    brand_names = ev.get("brand_names")
+    if isinstance(brand_names, list):
+        clean_brands = [str(b).strip() for b in brand_names if isinstance(b, str) and str(b).strip()]
+        if clean_brands:
+            joined = " ".join(clean_brands[:3])
+            return (
+                f'"{joined}" brand trademark guidelines commercial use',
+                "核查该第三方品牌商标官方使用指南与商业展示边界",
+            )
+    icon_src = str(ev.get("icon_source") or "").strip()
+    if not icon_src:
+        return "", ""
+    for prefix in ("brand-logo:", "iconify:", "iconfont:", "fa-brands:"):
+        if icon_src.lower().startswith(prefix):
+            icon_src = icon_src[len(prefix):].strip()
+            break
+    if not icon_src:
+        return "", ""
+    return (
+        f'"{icon_src}" icon commercial license terms',
+        "核查该图标库或平台的商业使用许可及商标指南",
+    )
+
+
 def build_web_search_queries(
     assets: list[Asset],
     findings: list[Finding],
@@ -406,7 +459,7 @@ def build_web_search_queries(
         # 1. Audio lyrics -> song lookup queries (for unresolved tracks with transcribed text),
         #    or route long spoken prose / pure-speech interviews to article_plagiarism_check instead of lyrics lookup
         if finding.detector == "audio_inspect" and finding.method == "audio_rights_precheck":
-            if finding.status != "verified_license" and ev.get("audio_role") != "narration_speech":
+            if finding.status not in {"verified_license", "confirmed_conflict"} and ev.get("audio_role") != "narration_speech":
                 transcripts = ev.get("stage1_transcript_list") or []
                 has_song_match = bool(
                     ev.get("matched_songs")
@@ -415,6 +468,9 @@ def build_web_search_queries(
                 )
                 is_spoken_audio = bool(ev.get("likely_spoken_prose") or ev.get("pure_speech_like"))
                 if is_spoken_audio and not has_song_match:
+                    # Skip duplicate spoken-prose bleed-through on FFmpeg EQ music_bgm stems (mixed_original/narration handle speech)
+                    if ev.get("audio_role") == "music_bgm":
+                        continue
                     spoken_candidates: list[tuple[int, int, str, dict[str, Any]]] = []
                     seen_local_spoken: set[str] = set()
                     for seg_idx, seg in enumerate(transcripts):
@@ -426,6 +482,8 @@ def build_web_search_queries(
                             "",
                             raw_phrase,
                         ).strip()
+                        if _is_garbled_query_text(phrase):
+                            continue
                         compact = re.sub(r"[\s\W_]+", "", phrase.lower())
                         if not compact or compact in {
                             "music", "applause", "laughter", "singing", "silence",
@@ -463,6 +521,8 @@ def build_web_search_queries(
                             "",
                             raw_phrase,
                         ).strip()
+                        if _is_garbled_query_text(phrase):
+                            continue
                         compact = re.sub(r"[\s\W_]+", "", phrase.lower())
                         if not compact or compact in {
                             "music", "applause", "laughter", "singing", "silence",
@@ -548,7 +608,7 @@ def build_web_search_queries(
                     if not isinstance(raw_text, str):
                         continue
                     phrase = _clean_query_phrase(raw_text, max_len=70)
-                    if len(phrase) >= 16:
+                    if len(phrase) >= 16 and not _is_garbled_query_text(phrase):
                         entry: dict[str, Any] = {
                             "asset_path": path,
                             "purpose": "检索疑似转载或撞车段落的原始首发网页与声明许可",
@@ -564,7 +624,7 @@ def build_web_search_queries(
                     if not isinstance(quote, str):
                         continue
                     phrase = _clean_query_phrase(quote, max_len=70)
-                    if len(phrase) >= 16:
+                    if len(phrase) >= 16 and not _is_garbled_query_text(phrase):
                         _append_unique(
                             article_plagiarism_check,
                             "article",
@@ -590,16 +650,16 @@ def build_web_search_queries(
                     },
                 )
         elif finding.detector == "icon_inspect" and finding.risk in {"high", "medium"} and finding.status != "verified_license":
-            icon_src = str(ev.get("icon_source") or "").strip()
-            if icon_src:
+            icon_query, icon_purpose = _format_icon_query_subject(ev)
+            if icon_query:
                 _append_unique(
                     font_and_icon_license,
                     "icon",
-                    f'"{icon_src}" icon commercial license terms',
+                    icon_query,
                     {
                         "asset_path": path,
                         "icon_tier": ev.get("icon_tier"),
-                        "purpose": "核查该图标库或平台的商业使用许可及商标指南",
+                        "purpose": icon_purpose,
                     },
                 )
 

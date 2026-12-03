@@ -258,7 +258,7 @@ def build_package() -> Path:
         shutil.copytree(
             ROOT / "src",
             DESTINATION / "src",
-            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.egg-info"),
         )
     except Exception:
         if DESTINATION.exists():

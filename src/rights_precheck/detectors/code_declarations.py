@@ -12,7 +12,12 @@ from ..inventory import SPECIAL_CODE_FILENAMES
 from ..models import ComponentRecord, UsageContext
 from ..spdx_export import KNOWN_SPDX_BY_LOWER, LICENSE_REF_RE
 from .base import AvailabilityResult, Detector, RunContext, WorkspaceDetectorResult
-from .policy import classify_license_expression, normalize_license_fields
+from .policy import (
+    _extract_expr_atoms,
+    classify_license_expression,
+    expressions_compatible_for_conflict,
+    normalize_license_fields,
+)
 
 if TYPE_CHECKING:
     from ..inventory import InventoryItem
@@ -28,17 +33,29 @@ MAX_READ_BYTES = 512 * 1024
 
 LICENSE_TEXT_HINTS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("BUSL-1.1", ("business source license 1.1",)),
+    ("FSL-1.1-ALv2", ("functional source license, version 1.1", "apache 2.0 future license")),
+    ("FSL-1.1-ALv2", ("fsl-1.1-apache-2.0",)),
+    ("FSL-1.1-ALv2", ("fsl-1.1-alv2",)),
+    ("FSL-1.1-MIT", ("functional source license, version 1.1", "mit future license")),
+    ("FSL-1.1-MIT", ("fsl-1.1-mit",)),
+    ("FSL-1.1", ("functional source license, version 1.1",)),
     ("AGPL-3.0-or-later", ("affero general public license v3.0 or later",)),
     ("AGPL-3.0-only", ("affero general public license v3.0 only",)),
     ("AGPL-3.0-only", ("gnu affero general public license v3.0",)),
+    ("AGPL-3.0-only", ("gnu affero general public license v3",)),
     ("SSPL-1.0", ("server side public license",)),
     ("Elastic-2.0", ("elastic license 2.0",)),
+    ("RSALv2", ("redis source available license", "rsalv2")),
+    ("RSALv2", ("redis source available license 2.0",)),
+    ("Unlicense", ("this is free and unencumbered software released into the public domain",)),
+    ("curl", ("permission to use, copy, modify, and distribute this software for any purpose with or without fee is hereby granted", "the name of a copyright holder shall not be used in advertising")),
     ("MIT", ("permission is hereby granted, free of charge", "the mit license")),
+    ("MIT", ("permission is hereby granted, free of charge", "furnished to do so, subject to the following conditions")),
     ("Apache-2.0", ("apache license", "version 2.0, january 2004")),
-    ("GPL-3.0-or-later", ("gnu general public license", "version 3, 29 june 2007")),
-    ("AGPL-3.0-or-later", ("gnu affero general public license", "version 3, 19 november 2007")),
+    ("GPL-3.0-only", ("gnu general public license", "version 3, 29 june 2007")),
+    ("AGPL-3.0-only", ("gnu affero general public license", "version 3, 19 november 2007")),
     ("GPL-2.0-only", ("gnu general public license", "version 2, june 1991")),
-    ("LGPL-2.1-or-later", ("gnu lesser general public license", "version 2.1, february 1999")),
+    ("LGPL-2.1-only", ("gnu lesser general public license", "version 2.1, february 1999")),
     ("BSD-3-Clause", ("redistribution and use in source and binary forms", "neither the name of")),
     ("BSD-2-Clause", ("redistribution and use in source and binary forms", "redistributions in binary form")),
     ("ISC", ("permission to use, copy, modify, and/or distribute this software for any purpose",)),
@@ -79,7 +96,7 @@ def _read_text_limited(path: Path) -> str | None:
 
 
 _MULTI_LICENSE_CHOICE_RE = re.compile(
-    r"\b(?:triple[\s-]+licens\w*|dual[\s-]+licens\w*|licensed\s+under\s+either)\b|\bor\s*\(ii\)",
+    r"\b(?:triple[\s-]+licens\w*|tri[\s-]+licens\w*|dual[\s-]+licens\w*|licensed\s+under\s+either|your\s+choice\s+of)\b|\bor\s*\((?:ii|b|c)\)",
     re.IGNORECASE,
 )
 
@@ -87,6 +104,12 @@ _MULTI_LICENSE_CHOICE_RE = re.compile(
 def _license_hint_family(spdx_id: str) -> str:
     if spdx_id in {"AGPL-3.0-only", "AGPL-3.0-or-later"}:
         return "agpl-3.0"
+    if spdx_id in {"GPL-3.0-only", "GPL-3.0-or-later"}:
+        return "gpl-3.0"
+    if spdx_id in {"LGPL-2.1-only", "LGPL-2.1-or-later"}:
+        return "lgpl-2.1"
+    if spdx_id.startswith("FSL-1.1"):
+        return "fsl-1.1"
     if spdx_id in {"BSD-3-Clause", "BSD-2-Clause"}:
         return "bsd-clause"
     return spdx_id.lower()
@@ -308,7 +331,7 @@ class BuiltinCodeDeclarationDetector(Detector):
             scope="workspace",
             requires_network=False,
             context_sensitive=False,
-            rules_version="builtin-2026-12-v3",
+            rules_version="builtin-2026-12-v4",
         )
 
     def check_available(self) -> AvailabilityResult:
@@ -362,8 +385,12 @@ class BuiltinCodeDeclarationDetector(Detector):
                 )
 
             if reuse_id or (is_top_level and (
-                lower_name in {"license", "license.md", "license.txt", "license.rst", "copying", "copying.md", "copying.txt"}
-                or lower_name.startswith(("license-", "license_"))
+                lower_name in {
+                    "license", "license.md", "license.txt", "license.rst",
+                    "copying", "copying.md", "copying.txt",
+                    "unlicense", "unlicense.md", "unlicense.txt",
+                }
+                or lower_name.startswith(("license-", "license_", "copying.", "copying-", "unlicense-", "unlicense_"))
             )):
                 top_level_license_items.append(item)
             if lower_name in {"notice", "notice.md", "notice.txt"} or rel_path.lower().endswith("/notice"):
@@ -403,7 +430,7 @@ class BuiltinCodeDeclarationDetector(Detector):
                             "limitations": ["仅做关键词提示，不能替代 ScanCode 全文许可证规则匹配"],
                         },
                     })
-                elif lower_name.startswith(("license", "copying")):
+                elif lower_name.startswith(("license", "copying", "unlicense")):
                     findings_by_asset.setdefault(item.asset.asset_id, []).append({
                         "method": "license_file_declaration",
                         "status": "needs_information",
@@ -545,7 +572,7 @@ class BuiltinCodeDeclarationDetector(Detector):
 
         apache_sources = [
             src for expr, srcs in declared_expressions.items()
-            if "apache-2.0" in expr.lower()
+            if "apache-2.0" in _extract_expr_atoms(expr)[0]
             for src in srcs
         ]
         if apache_sources and not has_notice_file:
@@ -567,14 +594,16 @@ class BuiltinCodeDeclarationDetector(Detector):
                 "recommendations": ["核实上游或本项目是否包含需保留的 Apache-2.0 NOTICE 声明"],
             })
 
-        distinct_categories = {
-            classify_license_expression(expr)
-            for expr in declared_expressions
-            if classify_license_expression(expr) not in {"missing", "unknown"}
-        }
-        if len(declared_expressions) > 1 and (
-            len(distinct_categories) > 1 or "non_commercial" in distinct_categories or "proprietary" in distinct_categories
-        ):
+        expr_list = sorted(declared_expressions)
+        has_incompatible_pair = False
+        for i in range(len(expr_list)):
+            for j in range(i + 1, len(expr_list)):
+                if not expressions_compatible_for_conflict(expr_list[i], expr_list[j]):
+                    has_incompatible_pair = True
+                    break
+            if has_incompatible_pair:
+                break
+        if len(declared_expressions) > 1 and has_incompatible_pair:
             workspace_findings.append({
                 "method": "workspace_declaration_conflict",
                 "license": {

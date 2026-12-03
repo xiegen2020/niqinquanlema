@@ -581,13 +581,19 @@ def _det_only_crop_has_text_structure(image_bgr: np.ndarray, bbox: list[float]) 
         return False
     gray = crop if crop.ndim == 2 else cv2.cvtColor(_composite_alpha_to_bgr(crop), cv2.COLOR_BGR2GRAY)
     p5, p95 = np.percentile(gray, (5, 95))
-    if float(p95 - p5) < 35.0:
+    if float(p95 - p5) < 68.0:
         return False
     if float(cv2.Laplacian(gray, cv2.CV_64F).var()) < 120.0:
         return False
     edges = cv2.Canny(gray, 70, 150)
     edge_ratio = float(np.count_nonzero(edges)) / float(edges.size)
-    return edge_ratio >= 0.015
+    if edge_ratio < 0.015:
+        return False
+    _, bw = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    fg_frac = float(np.count_nonzero(bw)) / float(bw.size)
+    if min(fg_frac, 1.0 - fg_frac) < 0.085:
+        return False
+    return True
 
 
 def _convert_precomputed_ocr(
@@ -1745,7 +1751,7 @@ def select_discriminative_chars(
 # Part 2: Coarse-to-Fine Glyph Matcher, Multi-Char Voter & Detector
 # ---------------------------------------------------------------------------
 
-SCREEN_FONT_RULES_VERSION = "screen-font-2026-12-v3"
+SCREEN_FONT_RULES_VERSION = "screen-font-2026-12-v4"
 _FONT_HANDLE_CACHE_MAX = 64
 _GLYPH_FEATURE_CACHE_MAX = 4096
 _NOTDEF_PROBE_CHAR = "\U0010fffe"
@@ -2376,12 +2382,25 @@ def evaluate_screen_font_cluster(
         ]
         return "needs_information", "medium", conds, missing, recs
 
-    # 3. Unmatched or low score (< 0.72)
-    if top1 is None or top1_score is None or top1_score < 0.72 or matched_chars == 0:
+    # 3. Unmatched, zero comparable chars, or low score (< 0.72)
+    if matched_chars == 0 or top1 is None or top1_score is None:
         conds = ["artistic_effect_hint"] if artistic_text_detected else []
-        score_desc = f"（最高候选分 {top1_score:.3f} < 0.72）" if top1_score is not None else ""
         missing = [
-            f"画面文字未在本地免费商用字体库中命中高置信匹配{score_desc}，存在商业字库侵权风险；已完整保留区域与单字截图"
+            "检测到画面文字区域，但受分辨率、清晰度或视角限制未能提取到有效可比对单字（matched_chars=0），无法自动比对字形；已保留区域截图供人工确认"
+        ]
+        if artistic_text_detected:
+            missing.append("文字区域包含描边/渐变/阴影等特效，可能影响字形提取")
+        recs = [
+            "如属关键设计标题或海报文字，请核对原始排版工程与实际字体授权；如属自然场景中偶然入镜的远景文字可结合截图复核",
+            SAFE_OPEN_FONT_RECOMMENDATIONS,
+        ]
+        return "needs_information", "medium", conds, missing, recs
+
+    if top1_score < 0.72:
+        conds = ["artistic_effect_hint"] if artistic_text_detected else []
+        score_desc = f"（最高候选分 {top1_score:.3f} < 0.72）"
+        missing = [
+            f"画面文字在本地免费商用字体库中最高候选分较低{score_desc}，可能为商业字库、定制字形或受背景/特效干扰；已完整保留区域与单字截图"
         ]
         if artistic_text_detected:
             missing.append("文字区域包含描边/渐变/阴影等特效，可能影响字形比对结果")
@@ -2483,6 +2502,36 @@ def evaluate_screen_font_cluster(
                 f"该字体含保留字体名（RFN：{reserved_font_name}），如涉及字库修改或子集化不得沿用保留名"
             )
         return "candidate_match", "low", conditions, missing, recs
+
+    # 5b. Unreliable / ambiguous weak-match guard: do NOT emit a named free-font candidate_match
+    # for noisy single chars, near-tie margins, or split-vote clusters (avoids misattributing commercial fonts).
+    weak_single_char = matched_chars < 2 and (
+        top1_score < 0.88 or (margin is not None and margin < 0.08)
+    )
+    indistinguishable_tie = margin is not None and margin < 0.015
+    low_consensus_split = matched_chars >= 2 and consensus_ratio < 0.45
+    if weak_single_char or indistinguishable_tie or low_consensus_split:
+        weak_conds = ["artistic_effect_hint"] if artistic_text_detected else []
+        missing = list(missing_scripts)
+        if weak_single_char:
+            missing.append(
+                f"仅提取到 {matched_chars} 个可比对单字且区分度不足（得分 {top1_score:.3f}"
+                + (f"，分差 {margin:.3f}" if margin is not None else "")
+                + "），单字极易与商业字库撞脸，不输出具名免费字体候选"
+            )
+        if indistinguishable_tie and margin is not None:
+            missing.append(
+                f"Top-1 与 Top-2 候选分差过小（{margin:.3f} < 0.015），本地免费库无法可靠区分，可能为未收录商业/定制字体"
+            )
+        if low_consensus_split:
+            missing.append(
+                f"多字投票一致性过低（{consensus_ratio:.2f} < 0.45），不输出具名免费字体候选，请按未确认字库核验"
+            )
+        recs = [
+            "请结合完整文字区域截图与原始设计工程文件（PSD/AI/AE）核对实际使用字体及商业授权",
+            SAFE_OPEN_FONT_RECOMMENDATIONS,
+        ]
+        return "needs_information", "medium", weak_conds, missing, recs
 
     # 6. Medium-confidence / insufficient chars / pure-Latin collision guard / small margin / low consensus
     missing = list(missing_scripts)

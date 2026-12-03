@@ -949,9 +949,26 @@ class FontCatalog:
             "license_description",
         ),
     ) -> dict[str, Any] | None:
-        """Check whether selected SFNT metadata fields match any commercial_risk_foundries pattern."""
+        """Check whether selected SFNT metadata fields match any commercial_risk_foundries pattern.
+
+        Prioritizes explicit rights-holder metadata fields (manufacturer/designer/copyright/vendor_url)
+        before falling back to generic font family names so specific foundry declarations (e.g. SinoType
+        on STKaiti or Stone Co. on LiSu) are never shadowed by broad generic family keywords.
+        """
         if not isinstance(summary, dict) or not summary:
             return None
+        authority_fields = ("manufacturer", "designer", "copyright", "vendor_url", "license_description")
+        selected_authority = [k for k in authority_fields if k in fields]
+        if selected_authority:
+            auth_probe = " | ".join(
+                _normalize_spaces(str(summary.get(k, "")))
+                for k in selected_authority
+                if str(summary.get(k, "")).strip()
+            )
+            if auth_probe:
+                for foundry, patterns in self._compiled_foundries:
+                    if any(pat.search(auth_probe) for pat in patterns):
+                        return self._format_foundry_match(foundry)
         probe = " | ".join(
             _normalize_spaces(str(summary.get(k, "")))
             for k in fields

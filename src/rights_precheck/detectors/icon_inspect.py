@@ -57,6 +57,22 @@ ICON_PACKAGE_REGISTRY: dict[str, dict[str, Any]] = {
     "@phosphor-icons/vue": {"label": "Phosphor Icons Vue", "license": "MIT", "tier": "permissive"},
     "phosphor-react": {"label": "Phosphor Icons React", "license": "MIT", "tier": "permissive"},
     "remixicon": {"label": "Remix Icon", "license": "Apache-2.0", "tier": "permissive"},
+    "@remixicon/react": {"label": "Remix Icon React", "license": "Apache-2.0", "tier": "permissive"},
+    "@remixicon/vue": {"label": "Remix Icon Vue", "license": "Apache-2.0", "tier": "permissive"},
+    "lucide_icons": {"label": "Lucide Icons (Flutter)", "license": "ISC", "tier": "permissive"},
+    "lucide_icons_flutter": {"label": "Lucide Icons Flutter", "license": "ISC", "tier": "permissive"},
+    "cupertino_icons": {
+        "label": "Cupertino Icons (Flutter)",
+        "license": "MIT",
+        "tier": "permissive",
+        "note": "Flutter 官方 Cupertino Icons 字体资产包采用 MIT 许可；若替换使用 Apple 官方 SF Symbols 须另行遵守 Apple 平台协议",
+    },
+    "font_awesome_flutter": {
+        "label": "Font Awesome Flutter",
+        "license": "MIT (Code) AND CC-BY-4.0 (Icons) AND OFL-1.1 (Fonts)",
+        "tier": "attribution_or_mixed",
+        "note": "Flutter 封装默认包含 Font Awesome Free 图标（CC-BY-4.0）与字体（OFL-1.1），商用须保留署名与许可声明；如导入 Pro 资产须商业席位",
+    },
     "@icon-park/react": {"label": "ByteDance IconPark React", "license": "Apache-2.0", "tier": "permissive"},
     "@icon-park/vue": {"label": "ByteDance IconPark Vue", "license": "Apache-2.0", "tier": "permissive"},
     "@icon-park/vue-next": {"label": "ByteDance IconPark Vue3", "license": "Apache-2.0", "tier": "permissive"},
@@ -477,6 +493,10 @@ def _collect_static_iconify_references(raw_text: str, *, is_markup_root: bool = 
     def _collect_data_icon(frame: dict[str, Any]) -> None:
         if frame.get("iconify_class") or str(frame.get("tag")).lower() == "iconify-icon":
             results.extend(frame.get("data_icon_hits", []))
+        else:
+            for hit in frame.get("data_icon_hits", []):
+                if hit[1] in ICONIFY_COLLECTION_REGISTRY:
+                    results.append(hit)
 
     while i < n:
         frame = stack[-1]
@@ -1220,6 +1240,11 @@ def _tailored_attribution_or_mixed_recommendation(icon_source: str) -> str:
             "核实 Flaticon 免费版显著署名要求，"
             "或在 --rights-ledger 中补充 Flaticon Premium 商业订阅授权凭证"
         )
+    if low == "fontawesome-kit-cdn":
+        return (
+            "核实 Font Awesome Kit 对应账号属于 Free（CC-BY-4.0 + 页面浏览量额度）还是 Pro 商业订阅，"
+            "并在 --rights-ledger 中补充对应凭证或改用自托管开源图标库"
+        )
     if _is_fontawesome_source(icon_source):
         return "核对 Font Awesome Free 具体 LICENSE，保留 CC-BY-4.0 图标署名与 OFL 字体许可声明"
     return "核对对应图标集具体 LICENSE，确认按适用协议保留署名与许可声明，或补充商业授权凭证至 --rights-ledger"
@@ -1340,6 +1365,7 @@ def _parse_manifest_dependencies(path: Path) -> tuple[list[tuple[str, str | None
             return deps, truncated
 
     # JSON5 / YAML / Gradle / TOML lightweight line extraction
+    is_yaml = name.endswith((".yaml", ".yml"))
     for idx, line in enumerate(lines, start=1):
         stripped = line.strip()
         if not stripped or stripped.startswith(("#", "//", "/*")):
@@ -1348,6 +1374,17 @@ def _parse_manifest_dependencies(path: Path) -> tuple[list[tuple[str, str | None
         if m_json5:
             deps.append((m_json5.group(1), m_json5.group(2), idx))
             continue
+        if is_yaml:
+            m_yaml = re.match(r"""^["']?(@?[A-Za-z0-9._/-]+)["']?\s*:\s*([^\s#][^#]*?)\s*$""", stripped)
+            if m_yaml:
+                val = m_yaml.group(2).strip().strip("\"'")
+                if val and not val.startswith(("{", "[")):
+                    deps.append((m_yaml.group(1), val, idx))
+                    continue
+            m_yaml_block = re.match(r"""^["']?(@?[A-Za-z0-9._/-]+)["']?\s*:\s*(?:#.*)?$""", stripped)
+            if m_yaml_block and _lookup_package_info(m_yaml_block.group(1)) is not None:
+                deps.append((m_yaml_block.group(1), None, idx))
+                continue
         m_gradle = re.search(r"""["']([A-Za-z0-9._-]+:[A-Za-z0-9._-]+(?::[A-Za-z0-9._+-]+)?)["']""", stripped)
         if m_gradle:
             deps.append((m_gradle.group(1), None, idx))
@@ -1369,7 +1406,7 @@ class IconInspectionDetector(Detector):
             config={
                 "ledger_fingerprint": self.rights_ledger.fingerprint(),
             },
-            rules_version="icon-rules-2026-12-v15",
+            rules_version="icon-rules-2026-12-v16",
         )
 
     def check_available(self) -> AvailabilityResult:
@@ -1630,11 +1667,11 @@ class IconInspectionDetector(Detector):
                                     icon_source="fontawesome-kit-cdn",
                                     label="Font Awesome Kit / CDN 外链",
                                     declared_license="Font Awesome Free (CC-BY-4.0) or Pro Commercial",
-                                    tier="commercial_paid",
+                                    tier="attribution_or_mixed",
                                     line_no=lineno,
                                     snippet=m_fa_kit.group(0),
                                     extra_evidence={"url": m_fa_kit.group(0)},
-                                    note="Font Awesome Kit 可能包含 Pro 付费图标且存在页面浏览量额度条款，须核对所属账号订阅状态与授权凭证",
+                                    note="Font Awesome Kit 可能使用 Free 免费版或 Pro 付费图标，且存在页面浏览量额度条款，须核对所属账号订阅状态与授权凭证",
                                 ),
                             )
 
@@ -1647,11 +1684,11 @@ class IconInspectionDetector(Detector):
                                     icon_source="flaticon-cdn",
                                     label="Flaticon 图标外链",
                                     declared_license="Flaticon License (Attribution or Paid Commercial)",
-                                    tier="commercial_paid",
+                                    tier="attribution_or_mixed",
                                     line_no=lineno,
                                     snippet=m_flat.group(0),
                                     extra_evidence={"url": m_flat.group(0)},
-                                    note="Flaticon 免费版强制要求显著署名，去署名商用须持有 Flaticon 付费商业订阅凭证",
+                                    note="Flaticon 免费版强制要求显著署名，去署名商用须持有 Flaticon Premium 商业订阅凭证",
                                 ),
                             )
 
@@ -1783,25 +1820,59 @@ class IconInspectionDetector(Detector):
                                 ),
                             )
 
-                        # 2f. Local icon asset references in HTML/JS/CSS/ArkTS
+                        # 2f. Local / external static icon asset references in HTML/JS/CSS/ArkTS
                         m_sp = STATIC_ICON_PATH_RE.search(line)
                         if m_sp:
                             ref_path = m_sp.group(1)
-                            brands = _extract_brand_hits(Path(ref_path).stem)
-                            _add_unique(
-                                ("static_ref", ref_path.lower()),
-                                self._template_for_tier(
-                                    method="icon_static_asset_reference",
-                                    icon_source=ref_path,
-                                    label=f"代码引用本地图标文件：{ref_path}",
-                                    declared_license=None,
-                                    tier="brand_trademark" if brands else "unverified_custom",
-                                    line_no=lineno,
-                                    snippet=m_sp.group(0),
-                                    extra_evidence={"referenced_path": ref_path, "brand_names": brands},
-                                    note="代码直接引用了静态图标文件，请核实该图标文件的原创/设计稿来源或开源图标库归属",
-                                ),
+                            ref_low = ref_path.lower()
+                            is_wiki_desc_page = bool(re.search(r"/wiki/(?:file|image):", ref_low))
+                            is_apple_touch_chrome = bool(
+                                re.search(r"apple[-_]?touch[-_]?icon", ref_low)
+                                or re.search(r"""\brel\s*=\s*["'][^"']*apple-touch-icon[^"']*["']""", line, re.IGNORECASE)
                             )
+                            is_webpage_link_chrome = (
+                                asset.kind == "webpage"
+                                and (
+                                    is_apple_touch_chrome
+                                    or bool(re.search(r"""<link\b[^>]*\brel\s*=\s*["'][^"']*icon[^"']*["']""", line, re.IGNORECASE))
+                                    or bool(re.search(r"""<a\b[^>]*\bhref\s*=""", line, re.IGNORECASE))
+                                    or "favicon" in ref_low
+                                    or ref_low.startswith(("/static/images/icons/", "/wp-content/themes/"))
+                                    or bool(re.search(r"/(?:zh_conversion_icon|oojs_ui_icon_)", ref_low))
+                                )
+                            )
+                            if not is_wiki_desc_page and not is_webpage_link_chrome:
+                                clean_stem = re.sub(r"apple[-_]?touch[-_]?icon", "", Path(ref_path.split("?", 1)[0]).stem, flags=re.IGNORECASE)
+                                brands = _extract_brand_hits(clean_stem)
+                                is_external_ref = ref_low.startswith(("http://", "https://", "//"))
+                                ref_label = (
+                                    f"代码引用外部图标资源：{ref_path}"
+                                    if is_external_ref
+                                    else f"代码引用本地图标文件：{ref_path}"
+                                )
+                                ref_note = (
+                                    "代码引用了外部静态图标 URL，请核实对应图标的来源授权并建议在合规确认后自托管"
+                                    if is_external_ref
+                                    else "代码直接引用了静态图标文件，请核实该图标文件的原创/设计稿来源或开源图标库归属"
+                                )
+                                _add_unique(
+                                    ("static_ref", ref_low),
+                                    self._template_for_tier(
+                                        method="icon_static_asset_reference",
+                                        icon_source=ref_path,
+                                        label=ref_label,
+                                        declared_license=None,
+                                        tier="brand_trademark" if brands else "unverified_custom",
+                                        line_no=lineno,
+                                        snippet=m_sp.group(0),
+                                        extra_evidence={
+                                            "referenced_path": ref_path,
+                                            "is_external_url": is_external_ref,
+                                            "brand_names": brands,
+                                        },
+                                        note=ref_note,
+                                    ),
+                                )
 
                         m_ets = ARKTS_ICON_RES_RE.search(line)
                         if m_ets:

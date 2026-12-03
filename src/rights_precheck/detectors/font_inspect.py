@@ -137,6 +137,41 @@ def _apply_conditional_free_result(
     return template
 
 
+_FONT_VERSION_NUM_RE = re.compile(r"\d+(?:\.\d+)+")
+_WHITELIST_ALIAS_MAP: tuple[tuple[str, str], ...] = (
+    ("commercial_ok", "commercial_use"),
+    ("redistribution_ok", "redistribution_allowed"),
+    ("embedding_ok", "embedding_allowed"),
+    ("modification_ok", "modification_allowed"),
+)
+
+
+def _normalize_font_version(raw: str | None) -> tuple[int, ...] | tuple[int, str] | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    m = _FONT_VERSION_NUM_RE.search(raw)
+    if not m:
+        return None
+    parts = m.group(0).split(".")
+    if len(parts) == 2:
+        frac = parts[1].rstrip("0") or "0"
+        return (int(parts[0]), frac)
+    nums = [int(p) for p in parts]
+    while len(nums) > 2 and nums[-1] == 0:
+        nums.pop()
+    if len(nums) == 2:
+        return (nums[0], str(nums[1]))
+    return tuple(nums)
+
+
+def _font_versions_compatible(whitelist_ver: str | None, embedded_ver: str | None) -> bool:
+    wl_norm = _normalize_font_version(whitelist_ver)
+    emb_norm = _normalize_font_version(embedded_ver)
+    if wl_norm is None or emb_norm is None:
+        return True
+    return wl_norm == emb_norm
+
+
 def _evaluate_matched_entry(
     template: dict[str, Any],
     entry: dict[str, Any],
@@ -157,8 +192,28 @@ def _evaluate_matched_entry(
         missing.append(f"{source_label}记录不完整（缺少官方来源 URL 或逐字体 LICENSE 字段）")
     if not entry.get("version"):
         missing.append(f"{source_label}缺少具体官方版本号（version）")
+    elif not is_local_index:
+        emb_ver = (
+            (template.get("evidence") or {}).get("name_table_summary", {}).get("version")
+            or (template.get("candidate") or {}).get("version")
+        )
+        wl_ver = str(entry.get("version"))
+        wl_emb_override = entry.get("embedded_version")
+        if emb_ver and not (
+            _font_versions_compatible(wl_ver, str(emb_ver))
+            or (isinstance(wl_emb_override, str) and _font_versions_compatible(wl_emb_override, str(emb_ver)))
+        ):
+            missing.append(
+                f"{source_label}版本号（{wl_ver}）与字体文件内嵌 SFNT 版本号（{emb_ver}）不一致，请核对发行版与内部版本号或显式补充 embedded_version 映射"
+            )
     if not (entry.get("checked_at") or entry.get("reviewed_at")):
         missing.append(f"{source_label}缺少审核日期（checked_at/reviewed_at）")
+
+    for alias_key, canonical_key in _WHITELIST_ALIAS_MAP:
+        if alias_key in entry and canonical_key not in entry:
+            missing.append(
+                f"{source_label}使用了非标准字段名 {alias_key}，请改用标准字段 {canonical_key}"
+            )
 
     for bool_field in (
         "commercial_use",
@@ -385,7 +440,7 @@ class FontInspectionDetector(Detector):
                 "catalog_version": self.catalog.catalog_version,
                 "local_index_fingerprint": self.local_index.fingerprint(),
             },
-            rules_version="font-rules-2026-12-v9",
+            rules_version="font-rules-2026-12-v10",
         )
 
     def check_available(self) -> AvailabilityResult:
