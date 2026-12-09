@@ -8,3 +8,8 @@ rights-precheck-output/
 .rights-precheck-validation/
 .zcode/
 /videos/
+/docs/README.md
+/docs/plan/
+/docs/research/
+/docs/assets/open-source-selection-roadmap.png
+/scripts/generate_selection_diagram.py

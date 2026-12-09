@@ -773,14 +773,10 @@ def test_v030_pr_comment_cli_and_github_action_template(tmp_path: Path) -> None:
     assert "增量模式（`--changed-only` / `--git-diff`）已自动隔离" in md
     assert "workspace_declaration_conflict" not in md
 
-    # Verify template files exist, match byte-for-byte, and contain valid workflow steps
+    # Verify that the bundled template contains valid workflow steps.
     repo_root = Path(__file__).resolve().parents[1]
-    docs_tpl = repo_root / "docs" / "templates" / "github-actions-rights-precheck-pr.yml"
     skill_tpl = repo_root / "skills" / "rights-precheck" / "references" / "github-actions-pr-workflow.yml"
-    assert docs_tpl.is_file()
-    assert skill_tpl.is_file()
-    tpl_text = docs_tpl.read_text(encoding="utf-8")
-    assert tpl_text == skill_tpl.read_text(encoding="utf-8")
+    tpl_text = skill_tpl.read_text(encoding="utf-8")
     assert "pr-comment" in tpl_text
     assert "--git-diff" in tpl_text
     assert "--fail-on high" in tpl_text

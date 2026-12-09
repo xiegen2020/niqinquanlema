@@ -93,7 +93,7 @@ uv tool install --python 3.11 --with "pluggy==1.5.0" scancode-toolkit
 uv tool install docling
 ```
 
-> 第三方开源组件、字体元数据目录及模型权重许可详见 [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)；项目规划与调研文档索引见 [docs/README.md](./docs/README.md)。
+> 第三方开源组件、字体元数据目录及模型权重许可详见 [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)。如需在拉取请求中运行预检，可使用 [GitHub Actions 模板](./skills/rights-precheck/references/github-actions-pr-workflow.yml)。
 
 ---
 
@@ -175,4 +175,4 @@ uv tool install docling
 
 - Licensed under the [MIT License](./LICENSE).
 - Third-party tools, optional packages, bundled Adobe Typekit metadata attribution, and excluded non-commercial models are documented in [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md).
-- Architecture and research index: [docs/README.md](./docs/README.md).
+- To run the precheck on pull requests, use the [GitHub Actions template](./skills/rights-precheck/references/github-actions-pr-workflow.yml).

@@ -249,14 +249,12 @@ def test_package_skill_refuses_unmanaged_dir_and_preserves_on_failure(
 
 def test_pr_workflow_template_uses_step_output_not_tmp_hashfiles() -> None:
     repo_root = Path(__file__).resolve().parents[1]
-    docs_tpl = (repo_root / "docs" / "templates" / "github-actions-rights-precheck-pr.yml").read_text(encoding="utf-8")
     skill_tpl = (repo_root / "skills" / "rights-precheck" / "references" / "github-actions-pr-workflow.yml").read_text(
         encoding="utf-8"
     )
-    assert docs_tpl == skill_tpl
-    assert "hashFiles('/tmp/pr-comment.md')" not in docs_tpl
-    assert "has_comment=" in docs_tpl
-    assert "steps.scan.outputs.has_comment == 'true'" in docs_tpl
+    assert "hashFiles('/tmp/pr-comment.md')" not in skill_tpl
+    assert "has_comment=" in skill_tpl
+    assert "steps.scan.outputs.has_comment == 'true'" in skill_tpl
 
 
 def test_package_skill_flat_zip_meets_skillpay_constraints(tmp_path: Path) -> None:
