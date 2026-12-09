@@ -6,8 +6,8 @@ ROOT = Path(__file__).resolve().parents[1]
 DOCUMENTS = (
     "README.md",
     "THIRD_PARTY_NOTICES.md",
-    "skills/rights-precheck/SKILL.md",
-    "skills/rights-precheck/references/input-contracts.md",
+    "SKILL.md",
+    "references/input-contracts.md",
 )
 
 missing = []

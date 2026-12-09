@@ -13,3 +13,4 @@ rights-precheck-output/
 /docs/research/
 /docs/assets/open-source-selection-roadmap.png
 /scripts/generate_selection_diagram.py
+/scripts/sync_commercial_fonts.py

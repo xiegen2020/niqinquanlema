@@ -775,7 +775,7 @@ def test_v030_pr_comment_cli_and_github_action_template(tmp_path: Path) -> None:
 
     # Verify that the bundled template contains valid workflow steps.
     repo_root = Path(__file__).resolve().parents[1]
-    skill_tpl = repo_root / "skills" / "rights-precheck" / "references" / "github-actions-pr-workflow.yml"
+    skill_tpl = repo_root / "references" / "github-actions-pr-workflow.yml"
     tpl_text = skill_tpl.read_text(encoding="utf-8")
     assert "pr-comment" in tpl_text
     assert "--git-diff" in tpl_text

@@ -27,7 +27,7 @@ from rights_precheck.inventory import sha256_file
 from rights_precheck.snapshot import SnapshotError
 
 ROOT = Path(__file__).resolve().parents[1]
-TEMPLATE_PATH = ROOT / "skills" / "rights-precheck" / "references" / "audio-recognition-providers.template.json"
+TEMPLATE_PATH = ROOT / "references" / "audio-recognition-providers.template.json"
 
 
 def _write_test_wav(path: Path, *, duration_s: float = 1.0, sample_rate: int = 16000) -> Path:

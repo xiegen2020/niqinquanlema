@@ -232,9 +232,9 @@ def _verify_blank_audio_recognition_template(template_path: Path) -> None:
 
 
 def _expected_package_map() -> dict[str, Path]:
-    refs_src = ROOT / "skills" / "rights-precheck" / "references"
+    refs_src = ROOT / "references"
     mapping: dict[str, Path] = {
-        "SKILL.md": ROOT / "skills" / "rights-precheck" / "SKILL.md",
+        "SKILL.md": ROOT / "SKILL.md",
         "pyproject.toml": ROOT / "pyproject.toml",
         "scripts/rights_precheck.py": ROOT / "scripts" / "rights_precheck.py",
     }
@@ -258,7 +258,7 @@ def _expected_package_map() -> dict[str, Path]:
 
 
 def _validate_shipped_templates() -> None:
-    refs_src = ROOT / "skills" / "rights-precheck" / "references"
+    refs_src = ROOT / "references"
     for rel_name in SHIPPED_REFERENCES:
         src_file = refs_src / rel_name
         if not src_file.is_file():

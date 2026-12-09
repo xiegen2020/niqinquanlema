@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="./docs/assets/icon.png" alt="你侵权了吗 / rights-precheck" width="120" />
+  <img src="./.github/assets/icon.png" alt="你侵权了吗 / rights-precheck" width="120" />
 </p>
 
 <h1 align="center">你侵权了吗？ · niqinquanlema (<code>rights-precheck</code>)</h1>
@@ -51,7 +51,7 @@
 | **6. 音视频与字幕** | 10 种音频 + 4 种字幕 + 10 种视频容器：FFmpeg 许可审计与视频自动拆包（主音轨降噪与 M/S 解说/BGM 隔离、内嵌字幕、原分辨率代表帧重取），按“离线转文字 → 离线歌词库查曲 → 录音权 + 词曲权 + 视频同步权”三步核验。 |
 | **7. 未导出剪辑工程与动效模板** | 只读拆包 Premiere `.prproj`、剪映/CapCut 明文草稿（`draft_content.json`/`draft_info.json`）、Final Cut `.fcpxml`、Kdenlive/Shotcut（MLT XML）及 AE `.aep`/`.mogrt`/`.aegraphic`，把时间轴引用素材、字幕文案与画面字体回流下游检测器；剪映 6.0+ 加密草稿、DaVinci Resolve（`.drp`/`.drt`）、VEGAS（`.veg`）不解密，显式披露并给替代方案。 |
 
-> 完整参数、输入 JSON 契约与信任边界见 [skills/rights-precheck/SKILL.md](./skills/rights-precheck/SKILL.md) 与 [input-contracts.md](./skills/rights-precheck/references/input-contracts.md)。
+> 从源码使用时，将仓库根目录作为 Skill 目录。完整参数、输入 JSON 契约与信任边界见 [SKILL.md](./SKILL.md) 与 [input-contracts.md](./references/input-contracts.md)。
 
 ---
 
@@ -93,7 +93,7 @@ uv tool install --python 3.11 --with "pluggy==1.5.0" scancode-toolkit
 uv tool install docling
 ```
 
-> 第三方开源组件、字体元数据目录及模型权重许可详见 [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)。如需在拉取请求中运行预检，可使用 [GitHub Actions 模板](./skills/rights-precheck/references/github-actions-pr-workflow.yml)。
+> 第三方开源组件、字体元数据目录及模型权重许可详见 [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)。如需在拉取请求中运行预检，可使用 [GitHub Actions 模板](./references/github-actions-pr-workflow.yml)。
 
 ---
 
@@ -127,7 +127,7 @@ Built with a **deterministic offline scanner + AI gray-area review** architectur
 | **6. Audio, Subtitles & Video Pipeline** | 10 audio + 4 subtitle + 10 video formats: FFmpeg build license audit (`-buildconf`), single-pass main-track extraction with denoising & M/S speech/BGM isolation, embedded subtitle extraction, full-resolution representative frame re-extraction, and layered audio verification (recording rights + composition rights + video sync rights). |
 | **7. Unexported Editing Projects & Motion Templates** | Read-only unpacking of Adobe Premiere `.prproj`, Jianying/CapCut plaintext drafts (`draft_content.json`/`draft_info.json`), Final Cut `.fcpxml`, Kdenlive/Shotcut (MLT XML), and After Effects `.aep`/`.mogrt`/`.aegraphic` text layers & fonts, routing referenced media into downstream detectors. Encrypted Jianying 6.0+ drafts, DaVinci Resolve (`.drp`/`.drt`), and VEGAS (`.veg`) are explicitly reported as unsupported without decryption or guesswork. |
 
-> For full CLI contracts, JSON schemas, and security/trust boundaries, see [skills/rights-precheck/SKILL.md](./skills/rights-precheck/SKILL.md) and [input-contracts.md](./skills/rights-precheck/references/input-contracts.md).
+> When using a checkout, use the repository root as the skill directory. See [SKILL.md](./SKILL.md) and [input-contracts.md](./references/input-contracts.md) for CLI parameters, JSON schemas, and trust boundaries.
 
 ---
 
@@ -175,4 +175,4 @@ uv tool install docling
 
 - Licensed under the [MIT License](./LICENSE).
 - Third-party tools, optional packages, bundled Adobe Typekit metadata attribution, and excluded non-commercial models are documented in [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md).
-- To run the precheck on pull requests, use the [GitHub Actions template](./skills/rights-precheck/references/github-actions-pr-workflow.yml).
+- To run the precheck on pull requests, use the [GitHub Actions template](./references/github-actions-pr-workflow.yml).
