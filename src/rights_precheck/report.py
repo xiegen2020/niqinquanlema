@@ -96,6 +96,11 @@ def _format_evidence_summary(finding: Finding) -> str:
             score = candidate.get("raw_score")
             if name:
                 candidates.append(f"{name}({score:.2f})" if isinstance(score, (float, int)) else str(name))
+        anchor = ev.get("commercial_negative_anchor")
+        if isinstance(anchor, dict) and anchor.get("display_name"):
+            parts.append(
+                f"commercial_anchor={anchor['display_name']}({float(anchor.get('score') or 0.0):.2f})"
+            )
         if candidates:
             parts.append(f"candidates={', '.join(candidates)}")
         elif top_font:
@@ -176,6 +181,38 @@ def _format_evidence_summary(finding: Finding) -> str:
             parts.append(f"source={ev['icon_source']}")
         if ev.get("brand_names"):
             parts.append(f"brands={','.join(str(b) for b in ev['brand_names'][:4])}")
+    elif finding.method == "photoshop_inventory":
+        parts.append(f"{ev.get('format')} {ev.get('width')} × {ev.get('height')}")
+        if ev.get("layer_count") is not None:
+            parts.append(f"图层 {ev['layer_count']}，文字 {len(ev.get('text_layers') or [])}，智能对象 {len(ev.get('smart_objects') or [])}")
+        if ev.get("preview_status") == "extracted":
+            parts.append("已提取合成预览")
+    elif finding.method == "photoshop_font_reference":
+        parts.append("字体：" + "、".join((ev.get("fonts") or [])[:10]))
+    elif finding.detector == "editing_project_inspect":
+        ev = finding.evidence
+        if finding.method == "editing_project_inventory":
+            counts = ev.get("counts") or {}
+            parts.append(f"refs={ev.get('reference_count', 0)}")
+            parts.append(f"scanned={(counts.get('scanned_in_root') or 0) + (counts.get('derived') or 0)}")
+            if counts.get("missing"):
+                parts.append(f"missing={counts['missing']}")
+            if counts.get("unread"):
+                parts.append(f"unread={counts['unread']}")
+            if counts.get("skipped"):
+                parts.append(f"skipped={counts['skipped']}")
+        elif finding.method == "editing_project_unreadable_project":
+            parts.append(f"status={ev.get('parse_status')}")
+        else:
+            for key in (
+                "missing_count", "unread_count", "timeline_audio_count", "library_asset_count",
+                "music_count", "font_file_count", "undecoded_text_count",
+            ):
+                if ev.get(key):
+                    parts.append(f"{key.removesuffix('_count')}={ev[key]}")
+            for key in ("commercial_risk_fonts", "other_fonts", "unused_fonts", "unmapped_font_ids"):
+                if ev.get(key):
+                    parts.append(f"{key}={len(ev[key])}")
     return " / ".join(parts) or "-"
 
 

@@ -10,9 +10,11 @@ from .article_similarity import ArticleSimilarityDetector
 from .audio_inspect import AudioInspectionDetector
 from .base import Detector
 from .code_declarations import BuiltinCodeDeclarationDetector
+from .editing_project_inspect import EditingProjectInspectionDetector
 from .font_inspect import FontInspectionDetector
 from .icon_inspect import IconInspectionDetector
 from .image_inspect import ImageInspectionDetector
+from .photoshop_inspect import PhotoshopInspectionDetector
 from .reuse import ReuseDetector
 from .scancode import ScanCodeDetector
 from .screen_font_inspect import ScreenFontInspectionDetector
@@ -20,7 +22,9 @@ from .video_pipeline import VideoPipelineDetector
 
 # Topological order ensures container unpackers run before downstream specialized detectors
 TOPOLOGICAL_ORDER: tuple[str, ...] = (
+    "editing_project_inspect",
     "video_pipeline",
+    "photoshop_inspect",
     "article_inspect",
     "builtin_code_declarations",
     "icon_inspect",
@@ -39,15 +43,19 @@ GROUP_ALIASES: dict[str, tuple[str, ...]] = {
     "icons": ("icon_inspect",),
     "articles": ("article_inspect", "article_similarity"),
     "audio": ("audio_inspect",),
-    "images": ("image_inspect", "screen_font_inspect"),
+    "images": ("photoshop_inspect", "image_inspect", "screen_font_inspect"),
+    "photoshop": ("photoshop_inspect", "image_inspect", "screen_font_inspect"),
     "fonts": ("font_inspect", "screen_font_inspect"),
     "screen_font": ("screen_font_inspect",),
     "video": (
+        "editing_project_inspect",
         "video_pipeline",
+        "photoshop_inspect",
         "audio_inspect",
         "article_inspect",
         "article_similarity",
         "image_inspect",
+        "font_inspect",
         "screen_font_inspect",
     ),
 }
@@ -55,7 +63,10 @@ GROUP_ALIASES: dict[str, tuple[str, ...]] = {
 CANONICAL_NAMES: dict[str, str] = {
     "builtin": "builtin_code_declarations",
     "builtin_code_declarations": "builtin_code_declarations",
+    "editing_project": "editing_project_inspect",
+    "editing_project_inspect": "editing_project_inspect",
     "icon_inspect": "icon_inspect",
+    "photoshop_inspect": "photoshop_inspect",
     "icons": "icon_inspect",
     "scancode": "scancode",
     "reuse": "reuse",
@@ -89,9 +100,16 @@ def _build_detector(
     font_catalog: FontCatalog | None,
     local_font_index: LocalFontIndex | None,
     jobs: int = 1,
+    follow_project_media: bool = False,
+    check_system_commercial_fonts: bool = False,
+    enable_fontdna: bool = False,
 ) -> Detector:
     if canonical == "builtin_code_declarations":
         return BuiltinCodeDeclarationDetector()
+    if canonical == "editing_project_inspect":
+        return EditingProjectInspectionDetector(follow_project_media=follow_project_media)
+    if canonical == "photoshop_inspect":
+        return PhotoshopInspectionDetector()
     if canonical == "icon_inspect":
         return IconInspectionDetector(rights_ledger=rights_ledger)
     if canonical == "scancode":
@@ -127,6 +145,8 @@ def _build_detector(
         return ScreenFontInspectionDetector(
             catalog=font_catalog,
             local_font_index=local_font_index,
+            use_system_commercial_anchors=check_system_commercial_fonts,
+            enable_fontdna=enable_fontdna,
         )
     if canonical == "video_pipeline":
         return VideoPipelineDetector(enable_stem_separation=enable_stem_separation)
@@ -149,6 +169,9 @@ def resolve_detectors(
     font_corpus_dir: Path | None = None,
     font_db_dir: Path | None = None,
     jobs: int = 1,
+    follow_project_media: bool = False,
+    check_system_commercial_fonts: bool = False,
+    enable_fontdna: bool = False,
 ) -> tuple[list[Detector], frozenset[str]]:
     """Resolve CLI --detectors specification into topologically ordered (detectors, optional_ids)."""
     cleaned = spec.strip().lower()
@@ -174,8 +197,9 @@ def resolve_detectors(
             supported = ", ".join(
                 [
                     "auto", "none", "all", "code", "icons", "articles", "audio", "images", "fonts",
-                    "screen_font", "video", "builtin", "icon_inspect", "scancode", "reuse",
-                    "article_inspect", "article_similarity", "audio_inspect", "image_inspect",
+                    "screen_font", "video", "editing_project", "photoshop", "photoshop_inspect",
+                    "builtin", "icon_inspect", "scancode",
+                    "reuse", "article_inspect", "article_similarity", "audio_inspect", "image_inspect",
                     "font_inspect", "screen_font_inspect", "video_pipeline",
                 ]
             )
@@ -206,6 +230,9 @@ def resolve_detectors(
             font_catalog=font_catalog,
             local_font_index=local_font_index,
             jobs=jobs,
+            follow_project_media=follow_project_media,
+            check_system_commercial_fonts=check_system_commercial_fonts,
+            enable_fontdna=enable_fontdna,
         )
         for name in ordered_names
     ]

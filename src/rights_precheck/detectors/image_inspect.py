@@ -23,11 +23,11 @@ from .icon_inspect import (
     _read_bounded_svg_text,
 )
 from .policy import (
-    classify_license_expression,
     evaluate_conjunctive_usage_restrictions,
     evaluate_expression_usage_restrictions,
-    expression_requires_no_derivatives,
+    is_versionless_cc_expression,
 )
+from .watermark_inspect import detect_stock_watermark_offline
 
 if TYPE_CHECKING:
     from ..inventory import InventoryItem
@@ -79,6 +79,8 @@ MAX_IMAGE_METADATA_BYTES = 8 * 1024 * 1024
 MAX_ZLIB_TEXT_BYTES = 512 * 1024
 _EXIF_INTERESTING_TAGS = {
     270: "exif:imagedescription",
+    271: "exif:make",
+    272: "exif:model",
     305: "exif:software",
     315: "exif:artist",
     33432: "exif:copyright",
@@ -410,8 +412,12 @@ def _extract_image_metadata(path: Path, exiftool_bin: str | None) -> dict[str, A
                         lower = key.lower()
                         if _ICC_KEY_RE.search(lower):
                             continue
-                        if any(tok in lower for tok in ("copyright", "rights", "license", "author", "artist", "creator", "credit", "source", "usageterms", "webstatement", "comment", "provenance")):
-                            interesting[key] = str(val)[:400]
+                        if (
+                            any(tok in lower for tok in ("copyright", "rights", "license", "author", "artist", "creator", "credit", "source", "usageterms", "webstatement", "comment", "provenance"))
+                            or lower in {"exif:make", "exif:model", "ifd0:make", "ifd0:model"}
+                        ):
+                            out_key = "exif:make" if lower == "ifd0:make" else ("exif:model" if lower == "ifd0:model" else key)
+                            interesting[out_key] = str(val)[:400]
                     return {
                         "tool": "exiftool",
                         "width": raw_tags.get("File:ImageWidth") or raw_tags.get("PNG:ImageWidth"),
@@ -737,11 +743,9 @@ def _detect_face_presence_yunet(path: Path) -> dict[str, Any] | None:
             for box in alt2_clf.detectMultiScale(clahe, scaleFactor=1.08, minNeighbors=4, minSize=(min_face, min_face))
         ]
         alt2_boxes = _dedup_face_boxes(cand_raw + cand_clahe, iou_thresh=0.40)
-        if not alt2_boxes:
-            return {"detected": False, "face_count": 0, "engine": "opencv-haar-dual", "status": "ok"}
 
         alt_boxes: list[tuple[int, int, int, int]] = []
-        if alt_clf is not None:
+        if alt2_boxes and alt_clf is not None:
             alt_raw = [
                 tuple(int(v) for v in box)
                 for box in alt_clf.detectMultiScale(gray_raw, scaleFactor=1.08, minNeighbors=4, minSize=(min_face, min_face))
@@ -783,6 +787,23 @@ def _detect_face_presence_yunet(path: Path) -> dict[str, Any] | None:
                     skin_ratio = float(((cr >= 133) & (cr <= 178) & (cb >= 77) & (cb <= 128)).mean())
                     if sat_mean >= 18.0 and sat_mean <= 145.0 and skin_ratio >= 0.35:
                         verified_boxes.append((fx, fy, fw, fh))
+
+        # Strict side-profile fallback ONLY when frontal cascades find 0 faces (avoids double-counting frontal portraits)
+        if not verified_boxes:
+            profile_xml = hc_dir / "haarcascade_profileface.xml"
+            if profile_xml.is_file():
+                prof_clf = cv2.CascadeClassifier(str(profile_xml))
+                min_prof = max(32, int(min(gray_raw.shape[:2]) * 0.04))
+                prof_cands: list[tuple[int, int, int, int]] = [
+                    tuple(int(v) for v in box)
+                    for box in prof_clf.detectMultiScale(gray_raw, scaleFactor=1.08, minNeighbors=5, minSize=(min_prof, min_prof))
+                ]
+                flipped_gray = cv2.flip(gray_raw, 1)
+                gw = gray_raw.shape[1]
+                for box in prof_clf.detectMultiScale(flipped_gray, scaleFactor=1.08, minNeighbors=5, minSize=(min_prof, min_prof)):
+                    bx, by, bw, bh = (int(v) for v in box)
+                    prof_cands.append((max(0, gw - bx - bw), by, bw, bh))
+                verified_boxes.extend(_dedup_face_boxes(prof_cands, iou_thresh=0.35))
 
         verified_boxes = _dedup_face_boxes(verified_boxes, iou_thresh=0.35)
         return {
@@ -873,7 +894,7 @@ class ImageInspectionDetector(Detector):
                 "ledger_fingerprint": self.rights_ledger.fingerprint(),
                 "c2pa_network_enabled": bool(network_enabled),
             },
-            rules_version="image-rules-2026-12-v12",
+            rules_version="image-rules-2026-12-v15",
         )
 
     def _resolve_tools(self) -> tuple[str | None, str | None]:
@@ -970,6 +991,10 @@ class ImageInspectionDetector(Detector):
             phash_info = _compute_perceptual_hashes(item.absolute_path)
             face_info = _detect_face_presence_yunet(item.absolute_path)
             ledger_entry, ledger_basis = self.rights_ledger.lookup_with_basis(asset.content_id, asset.path)
+            wm_info = detect_stock_watermark_offline(
+                item.absolute_path,
+                meta_fields=meta.get("fields"),
+            )
 
             if phash_info:
                 hash_entries.append({"item": item, "hash": phash_info})
@@ -988,6 +1013,7 @@ class ImageInspectionDetector(Detector):
                     else None
                 ),
                 "face_signal": face_info,
+                "watermark_signal": wm_info,
                 "ledger_matched": ledger_entry is not None,
             })
 
@@ -1083,6 +1109,12 @@ class ImageInspectionDetector(Detector):
                     "metadata_fields": meta.get("fields", {}),
                     "c2pa_present": bool(c2pa and c2pa.get("present")),
                     "c2pa_status": c2pa.get("status") if c2pa else "not_installed",
+                    "c2pa_scope": "offline_manifest_presence_and_structure_only",
+                    **(
+                        {"watermark_low_resolution_limit": True, "image_dimensions": wm_info.get("image_dimensions")}
+                        if isinstance(wm_info, dict) and wm_info.get("low_resolution_ocr_limit")
+                        else {}
+                    ),
                     "perceptual_hash": phash_info["phash"] if phash_info else None,
                     "meta_declared_license": meta_lic,
                     "embedded_declared_licenses": embedded_declared_licenses,
@@ -1098,7 +1130,7 @@ class ImageInspectionDetector(Detector):
                     "database": "local-image-metadata-and-ledger",
                     "limitations": [
                         "元数据可能缺失或被篡改，不自动证明版权归属或授权完整",
-                        "C2PA 验证通过不等于版权清晰或授权完整" if c2pa else "未安装 c2patool，未执行 C2PA 签名验证",
+                        "离线 C2PA 仅检测签名/清单结构存在性与基础完整性（不联网校验信任链，不代表真实性验证或授权完整）" if c2pa else "未安装 c2patool，仅做本地 JUMBF 结构存在性探测，未校验密码学签名",
                         "未执行全网视觉反向搜图；未发现候选不等于安全",
                     ],
                 },
@@ -1114,6 +1146,73 @@ class ImageInspectionDetector(Detector):
                     "evidence": {"face_detected": True, "face_count": face_info["face_count"]},
                     "missing_evidence": [FACE_NOTICE],
                     "recommendations": [FACE_NOTICE],
+                })
+
+            # Offline commercial stock / platform / generic proof & custom tiled watermark detection
+            if isinstance(wm_info, dict) and (wm_info.get("detected") or wm_info.get("metadata_agency_hits")):
+                wm_agencies = list(wm_info.get("agencies") or [])
+                wm_categories = list(wm_info.get("watermark_categories") or [])
+                meta_agencies = sorted({
+                    h["agency_label"]
+                    for h in (wm_info.get("metadata_agency_hits") or [])
+                    if isinstance(h, dict) and h.get("agency_label")
+                })
+                all_agencies = list(dict.fromkeys([*wm_agencies, *meta_agencies]))
+                primary_cat = (
+                    "stock_agency"
+                    if ("stock_agency" in wm_categories or (not wm_categories and meta_agencies))
+                    else (wm_categories[0] if wm_categories else "stock_agency")
+                )
+                detected_label = (
+                    "Commercial Stock License Required"
+                    if primary_cat == "stock_agency"
+                    else (
+                        "Proof / Custom Watermark Detected"
+                        if primary_cat == "generic_proof_or_tiled"
+                        else "Platform Repost Watermark Detected"
+                    )
+                )
+                findings_by_asset.setdefault(asset.asset_id, []).append({
+                    "method": "image_stock_watermark",
+                    "candidate": {
+                        "title": ", ".join(all_agencies[:4]) if all_agencies else "Watermarked Asset",
+                        "author": ", ".join(all_agencies[:3]) if all_agencies else None,
+                        "version": None,
+                        "source_url": None,
+                        "landing_page": None,
+                    },
+                    "license": {
+                        "declared": None,
+                        "detected": detected_label,
+                        "concluded": None,
+                        "license_url": None,
+                        "conditions": [],
+                        "scope_checked": False,
+                    },
+                    "evidence": {
+                        "raw_score": wm_info.get("top_ocr_conf"),
+                        "calibrated_confidence": None,
+                        "watermark_pixel_detected": bool(wm_info.get("detected")),
+                        "watermark_category": primary_cat,
+                        "watermark_categories": wm_categories,
+                        "agencies": all_agencies,
+                        "pixel_hits": wm_info.get("pixel_hits") or [],
+                        "metadata_agency_hits": wm_info.get("metadata_agency_hits") or [],
+                        "checked_angles": wm_info.get("checked_angles") or [],
+                        "ocr_engine": wm_info.get("engine"),
+                        "ledger_record": summarize_ledger_record(ledger_entry),
+                        "ledger_match_basis": (
+                            "sha256_verified"
+                            if ledger_basis == "sha256"
+                            else ("path_candidate_only" if ledger_basis == "path" else "none")
+                        ),
+                    },
+                    "coverage": {
+                        "database": "local-stock-platform-and-tiled-watermark-rules",
+                        "limitations": [
+                            "覆盖商业图库水印、主流内容/短视频平台角标与账号水印、通用防盗/样图词及自定义平铺水印（0°与±35°对比度增强 OCR）及元数据署名；纯图形无字水印或隐形数字盲水印仍需结合 AI 二审看图与人工复核"
+                        ],
+                    },
                 })
 
         # Local near-duplicate grouping (perceptual hashes via ImageHash, or exact SHA-256 fallback)
@@ -1197,6 +1296,100 @@ class ImageInspectionDetector(Detector):
                     out_list.append(template)
                     continue
 
+                if template.get("method") == "image_stock_watermark":
+                    evidence = template.get("evidence", {})
+                    ledger = evidence.get("ledger_record")
+                    match_basis = str(evidence.get("ledger_match_basis") or "none")
+                    agencies = [str(a) for a in (evidence.get("agencies") or []) if a]
+                    agency_str = " / ".join(agencies[:4]) or "商业图库"
+                    pixel_hit = bool(evidence.get("watermark_pixel_detected"))
+                    wm_cat = str(evidence.get("watermark_category") or "stock_agency")
+                    pixel_hits = evidence.get("pixel_hits") or []
+                    restricted_use = usage.commercial_use == "yes" or usage.distribution in {"public", "distribution"}
+
+                    ledger_ok = False
+                    if isinstance(ledger, dict) and match_basis == "sha256_verified":
+                        ok_scope, _gaps = ledger_covers_usage(ledger, usage)
+                        ledger_ok = bool(ok_scope and ledger.get("license") and (ledger.get("source_url") or ledger.get("landing_page")))
+
+                    if pixel_hit:
+                        if ledger_ok:
+                            template["status"] = "candidate_match"
+                            template["risk"] = "medium"
+                            template["license"]["conditions"] = ["watermarked_preview_replace_with_master"]
+                            template["license"]["scope_checked"] = False
+                            template["missing_evidence"] = [
+                                f"图片像素中仍检出可见水印（{agency_str}）；即使台账已登记授权，对外发布前仍须替换为无水印正版原件"
+                            ]
+                            template["recommendations"] = [
+                                f"替换为无水印正版原件（{agency_str}），并更新 --rights-ledger 中的新文件 SHA-256"
+                            ]
+                        elif wm_cat == "platform_repost":
+                            template["status"] = "candidate_match"
+                            template["risk"] = "medium" if restricted_use else "needs_evidence"
+                            template["license"]["conditions"] = ["platform_watermark_repost_check"]
+                            template["license"]["scope_checked"] = False
+                            template["missing_evidence"] = [
+                                f"图片/帧中检出内容或短视频平台角标/账号水印（{agency_str}），疑似二次搬运或平台来源素材，缺少原作者授权证明"
+                            ]
+                            template["recommendations"] = [
+                                f"核实该素材（{agency_str}）的原作者书面授权并获取无水印原件，或替换为自有/已清权开放许可素材"
+                            ]
+                        elif wm_cat == "generic_proof_or_tiled":
+                            has_strong_proof = any(
+                                isinstance(h, dict) and h.get("match_strength") == "strong_proof"
+                                for h in pixel_hits
+                            )
+                            template["status"] = (
+                                "confirmed_conflict"
+                                if (restricted_use and has_strong_proof)
+                                else "candidate_match"
+                            )
+                            template["risk"] = "high" if restricted_use else "medium"
+                            template["license"]["conditions"] = ["custom_or_proof_watermark_detected", "commercial_license_required"]
+                            template["license"]["scope_checked"] = bool(restricted_use and has_strong_proof)
+                            template["missing_evidence"] = [
+                                f"图片像素中检出通用防盗/样图或自定义平铺水印（{agency_str}），且没有对应的有效授权凭证"
+                            ]
+                            template["recommendations"] = [
+                                f"立即清除或替换该带水印素材（{agency_str}）；如确属自有或已获权利人授权，请换用无水印原件并留存授权凭证"
+                            ]
+                        else:
+                            template["status"] = "confirmed_conflict" if restricted_use else "candidate_match"
+                            template["risk"] = "high" if restricted_use else "medium"
+                            template["license"]["conditions"] = ["stock_watermark_unlicensed_preview", "commercial_license_required"]
+                            template["license"]["scope_checked"] = bool(restricted_use)
+                            template["missing_evidence"] = [
+                                f"图片像素中检出商业图库样图水印（{agency_str}），且没有对应的有效商业授权凭证"
+                            ]
+                            template["recommendations"] = [
+                                f"立即清除或替换该带水印样图；如需继续使用请向 {agency_str} 购买正式商业授权并下载无水印原图，并留存授权凭证"
+                            ]
+                        out_list.append(template)
+                        continue
+
+                    # Metadata-only stock agency credit/source without visible pixel watermark
+                    if ledger_ok:
+                        template["status"] = "verified_license"
+                        template["risk"] = "low"
+                        template["license"]["concluded"] = ledger.get("license")
+                        template["license"]["scope_checked"] = True
+                        template["missing_evidence"] = []
+                        template["recommendations"] = [f"图片元数据标注商业图库来源（{agency_str}），已在精确 SHA-256 台账中完成商业授权核验"]
+                    else:
+                        template["status"] = "candidate_match"
+                        template["risk"] = "medium" if restricted_use else "needs_evidence"
+                        template["license"]["conditions"] = ["stock_agency_license_verification_required"]
+                        template["license"]["scope_checked"] = False
+                        template["missing_evidence"] = [
+                            f"图片元数据（EXIF/IPTC/XMP）标注商业图库来源（{agency_str}），缺少对应的商业授权购买凭证与授权范围核验"
+                        ]
+                        template["recommendations"] = [
+                            f"向 {agency_str} 核对订单授权范围（用途/区域/期限/印数）并留存购买凭证，或替换为已核验开源图片"
+                        ]
+                    out_list.append(template)
+                    continue
+
                 evidence = template.get("evidence", {})
                 ledger = evidence.get("ledger_record")
                 match_basis = str(evidence.get("ledger_match_basis") or "none")
@@ -1240,6 +1433,7 @@ class ImageInspectionDetector(Detector):
                     template["status"] = "confirmed_conflict"
                     template["risk"] = "high"
                     if trigger_expr_str:
+                        template["evidence"]["conflicting_trigger_licenses"] = list(trigger_exprs)
                         template["license"]["detected"] = trigger_expr_str
                         if not template["license"].get("declared"):
                             template["license"]["declared"] = trigger_expr_str
@@ -1252,7 +1446,7 @@ class ImageInspectionDetector(Detector):
                         and match_basis != "path_candidate_only"
                     )
                     template["missing_evidence"] = [
-                        "图片内嵌许可或精确台账声明的所有可选许可分支均与当前商业/修改分发场景冲突",
+                        "图片内嵌许可或授权记录声明的所有可选许可分支均与当前商业/修改分发场景冲突",
                         *extra_invalid,
                     ]
                     template["recommendations"] = [
@@ -1270,6 +1464,7 @@ class ImageInspectionDetector(Detector):
                     template["status"] = "needs_information"
                     template["risk"] = "medium"
                     if trigger_expr_str:
+                        template["evidence"]["conflicting_trigger_licenses"] = list(trigger_exprs)
                         template["license"]["detected"] = trigger_expr_str
                         if not template["license"].get("declared"):
                             template["license"]["declared"] = trigger_expr_str
@@ -1334,13 +1529,23 @@ class ImageInspectionDetector(Detector):
                 else:
                     template["status"] = "needs_information"
                     template["risk"] = "medium" if usage.commercial_use == "yes" else "needs_evidence"
-                    no_ledger_missing = ["图片仅有文件本身，缺少可追溯来源页与授权台账凭证"]
+                    no_ledger_missing = ["图片仅有文件本身，缺少可追溯来源页与授权凭证"]
                     if evidence.get("svg_metadata_incomplete"):
                         no_ledger_missing.append("SVG 文件超限截断或编码解析异常，未能完整读取内嵌许可与 RDF 元数据")
                     template["missing_evidence"] = no_ledger_missing
                     template["recommendations"] = [
-                        "补充原始下载落地页、作者、许可版本与授权凭证至 --rights-ledger；或替换为经核验的开放许可图片"
+                        "补充原始下载落地页、作者、许可版本与授权凭证；或替换为经核验的开放许可图片"
                     ]
+                # P2-2: Flag versionless CC declarations (e.g. CC-BY / CC-BY-SA without version) without fabricating 4.0
+                lic_expr_check = (template.get("license") or {}).get("declared") or (template.get("license") or {}).get("detected")
+                if is_versionless_cc_expression(lic_expr_check):
+                    template["evidence"]["license_version_unspecified"] = True
+                    ver_msg = "文件内许可声明未标明具体版本号（如 CC-BY / CC-BY-SA），需回源确认具体协议版本（如 3.0 / 4.0）"
+                    ver_rec = "回溯原始发布页确认该 CC 协议的具体版本号及署名/共享要求，请勿默认假定为 4.0"
+                    if ver_msg not in template.get("missing_evidence", []):
+                        template.setdefault("missing_evidence", []).append(ver_msg)
+                    if ver_rec not in template.get("recommendations", []):
+                        template.setdefault("recommendations", []).append(ver_rec)
                 out_list.append(template)
             evaluated_map[asset_key] = out_list
         return WorkspaceDetectorResult(

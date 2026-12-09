@@ -1,0 +1,1633 @@
+{
+  "schema_version": "1.0",
+  "source": "Adobe Fonts Typekit API",
+  "source_documentation": "https://fonts.adobe.com/docs/api/font_library",
+  "license_url": "https://helpx.adobe.com/fonts/web/font-licensing/font-licensing.html",
+  "retrieved_on": "2026-12-08",
+  "families": [
+    {
+      "id": "nyty",
+      "name": "Acumin Pro",
+      "foundry": "Adobe Originals",
+      "source_url": "https://fonts.adobe.com/fonts/acumin-pro",
+      "api_url": "https://typekit.com/api/v1/json/families/nyty",
+      "variations": [
+        {
+          "id": "nyty:i1",
+          "name": "Acumin Pro Thin Italic",
+          "postscript_name": "AcuminPro-ThinItalic",
+          "style": "italic",
+          "weight": "100"
+        },
+        {
+          "id": "nyty:i2",
+          "name": "Acumin Pro Extra Light Italic",
+          "postscript_name": "AcuminPro-ExtraLightItalic",
+          "style": "italic",
+          "weight": "200"
+        },
+        {
+          "id": "nyty:i3",
+          "name": "Acumin Pro Light Italic",
+          "postscript_name": "AcuminPro-LightItalic",
+          "style": "italic",
+          "weight": "300"
+        },
+        {
+          "id": "nyty:i4",
+          "name": "Acumin Pro Italic",
+          "postscript_name": "AcuminPro-Italic",
+          "style": "italic",
+          "weight": "400"
+        },
+        {
+          "id": "nyty:i5",
+          "name": "Acumin Pro Medium Italic",
+          "postscript_name": "AcuminPro-MediumItalic",
+          "style": "italic",
+          "weight": "500"
+        },
+        {
+          "id": "nyty:i6",
+          "name": "Acumin Pro Semibold Italic",
+          "postscript_name": "AcuminPro-SemiboldItalic",
+          "style": "italic",
+          "weight": "600"
+        },
+        {
+          "id": "nyty:i7",
+          "name": "Acumin Pro Bold Italic",
+          "postscript_name": "AcuminPro-BoldItalic",
+          "style": "italic",
+          "weight": "700"
+        },
+        {
+          "id": "nyty:i8",
+          "name": "Acumin Pro Black Italic",
+          "postscript_name": "AcuminPro-BlackItalic",
+          "style": "italic",
+          "weight": "800"
+        },
+        {
+          "id": "nyty:i9",
+          "name": "Acumin Pro Ultra Black Italic",
+          "postscript_name": "AcuminPro-UltraBlackItalic",
+          "style": "italic",
+          "weight": "900"
+        },
+        {
+          "id": "nyty:n1",
+          "name": "Acumin Pro Thin",
+          "postscript_name": "AcuminPro-Thin",
+          "style": "normal",
+          "weight": "100"
+        },
+        {
+          "id": "nyty:n2",
+          "name": "Acumin Pro Extra Light",
+          "postscript_name": "AcuminPro-ExtraLight",
+          "style": "normal",
+          "weight": "200"
+        },
+        {
+          "id": "nyty:n3",
+          "name": "Acumin Pro Light",
+          "postscript_name": "AcuminPro-Light",
+          "style": "normal",
+          "weight": "300"
+        },
+        {
+          "id": "nyty:n4",
+          "name": "Acumin Pro Regular",
+          "postscript_name": "AcuminPro-Regular",
+          "style": "normal",
+          "weight": "400"
+        },
+        {
+          "id": "nyty:n5",
+          "name": "Acumin Pro Medium",
+          "postscript_name": "AcuminPro-Medium",
+          "style": "normal",
+          "weight": "500"
+        },
+        {
+          "id": "nyty:n6",
+          "name": "Acumin Pro Semibold",
+          "postscript_name": "AcuminPro-Semibold",
+          "style": "normal",
+          "weight": "600"
+        },
+        {
+          "id": "nyty:n7",
+          "name": "Acumin Pro Bold",
+          "postscript_name": "AcuminPro-Bold",
+          "style": "normal",
+          "weight": "700"
+        },
+        {
+          "id": "nyty:n8",
+          "name": "Acumin Pro Black",
+          "postscript_name": "AcuminPro-Black",
+          "style": "normal",
+          "weight": "800"
+        },
+        {
+          "id": "nyty:n9",
+          "name": "Acumin Pro Ultra Black",
+          "postscript_name": "AcuminPro-UltraBlack",
+          "style": "normal",
+          "weight": "900"
+        }
+      ]
+    },
+    {
+      "id": "hmqz",
+      "name": "Adobe Caslon Pro",
+      "foundry": "Adobe Originals",
+      "source_url": "https://fonts.adobe.com/fonts/adobe-caslon-pro",
+      "api_url": "https://typekit.com/api/v1/json/families/hmqz",
+      "variations": [
+        {
+          "id": "hmqz:i4",
+          "name": "Adobe Caslon Pro Italic",
+          "postscript_name": "ACaslonPro-Italic",
+          "style": "italic",
+          "weight": "400"
+        },
+        {
+          "id": "hmqz:i6",
+          "name": "Adobe Caslon Pro Semibold Italic",
+          "postscript_name": "ACaslonPro-SemiboldItalic",
+          "style": "italic",
+          "weight": "600"
+        },
+        {
+          "id": "hmqz:i7",
+          "name": "Adobe Caslon Pro Bold Italic",
+          "postscript_name": "ACaslonPro-BoldItalic",
+          "style": "italic",
+          "weight": "700"
+        },
+        {
+          "id": "hmqz:n4",
+          "name": "Adobe Caslon Pro Regular",
+          "postscript_name": "ACaslonPro-Regular",
+          "style": "normal",
+          "weight": "400"
+        },
+        {
+          "id": "hmqz:n6",
+          "name": "Adobe Caslon Pro Semibold",
+          "postscript_name": "ACaslonPro-Semibold",
+          "style": "normal",
+          "weight": "600"
+        },
+        {
+          "id": "hmqz:n7",
+          "name": "Adobe Caslon Pro Bold",
+          "postscript_name": "ACaslonPro-Bold",
+          "style": "normal",
+          "weight": "700"
+        }
+      ]
+    },
+    {
+      "id": "fhyw",
+      "name": "Adobe Fangsong Std",
+      "foundry": "Adobe Originals",
+      "source_url": "https://fonts.adobe.com/fonts/adobe-fangsong-std",
+      "api_url": "https://typekit.com/api/v1/json/families/fhyw",
+      "variations": [
+        {
+          "id": "fhyw:n6",
+          "name": "Adobe Fangsong Std Regular",
+          "postscript_name": "AdobeFangsongStd-Regular",
+          "style": "normal",
+          "weight": "600"
+        }
+      ]
+    },
+    {
+      "id": "tmmf",
+      "name": "Adobe Garamond Pro",
+      "foundry": "Adobe Originals",
+      "source_url": "https://fonts.adobe.com/fonts/adobe-garamond-pro",
+      "api_url": "https://typekit.com/api/v1/json/families/tmmf",
+      "variations": [
+        {
+          "id": "tmmf:i4",
+          "name": "Adobe Garamond Pro Italic",
+          "postscript_name": "AGaramondPro-Italic",
+          "style": "italic",
+          "weight": "400"
+        },
+        {
+          "id": "tmmf:i6",
+          "name": "Adobe Garamond Pro Semibold Italic",
+          "postscript_name": "AGaramondPro-SemiboldItalic",
+          "style": "italic",
+          "weight": "600"
+        },
+        {
+          "id": "tmmf:i7",
+          "name": "Adobe Garamond Pro Bold Italic",
+          "postscript_name": "AGaramondPro-BoldItalic",
+          "style": "italic",
+          "weight": "700"
+        },
+        {
+          "id": "tmmf:n4",
+          "name": "Adobe Garamond Pro Regular",
+          "postscript_name": "AGaramondPro-Regular",
+          "style": "normal",
+          "weight": "400"
+        },
+        {
+          "id": "tmmf:n6",
+          "name": "Adobe Garamond Pro Semibold",
+          "postscript_name": "AGaramondPro-Semibold",
+          "style": "normal",
+          "weight": "600"
+        },
+        {
+          "id": "tmmf:n7",
+          "name": "Adobe Garamond Pro Bold",
+          "postscript_name": "AGaramondPro-Bold",
+          "style": "normal",
+          "weight": "700"
+        }
+      ]
+    },
+    {
+      "id": "rgps",
+      "name": "Adobe Gothic Std",
+      "foundry": "Adobe Originals",
+      "source_url": "https://fonts.adobe.com/fonts/adobe-gothic-std",
+      "api_url": "https://typekit.com/api/v1/json/families/rgps",
+      "variations": [
+        {
+          "id": "rgps:n3",
+          "name": "Adobe Gothic Std L",
+          "postscript_name": "AdobeGothicStd-Light",
+          "style": "normal",
+          "weight": "300"
+        },
+        {
+          "id": "rgps:n7",
+          "name": "Adobe Gothic Std B",
+          "postscript_name": "AdobeGothicStd-Bold",
+          "style": "normal",
+          "weight": "700"
+        }
+      ]
+    },
+    {
+      "id": "ftzb",
+      "name": "Adobe Heiti Std",
+      "foundry": "Adobe Originals",
+      "source_url": "https://fonts.adobe.com/fonts/adobe-heiti-std",
+      "api_url": "https://typekit.com/api/v1/json/families/ftzb",
+      "variations": [
+        {
+          "id": "ftzb:n4",
+          "name": "Adobe Heiti Std Regular",
+          "postscript_name": "AdobeHeitiStd-Regular",
+          "style": "normal",
+          "weight": "400"
+        }
+      ]
+    },
+    {
+      "id": "lxtc",
+      "name": "Adobe Kaiti Std",
+      "foundry": "Adobe Originals",
+      "source_url": "https://fonts.adobe.com/fonts/adobe-kaiti-std",
+      "api_url": "https://typekit.com/api/v1/json/families/lxtc",
+      "variations": [
+        {
+          "id": "lxtc:n4",
+          "name": "Adobe Kaiti Std Regular",
+          "postscript_name": "AdobeKaitiStd-Regular",
+          "style": "normal",
+          "weight": "400"
+        }
+      ]
+    },
+    {
+      "id": "dhwk",
+      "name": "Adobe Ming Std",
+      "foundry": "Adobe Originals",
+      "source_url": "https://fonts.adobe.com/fonts/adobe-ming-std",
+      "api_url": "https://typekit.com/api/v1/json/families/dhwk",
+      "variations": [
+        {
+          "id": "dhwk:n3",
+          "name": "Adobe Ming Std Light",
+          "postscript_name": "AdobeMingStd-Light",
+          "style": "normal",
+          "weight": "300"
+        }
+      ]
+    },
+    {
+      "id": "vkyr",
+      "name": "Adobe Myungjo Std",
+      "foundry": "Adobe Originals",
+      "source_url": "https://fonts.adobe.com/fonts/adobe-myungjo-std",
+      "api_url": "https://typekit.com/api/v1/json/families/vkyr",
+      "variations": [
+        {
+          "id": "vkyr:n5",
+          "name": "Adobe Myungjo Std M",
+          "postscript_name": "AdobeMyungjoStd-Medium",
+          "style": "normal",
+          "weight": "500"
+        }
+      ]
+    },
+    {
+      "id": "zsqn",
+      "name": "Adobe Song Std",
+      "foundry": "Adobe Originals",
+      "source_url": "https://fonts.adobe.com/fonts/adobe-song-std",
+      "api_url": "https://typekit.com/api/v1/json/families/zsqn",
+      "variations": [
+        {
+          "id": "zsqn:n3",
+          "name": "Adobe Song Std Light",
+          "postscript_name": "AdobeSongStd-Light",
+          "style": "normal",
+          "weight": "300"
+        }
+      ]
+    },
+    {
+      "id": "tscy",
+      "name": "Aktiv Grotesk",
+      "foundry": "Dalton Maag",
+      "source_url": "https://fonts.adobe.com/fonts/aktiv-grotesk",
+      "api_url": "https://typekit.com/api/v1/json/families/tscy",
+      "variations": [
+        {
+          "id": "tscy:i2",
+          "name": "Aktiv Grotesk Hairline Italic",
+          "postscript_name": "AktivGrotesk-HairItalic",
+          "style": "italic",
+          "weight": "200"
+        },
+        {
+          "id": "tscy:i3",
+          "name": "Aktiv Grotesk Light Italic",
+          "postscript_name": "AktivGrotesk-LightItalic",
+          "style": "italic",
+          "weight": "300"
+        },
+        {
+          "id": "tscy:i4",
+          "name": "Aktiv Grotesk Italic",
+          "postscript_name": "AktivGrotesk-Italic",
+          "style": "italic",
+          "weight": "400"
+        },
+        {
+          "id": "tscy:i5",
+          "name": "Aktiv Grotesk Medium Italic",
+          "postscript_name": "AktivGrotesk-MediumItalic",
+          "style": "italic",
+          "weight": "500"
+        },
+        {
+          "id": "tscy:i6",
+          "name": "Aktiv Grotesk SemiBold Italic",
+          "postscript_name": "AktivGrotesk-SemiBoldItalic",
+          "style": "italic",
+          "weight": "600"
+        },
+        {
+          "id": "tscy:i7",
+          "name": "Aktiv Grotesk Bold Italic",
+          "postscript_name": "AktivGrotesk-BoldItalic",
+          "style": "italic",
+          "weight": "700"
+        },
+        {
+          "id": "tscy:i8",
+          "name": "Aktiv Grotesk XBold Italic",
+          "postscript_name": "AktivGrotesk-XBoldItalic",
+          "style": "italic",
+          "weight": "800"
+        },
+        {
+          "id": "tscy:i9",
+          "name": "Aktiv Grotesk Black Italic",
+          "postscript_name": "AktivGrotesk-BlackItalic",
+          "style": "italic",
+          "weight": "900"
+        },
+        {
+          "id": "tscy:n2",
+          "name": "Aktiv Grotesk Hairline",
+          "postscript_name": "AktivGrotesk-Hair",
+          "style": "normal",
+          "weight": "200"
+        },
+        {
+          "id": "tscy:n3",
+          "name": "Aktiv Grotesk Light",
+          "postscript_name": "AktivGrotesk-Light",
+          "style": "normal",
+          "weight": "300"
+        },
+        {
+          "id": "tscy:n4",
+          "name": "Aktiv Grotesk Regular",
+          "postscript_name": "AktivGrotesk-Regular",
+          "style": "normal",
+          "weight": "400"
+        },
+        {
+          "id": "tscy:n5",
+          "name": "Aktiv Grotesk Medium",
+          "postscript_name": "AktivGrotesk-Medium",
+          "style": "normal",
+          "weight": "500"
+        },
+        {
+          "id": "tscy:n6",
+          "name": "Aktiv Grotesk SemiBold",
+          "postscript_name": "AktivGrotesk-SemiBold",
+          "style": "normal",
+          "weight": "600"
+        },
+        {
+          "id": "tscy:n7",
+          "name": "Aktiv Grotesk Bold",
+          "postscript_name": "AktivGrotesk-Bold",
+          "style": "normal",
+          "weight": "700"
+        },
+        {
+          "id": "tscy:n8",
+          "name": "Aktiv Grotesk XBold",
+          "postscript_name": "AktivGrotesk-XBold",
+          "style": "normal",
+          "weight": "800"
+        },
+        {
+          "id": "tscy:n9",
+          "name": "Aktiv Grotesk Black",
+          "postscript_name": "AktivGrotesk-Black",
+          "style": "normal",
+          "weight": "900"
+        }
+      ]
+    },
+    {
+      "id": "xgpm",
+      "name": "Arno Pro",
+      "foundry": "Adobe Originals",
+      "source_url": "https://fonts.adobe.com/fonts/arno-pro",
+      "api_url": "https://typekit.com/api/v1/json/families/xgpm",
+      "variations": [
+        {
+          "id": "xgpm:i4",
+          "name": "Arno Pro Italic",
+          "postscript_name": "ArnoPro-Italic",
+          "style": "italic",
+          "weight": "400"
+        },
+        {
+          "id": "xgpm:i6",
+          "name": "Arno Pro Semibold Italic",
+          "postscript_name": "ArnoPro-SmbdItalic",
+          "style": "italic",
+          "weight": "600"
+        },
+        {
+          "id": "xgpm:i7",
+          "name": "Arno Pro Bold Italic",
+          "postscript_name": "ArnoPro-BoldItalic",
+          "style": "italic",
+          "weight": "700"
+        },
+        {
+          "id": "xgpm:n4",
+          "name": "Arno Pro Regular",
+          "postscript_name": "ArnoPro-Regular",
+          "style": "normal",
+          "weight": "400"
+        },
+        {
+          "id": "xgpm:n6",
+          "name": "Arno Pro Semibold",
+          "postscript_name": "ArnoPro-Smbd",
+          "style": "normal",
+          "weight": "600"
+        },
+        {
+          "id": "xgpm:n7",
+          "name": "Arno Pro Bold",
+          "postscript_name": "ArnoPro-Bold",
+          "style": "normal",
+          "weight": "700"
+        }
+      ]
+    },
+    {
+      "id": "dzzb",
+      "name": "Bookmania",
+      "foundry": "Mark Simonson Studio",
+      "source_url": "https://fonts.adobe.com/fonts/bookmania",
+      "api_url": "https://typekit.com/api/v1/json/families/dzzb",
+      "variations": [
+        {
+          "id": "dzzb:i3",
+          "name": "Bookmania Light Italic",
+          "postscript_name": "Bookmania-LightItalic",
+          "style": "italic",
+          "weight": "300"
+        },
+        {
+          "id": "dzzb:i4",
+          "name": "Bookmania Regular Italic",
+          "postscript_name": "Bookmania-RegularItalic",
+          "style": "italic",
+          "weight": "400"
+        },
+        {
+          "id": "dzzb:i6",
+          "name": "Bookmania Semibold Italic",
+          "postscript_name": "Bookmania-SemiboldItalic",
+          "style": "italic",
+          "weight": "600"
+        },
+        {
+          "id": "dzzb:i7",
+          "name": "Bookmania Bold Italic",
+          "postscript_name": "Bookmania-BoldItalic",
+          "style": "italic",
+          "weight": "700"
+        },
+        {
+          "id": "dzzb:i9",
+          "name": "Bookmania Black Italic",
+          "postscript_name": "Bookmania-BlackItalic",
+          "style": "italic",
+          "weight": "900"
+        },
+        {
+          "id": "dzzb:n3",
+          "name": "Bookmania Light",
+          "postscript_name": "Bookmania-Light",
+          "style": "normal",
+          "weight": "300"
+        },
+        {
+          "id": "dzzb:n4",
+          "name": "Bookmania Regular",
+          "postscript_name": "Bookmania-Regular",
+          "style": "normal",
+          "weight": "400"
+        },
+        {
+          "id": "dzzb:n6",
+          "name": "Bookmania Semibold",
+          "postscript_name": "Bookmania-Semibold",
+          "style": "normal",
+          "weight": "600"
+        },
+        {
+          "id": "dzzb:n7",
+          "name": "Bookmania Bold",
+          "postscript_name": "Bookmania-Bold",
+          "style": "normal",
+          "weight": "700"
+        },
+        {
+          "id": "dzzb:n9",
+          "name": "Bookmania Black",
+          "postscript_name": "Bookmania-Black",
+          "style": "normal",
+          "weight": "900"
+        }
+      ]
+    },
+    {
+      "id": "ydjt",
+      "name": "Calibri",
+      "foundry": "Monotype",
+      "source_url": "https://fonts.adobe.com/fonts/calibri",
+      "api_url": "https://typekit.com/api/v1/json/families/ydjt",
+      "variations": [
+        {
+          "id": "ydjt:i3",
+          "name": "Calibri Light Italic",
+          "postscript_name": "Calibri-LightItalic",
+          "style": "italic",
+          "weight": "300"
+        },
+        {
+          "id": "ydjt:i4",
+          "name": "Calibri Italic",
+          "postscript_name": "Calibri-Italic",
+          "style": "italic",
+          "weight": "400"
+        },
+        {
+          "id": "ydjt:i7",
+          "name": "Calibri Bold Italic",
+          "postscript_name": "Calibri-BoldItalic",
+          "style": "italic",
+          "weight": "700"
+        },
+        {
+          "id": "ydjt:n3",
+          "name": "Calibri Light",
+          "postscript_name": "Calibri-Light",
+          "style": "normal",
+          "weight": "300"
+        },
+        {
+          "id": "ydjt:n4",
+          "name": "Calibri Regular",
+          "postscript_name": "Calibri",
+          "style": "normal",
+          "weight": "400"
+        },
+        {
+          "id": "ydjt:n7",
+          "name": "Calibri Bold",
+          "postscript_name": "Calibri-Bold",
+          "style": "normal",
+          "weight": "700"
+        }
+      ]
+    },
+    {
+      "id": "hrpf",
+      "name": "Chaparral Pro",
+      "foundry": "Adobe Originals",
+      "source_url": "https://fonts.adobe.com/fonts/chaparral-pro",
+      "api_url": "https://typekit.com/api/v1/json/families/hrpf",
+      "variations": [
+        {
+          "id": "hrpf:i3",
+          "name": "Chaparral Pro Light Italic",
+          "postscript_name": "ChaparralPro-LightIt",
+          "style": "italic",
+          "weight": "300"
+        },
+        {
+          "id": "hrpf:i4",
+          "name": "Chaparral Pro Italic",
+          "postscript_name": "ChaparralPro-Italic",
+          "style": "italic",
+          "weight": "400"
+        },
+        {
+          "id": "hrpf:i6",
+          "name": "Chaparral Pro Semibold Italic",
+          "postscript_name": "ChaparralPro-SemiboldIt",
+          "style": "italic",
+          "weight": "600"
+        },
+        {
+          "id": "hrpf:i7",
+          "name": "Chaparral Pro Bold Italic",
+          "postscript_name": "ChaparralPro-BoldIt",
+          "style": "italic",
+          "weight": "700"
+        },
+        {
+          "id": "hrpf:n3",
+          "name": "Chaparral Pro Light",
+          "postscript_name": "ChaparralPro-Light",
+          "style": "normal",
+          "weight": "300"
+        },
+        {
+          "id": "hrpf:n4",
+          "name": "Chaparral Pro Regular",
+          "postscript_name": "ChaparralPro-Regular",
+          "style": "normal",
+          "weight": "400"
+        },
+        {
+          "id": "hrpf:n6",
+          "name": "Chaparral Pro Semibold",
+          "postscript_name": "ChaparralPro-Semibold",
+          "style": "normal",
+          "weight": "600"
+        },
+        {
+          "id": "hrpf:n7",
+          "name": "Chaparral Pro Bold",
+          "postscript_name": "ChaparralPro-Bold",
+          "style": "normal",
+          "weight": "700"
+        }
+      ]
+    },
+    {
+      "id": "hysr",
+      "name": "DIN 2014",
+      "foundry": "Paratype",
+      "source_url": "https://fonts.adobe.com/fonts/din-2014",
+      "api_url": "https://typekit.com/api/v1/json/families/hysr",
+      "variations": [
+        {
+          "id": "hysr:i2",
+          "name": "DIN 2014 Extra Light Italic",
+          "postscript_name": "DIN2014-ExtraLightItalic",
+          "style": "italic",
+          "weight": "200"
+        },
+        {
+          "id": "hysr:i3",
+          "name": "DIN 2014 Light Italic",
+          "postscript_name": "DIN2014-LightItalic",
+          "style": "italic",
+          "weight": "300"
+        },
+        {
+          "id": "hysr:i4",
+          "name": "DIN 2014 Italic",
+          "postscript_name": "DIN2014-Italic",
+          "style": "italic",
+          "weight": "400"
+        },
+        {
+          "id": "hysr:i6",
+          "name": "DIN 2014 Demi Italic",
+          "postscript_name": "DIN2014-DemiItalic",
+          "style": "italic",
+          "weight": "600"
+        },
+        {
+          "id": "hysr:i7",
+          "name": "DIN 2014 Bold Italic",
+          "postscript_name": "DIN2014-BoldItalic",
+          "style": "italic",
+          "weight": "700"
+        },
+        {
+          "id": "hysr:i8",
+          "name": "DIN 2014 Extra Bold Italic",
+          "postscript_name": "DIN2014-ExtraBoldItalic",
+          "style": "italic",
+          "weight": "800"
+        },
+        {
+          "id": "hysr:n2",
+          "name": "DIN 2014 Extra Light",
+          "postscript_name": "DIN2014-ExtraLight",
+          "style": "normal",
+          "weight": "200"
+        },
+        {
+          "id": "hysr:n3",
+          "name": "DIN 2014 Light",
+          "postscript_name": "DIN2014-Light",
+          "style": "normal",
+          "weight": "300"
+        },
+        {
+          "id": "hysr:n4",
+          "name": "DIN 2014 Regular",
+          "postscript_name": "DIN2014-Regular",
+          "style": "normal",
+          "weight": "400"
+        },
+        {
+          "id": "hysr:n6",
+          "name": "DIN 2014 Demi",
+          "postscript_name": "DIN2014-Demi",
+          "style": "normal",
+          "weight": "600"
+        },
+        {
+          "id": "hysr:n7",
+          "name": "DIN 2014 Bold",
+          "postscript_name": "DIN2014-Bold",
+          "style": "normal",
+          "weight": "700"
+        },
+        {
+          "id": "hysr:n8",
+          "name": "DIN 2014 Extra Bold",
+          "postscript_name": "DIN2014-ExtraBold",
+          "style": "normal",
+          "weight": "800"
+        }
+      ]
+    },
+    {
+      "id": "ftnk",
+      "name": "Futura PT",
+      "foundry": "Paratype",
+      "source_url": "https://fonts.adobe.com/fonts/futura-pt",
+      "api_url": "https://typekit.com/api/v1/json/families/ftnk",
+      "variations": [
+        {
+          "id": "ftnk:i3",
+          "name": "Futura PT Light Italic",
+          "postscript_name": "FuturaPTWeb-LightObl",
+          "style": "italic",
+          "weight": "300"
+        },
+        {
+          "id": "ftnk:i4",
+          "name": "Futura PT Book Italic",
+          "postscript_name": "FuturaPTWeb-BookObl",
+          "style": "italic",
+          "weight": "400"
+        },
+        {
+          "id": "ftnk:i5",
+          "name": "Futura PT Medium Italic",
+          "postscript_name": "FuturaPTWeb-MediumObl",
+          "style": "italic",
+          "weight": "500"
+        },
+        {
+          "id": "ftnk:i6",
+          "name": "Futura PT Demi Italic",
+          "postscript_name": "FuturaPTWeb-DemiObl",
+          "style": "italic",
+          "weight": "600"
+        },
+        {
+          "id": "ftnk:i7",
+          "name": "Futura PT Heavy Italic",
+          "postscript_name": "FuturaPTWeb-HeavyObl",
+          "style": "italic",
+          "weight": "700"
+        },
+        {
+          "id": "ftnk:i8",
+          "name": "Futura PT Extra Bold Italic",
+          "postscript_name": "FuturaPTWeb-ExtraBoldObl",
+          "style": "italic",
+          "weight": "800"
+        },
+        {
+          "id": "ftnk:n3",
+          "name": "Futura PT Light",
+          "postscript_name": "FuturaPTWeb-Light",
+          "style": "normal",
+          "weight": "300"
+        },
+        {
+          "id": "ftnk:n4",
+          "name": "Futura PT Book",
+          "postscript_name": "FuturaPTWeb-Book",
+          "style": "normal",
+          "weight": "400"
+        },
+        {
+          "id": "ftnk:n5",
+          "name": "Futura PT Medium",
+          "postscript_name": "FuturaPTWeb-Medium",
+          "style": "normal",
+          "weight": "500"
+        },
+        {
+          "id": "ftnk:n6",
+          "name": "Futura PT Demi",
+          "postscript_name": "FuturaPT-Demi",
+          "style": "normal",
+          "weight": "600"
+        },
+        {
+          "id": "ftnk:n7",
+          "name": "Futura PT Heavy",
+          "postscript_name": "FuturaPTWeb-Heavy",
+          "style": "normal",
+          "weight": "700"
+        },
+        {
+          "id": "ftnk:n8",
+          "name": "Futura PT Extra Bold",
+          "postscript_name": "FuturaPTWeb-ExtraBold",
+          "style": "normal",
+          "weight": "800"
+        }
+      ]
+    },
+    {
+      "id": "whyt",
+      "name": "Georgia",
+      "foundry": "Microsoft",
+      "source_url": "https://fonts.adobe.com/fonts/georgia",
+      "api_url": "https://typekit.com/api/v1/json/families/whyt",
+      "variations": [
+        {
+          "id": "whyt:i4",
+          "name": "Georgia  Italic",
+          "postscript_name": "Georgia-Italic",
+          "style": "italic",
+          "weight": "400"
+        },
+        {
+          "id": "whyt:i7",
+          "name": "Georgia  Bold Italic",
+          "postscript_name": "Georgia-BoldItalic",
+          "style": "italic",
+          "weight": "700"
+        },
+        {
+          "id": "whyt:n4",
+          "name": "Georgia  Regular",
+          "postscript_name": "Georgia",
+          "style": "normal",
+          "weight": "400"
+        },
+        {
+          "id": "whyt:n7",
+          "name": "Georgia  Bold",
+          "postscript_name": "Georgia-Bold",
+          "style": "normal",
+          "weight": "700"
+        }
+      ]
+    },
+    {
+      "id": "ccvd",
+      "name": "Heisei Mincho Std",
+      "foundry": "Adobe Originals",
+      "source_url": "https://fonts.adobe.com/fonts/heisei-mincho-std",
+      "api_url": "https://typekit.com/api/v1/json/families/ccvd",
+      "variations": [
+        {
+          "id": "ccvd:n3",
+          "name": "Heisei Mincho Std W3",
+          "postscript_name": "HeiseiMinStd-W3",
+          "style": "normal",
+          "weight": "300"
+        },
+        {
+          "id": "ccvd:n5",
+          "name": "Heisei Mincho Std W5",
+          "postscript_name": "HeiseiMinStd-W5",
+          "style": "normal",
+          "weight": "500"
+        },
+        {
+          "id": "ccvd:n7",
+          "name": "Heisei Mincho Std W7",
+          "postscript_name": "HeiseiMinStd-W7",
+          "style": "normal",
+          "weight": "700"
+        },
+        {
+          "id": "ccvd:n9",
+          "name": "Heisei Mincho Std W9",
+          "postscript_name": "HeiseiMinStd-W9",
+          "style": "normal",
+          "weight": "900"
+        }
+      ]
+    },
+    {
+      "id": "bznp",
+      "name": "Kozuka Gothic Pr6N",
+      "foundry": "Adobe Originals",
+      "source_url": "https://fonts.adobe.com/fonts/kozuka-gothic-pr6n",
+      "api_url": "https://typekit.com/api/v1/json/families/bznp",
+      "variations": [
+        {
+          "id": "bznp:n2",
+          "name": "Kozuka Gothic Pr6N EL",
+          "postscript_name": "KozGoPr6N-ExtraLight",
+          "style": "normal",
+          "weight": "200"
+        },
+        {
+          "id": "bznp:n3",
+          "name": "Kozuka Gothic Pr6N L",
+          "postscript_name": "KozGoPr6N-Light",
+          "style": "normal",
+          "weight": "300"
+        },
+        {
+          "id": "bznp:n4",
+          "name": "Kozuka Gothic Pr6N R",
+          "postscript_name": "KozGoPr6N-Regular",
+          "style": "normal",
+          "weight": "400"
+        },
+        {
+          "id": "bznp:n5",
+          "name": "Kozuka Gothic Pr6N M",
+          "postscript_name": "KozGoPr6N-Medium",
+          "style": "normal",
+          "weight": "500"
+        },
+        {
+          "id": "bznp:n7",
+          "name": "Kozuka Gothic Pr6N B",
+          "postscript_name": "KozGoPr6N-Bold",
+          "style": "normal",
+          "weight": "700"
+        },
+        {
+          "id": "bznp:n9",
+          "name": "Kozuka Gothic Pr6N H",
+          "postscript_name": "KozGoPr6N-Heavy",
+          "style": "normal",
+          "weight": "900"
+        }
+      ]
+    },
+    {
+      "id": "szgf",
+      "name": "Kozuka Mincho Pr6N",
+      "foundry": "Adobe Originals",
+      "source_url": "https://fonts.adobe.com/fonts/kozuka-mincho-pr6n",
+      "api_url": "https://typekit.com/api/v1/json/families/szgf",
+      "variations": [
+        {
+          "id": "szgf:n2",
+          "name": "Kozuka Mincho Pr6N EL",
+          "postscript_name": "KozMinPr6N-ExtraLight",
+          "style": "normal",
+          "weight": "200"
+        },
+        {
+          "id": "szgf:n3",
+          "name": "Kozuka Mincho Pr6N L",
+          "postscript_name": "KozMinPr6N-Light",
+          "style": "normal",
+          "weight": "300"
+        },
+        {
+          "id": "szgf:n4",
+          "name": "Kozuka Mincho Pr6N R",
+          "postscript_name": "KozMinPr6N-Regular",
+          "style": "normal",
+          "weight": "400"
+        },
+        {
+          "id": "szgf:n5",
+          "name": "Kozuka Mincho Pr6N M",
+          "postscript_name": "KozMinPr6N-Medium",
+          "style": "normal",
+          "weight": "500"
+        },
+        {
+          "id": "szgf:n7",
+          "name": "Kozuka Mincho Pr6N B",
+          "postscript_name": "KozMinPr6N-Bold",
+          "style": "normal",
+          "weight": "700"
+        },
+        {
+          "id": "szgf:n9",
+          "name": "Kozuka Mincho Pr6N H",
+          "postscript_name": "KozMinPr6N-Heavy",
+          "style": "normal",
+          "weight": "900"
+        }
+      ]
+    },
+    {
+      "id": "nljb",
+      "name": "Minion Pro",
+      "foundry": "Adobe Originals",
+      "source_url": "https://fonts.adobe.com/fonts/minion-pro",
+      "api_url": "https://typekit.com/api/v1/json/families/nljb",
+      "variations": [
+        {
+          "id": "nljb:i4",
+          "name": "Minion Pro Italic",
+          "postscript_name": "MinionPro-It",
+          "style": "italic",
+          "weight": "400"
+        },
+        {
+          "id": "nljb:i5",
+          "name": "Minion Pro Medium Italic",
+          "postscript_name": "MinionPro-MediumIt",
+          "style": "italic",
+          "weight": "500"
+        },
+        {
+          "id": "nljb:i6",
+          "name": "Minion Pro Semibold Italic",
+          "postscript_name": "MinionPro-SemiboldIt",
+          "style": "italic",
+          "weight": "600"
+        },
+        {
+          "id": "nljb:i7",
+          "name": "Minion Pro Bold Italic",
+          "postscript_name": "MinionPro-BoldIt",
+          "style": "italic",
+          "weight": "700"
+        },
+        {
+          "id": "nljb:n4",
+          "name": "Minion Pro Regular",
+          "postscript_name": "MinionPro-Regular",
+          "style": "normal",
+          "weight": "400"
+        },
+        {
+          "id": "nljb:n5",
+          "name": "Minion Pro Medium",
+          "postscript_name": "MinionPro-Medium",
+          "style": "normal",
+          "weight": "500"
+        },
+        {
+          "id": "nljb:n6",
+          "name": "Minion Pro Semibold",
+          "postscript_name": "MinionPro-Semibold",
+          "style": "normal",
+          "weight": "600"
+        },
+        {
+          "id": "nljb:n7",
+          "name": "Minion Pro Bold",
+          "postscript_name": "MinionPro-Bold",
+          "style": "normal",
+          "weight": "700"
+        }
+      ]
+    },
+    {
+      "id": "cbym",
+      "name": "Myriad Pro",
+      "foundry": "Adobe Originals",
+      "source_url": "https://fonts.adobe.com/fonts/myriad-pro",
+      "api_url": "https://typekit.com/api/v1/json/families/cbym",
+      "variations": [
+        {
+          "id": "cbym:i3",
+          "name": "Myriad Pro Light Italic",
+          "postscript_name": "MyriadPro-LightIt",
+          "style": "italic",
+          "weight": "300"
+        },
+        {
+          "id": "cbym:i4",
+          "name": "Myriad Pro Italic",
+          "postscript_name": "MyriadPro-It",
+          "style": "italic",
+          "weight": "400"
+        },
+        {
+          "id": "cbym:i6",
+          "name": "Myriad Pro Semibold Italic",
+          "postscript_name": "MyriadPro-SemiboldIt",
+          "style": "italic",
+          "weight": "600"
+        },
+        {
+          "id": "cbym:i7",
+          "name": "Myriad Pro Bold Italic",
+          "postscript_name": "MyriadPro-BoldIt",
+          "style": "italic",
+          "weight": "700"
+        },
+        {
+          "id": "cbym:i9",
+          "name": "Myriad Pro Black Italic",
+          "postscript_name": "MyriadPro-BlackIt",
+          "style": "italic",
+          "weight": "900"
+        },
+        {
+          "id": "cbym:n3",
+          "name": "Myriad Pro Light",
+          "postscript_name": "MyriadPro-Light",
+          "style": "normal",
+          "weight": "300"
+        },
+        {
+          "id": "cbym:n4",
+          "name": "Myriad Pro Regular",
+          "postscript_name": "MyriadPro-Regular",
+          "style": "normal",
+          "weight": "400"
+        },
+        {
+          "id": "cbym:n6",
+          "name": "Myriad Pro Semibold",
+          "postscript_name": "MyriadPro-Semibold",
+          "style": "normal",
+          "weight": "600"
+        },
+        {
+          "id": "cbym:n7",
+          "name": "Myriad Pro Bold",
+          "postscript_name": "MyriadPro-Bold",
+          "style": "normal",
+          "weight": "700"
+        },
+        {
+          "id": "cbym:n9",
+          "name": "Myriad Pro Black",
+          "postscript_name": "MyriadPro-Black",
+          "style": "normal",
+          "weight": "900"
+        }
+      ]
+    },
+    {
+      "id": "gzjd",
+      "name": "Neue Haas Grotesk Display",
+      "foundry": "Monotype",
+      "source_url": "https://fonts.adobe.com/fonts/neue-haas-grotesk-display",
+      "api_url": "https://typekit.com/api/v1/json/families/gzjd",
+      "variations": [
+        {
+          "id": "gzjd:i1",
+          "name": "Neue Haas Grotesk Display 16 Ultra Thin Italic",
+          "postscript_name": "NHaasGroteskDSPro-16UltThIt",
+          "style": "italic",
+          "weight": "100"
+        },
+        {
+          "id": "gzjd:i2",
+          "name": "Neue Haas Grotesk Display 26 Thin Italic",
+          "postscript_name": "NHaasGroteskDSPro-26ThIt",
+          "style": "italic",
+          "weight": "200"
+        },
+        {
+          "id": "gzjd:i3",
+          "name": "Neue Haas Grotesk Display 36 Extra Light Italic",
+          "postscript_name": "NHaasGroteskDSPro-36XLtIt",
+          "style": "italic",
+          "weight": "300"
+        },
+        {
+          "id": "gzjd:i4",
+          "name": "Neue Haas Grotesk Display 46 Light Italic",
+          "postscript_name": "NHaasGroteskDSPro-46LtIt",
+          "style": "italic",
+          "weight": "400"
+        },
+        {
+          "id": "gzjd:i5",
+          "name": "Neue Haas Grotesk Display 56 Italic",
+          "postscript_name": "NHaasGroteskDSPro-56It",
+          "style": "italic",
+          "weight": "500"
+        },
+        {
+          "id": "gzjd:i6",
+          "name": "Neue Haas Grotesk Display 66 Medium Italic",
+          "postscript_name": "NHaasGroteskDSPro-66MdIt",
+          "style": "italic",
+          "weight": "600"
+        },
+        {
+          "id": "gzjd:i7",
+          "name": "Neue Haas Grotesk Display 76 Bold Italic",
+          "postscript_name": "NHaasGroteskDSPro-76BdIt",
+          "style": "italic",
+          "weight": "700"
+        },
+        {
+          "id": "gzjd:i9",
+          "name": "Neue Haas Grotesk Display 96 Black Italic",
+          "postscript_name": "NHaasGroteskDSPro-96BlkIt",
+          "style": "italic",
+          "weight": "900"
+        },
+        {
+          "id": "gzjd:n1",
+          "name": "Neue Haas Grotesk Display 15 Ultra Thin",
+          "postscript_name": "NHaasGroteskDSPro-15UltTh",
+          "style": "normal",
+          "weight": "100"
+        },
+        {
+          "id": "gzjd:n2",
+          "name": "Neue Haas Grotesk Display 25 Thin",
+          "postscript_name": "NHaasGroteskDSPro-25Th",
+          "style": "normal",
+          "weight": "200"
+        },
+        {
+          "id": "gzjd:n3",
+          "name": "Neue Haas Grotesk Display 35 Extra Light",
+          "postscript_name": "NHaasGroteskDSPro-35XLt",
+          "style": "normal",
+          "weight": "300"
+        },
+        {
+          "id": "gzjd:n4",
+          "name": "Neue Haas Grotesk Display 45 Light",
+          "postscript_name": "NHaasGroteskDSPro-45Lt",
+          "style": "normal",
+          "weight": "400"
+        },
+        {
+          "id": "gzjd:n5",
+          "name": "Neue Haas Grotesk Display 55 Roman",
+          "postscript_name": "NHaasGroteskDSPro-55Rg",
+          "style": "normal",
+          "weight": "500"
+        },
+        {
+          "id": "gzjd:n6",
+          "name": "Neue Haas Grotesk Display 65 Medium",
+          "postscript_name": "NHaasGroteskDSPro-65Md",
+          "style": "normal",
+          "weight": "600"
+        },
+        {
+          "id": "gzjd:n7",
+          "name": "Neue Haas Grotesk Display 75 Bold",
+          "postscript_name": "NHaasGroteskDSPro-75Bd",
+          "style": "normal",
+          "weight": "700"
+        },
+        {
+          "id": "gzjd:n9",
+          "name": "Neue Haas Grotesk Display 95 Black",
+          "postscript_name": "NHaasGroteskDSPro-95Blk",
+          "style": "normal",
+          "weight": "900"
+        }
+      ]
+    },
+    {
+      "id": "vcsm",
+      "name": "Proxima Nova",
+      "foundry": "Mark Simonson Studio",
+      "source_url": "https://fonts.adobe.com/fonts/proxima-nova",
+      "api_url": "https://typekit.com/api/v1/json/families/vcsm",
+      "variations": [
+        {
+          "id": "vcsm:i1",
+          "name": "Proxima Nova Thin Italic",
+          "postscript_name": "ProximaNova-ThinIt",
+          "style": "italic",
+          "weight": "100"
+        },
+        {
+          "id": "vcsm:i3",
+          "name": "Proxima Nova Light Italic",
+          "postscript_name": "ProximaNova-LightIt",
+          "style": "italic",
+          "weight": "300"
+        },
+        {
+          "id": "vcsm:i4",
+          "name": "Proxima Nova Regular Italic",
+          "postscript_name": "ProximaNova-RegularIt",
+          "style": "italic",
+          "weight": "400"
+        },
+        {
+          "id": "vcsm:i5",
+          "name": "Proxima Nova Medium Italic",
+          "postscript_name": "ProximaNova-MediumIt",
+          "style": "italic",
+          "weight": "500"
+        },
+        {
+          "id": "vcsm:i6",
+          "name": "Proxima Nova Semibold Italic",
+          "postscript_name": "ProximaNova-SemiboldIt",
+          "style": "italic",
+          "weight": "600"
+        },
+        {
+          "id": "vcsm:i7",
+          "name": "Proxima Nova Bold Italic",
+          "postscript_name": "ProximaNova-BoldIt",
+          "style": "italic",
+          "weight": "700"
+        },
+        {
+          "id": "vcsm:i8",
+          "name": "Proxima Nova Extrabold Italic",
+          "postscript_name": "ProximaNova-ExtrabldIt",
+          "style": "italic",
+          "weight": "800"
+        },
+        {
+          "id": "vcsm:i9",
+          "name": "Proxima Nova Black Italic",
+          "postscript_name": "ProximaNova-BlackIt",
+          "style": "italic",
+          "weight": "900"
+        },
+        {
+          "id": "vcsm:n1",
+          "name": "Proxima Nova Thin",
+          "postscript_name": "ProximaNovaT-Thin",
+          "style": "normal",
+          "weight": "100"
+        },
+        {
+          "id": "vcsm:n3",
+          "name": "Proxima Nova Light",
+          "postscript_name": "ProximaNova-Light",
+          "style": "normal",
+          "weight": "300"
+        },
+        {
+          "id": "vcsm:n4",
+          "name": "Proxima Nova Regular",
+          "postscript_name": "ProximaNova-Regular",
+          "style": "normal",
+          "weight": "400"
+        },
+        {
+          "id": "vcsm:n5",
+          "name": "Proxima Nova Medium",
+          "postscript_name": "ProximaNova-Medium",
+          "style": "normal",
+          "weight": "500"
+        },
+        {
+          "id": "vcsm:n6",
+          "name": "Proxima Nova Semibold",
+          "postscript_name": "ProximaNova-Semibold",
+          "style": "normal",
+          "weight": "600"
+        },
+        {
+          "id": "vcsm:n7",
+          "name": "Proxima Nova Bold",
+          "postscript_name": "ProximaNova-Bold",
+          "style": "normal",
+          "weight": "700"
+        },
+        {
+          "id": "vcsm:n8",
+          "name": "Proxima Nova Extrabold",
+          "postscript_name": "ProximaNova-Extrabld",
+          "style": "normal",
+          "weight": "800"
+        },
+        {
+          "id": "vcsm:n9",
+          "name": "Proxima Nova Black",
+          "postscript_name": "ProximaNova-Black",
+          "style": "normal",
+          "weight": "900"
+        }
+      ]
+    },
+    {
+      "id": "hcpn",
+      "name": "Trade Gothic Next",
+      "foundry": "Monotype",
+      "source_url": "https://fonts.adobe.com/fonts/trade-gothic-next",
+      "api_url": "https://typekit.com/api/v1/json/families/hcpn",
+      "variations": [
+        {
+          "id": "hcpn:i3",
+          "name": "Trade Gothic Next Light Italic",
+          "postscript_name": "TradeGothicNextLTPro-LtIt",
+          "style": "italic",
+          "weight": "300"
+        },
+        {
+          "id": "hcpn:i4",
+          "name": "Trade Gothic Next Italic",
+          "postscript_name": "TradeGothicNextLTPro-It",
+          "style": "italic",
+          "weight": "400"
+        },
+        {
+          "id": "hcpn:i7",
+          "name": "Trade Gothic Next Bold Italic",
+          "postscript_name": "TradeGothicNextLTPro-BdIt",
+          "style": "italic",
+          "weight": "700"
+        },
+        {
+          "id": "hcpn:i8",
+          "name": "Trade Gothic Next Heavy Italic",
+          "postscript_name": "TradeGothicNextLTPro-HvIt",
+          "style": "italic",
+          "weight": "800"
+        },
+        {
+          "id": "hcpn:n3",
+          "name": "Trade Gothic Next Light",
+          "postscript_name": "TradeGothicNextLTPro-Lt",
+          "style": "normal",
+          "weight": "300"
+        },
+        {
+          "id": "hcpn:n4",
+          "name": "Trade Gothic Next Regular",
+          "postscript_name": "TradeGothicNextLTPro-Rg",
+          "style": "normal",
+          "weight": "400"
+        },
+        {
+          "id": "hcpn:n7",
+          "name": "Trade Gothic Next Bold",
+          "postscript_name": "TradeGothicNextLTPro-Bd",
+          "style": "normal",
+          "weight": "700"
+        },
+        {
+          "id": "hcpn:n8",
+          "name": "Trade Gothic Next Heavy",
+          "postscript_name": "TradeGothicNextLTPro-Hv",
+          "style": "normal",
+          "weight": "800"
+        }
+      ]
+    },
+    {
+      "id": "xwct",
+      "name": "Trajan Pro 3",
+      "foundry": "Adobe Originals",
+      "source_url": "https://fonts.adobe.com/fonts/trajan-pro-3",
+      "api_url": "https://typekit.com/api/v1/json/families/xwct",
+      "variations": [
+        {
+          "id": "xwct:n2",
+          "name": "Trajan Pro 3 Extra Light",
+          "postscript_name": "TrajanPro3-ExtraLight",
+          "style": "normal",
+          "weight": "200"
+        },
+        {
+          "id": "xwct:n3",
+          "name": "Trajan Pro 3 Light",
+          "postscript_name": "TrajanPro3-Light",
+          "style": "normal",
+          "weight": "300"
+        },
+        {
+          "id": "xwct:n4",
+          "name": "Trajan Pro 3 Regular",
+          "postscript_name": "TrajanPro3-Regular",
+          "style": "normal",
+          "weight": "400"
+        },
+        {
+          "id": "xwct:n6",
+          "name": "Trajan Pro 3 Semibold",
+          "postscript_name": "TrajanPro3-Semibold",
+          "style": "normal",
+          "weight": "600"
+        },
+        {
+          "id": "xwct:n7",
+          "name": "Trajan Pro 3 Bold",
+          "postscript_name": "TrajanPro3-Bold",
+          "style": "normal",
+          "weight": "700"
+        },
+        {
+          "id": "xwct:n9",
+          "name": "Trajan Pro 3 Black",
+          "postscript_name": "TrajanPro3-Black",
+          "style": "normal",
+          "weight": "900"
+        }
+      ]
+    },
+    {
+      "id": "ggjt",
+      "name": "Verdana",
+      "foundry": "Microsoft",
+      "source_url": "https://fonts.adobe.com/fonts/verdana",
+      "api_url": "https://typekit.com/api/v1/json/families/ggjt",
+      "variations": [
+        {
+          "id": "ggjt:i4",
+          "name": "Verdana Italic",
+          "postscript_name": "Verdana-Italic",
+          "style": "italic",
+          "weight": "400"
+        },
+        {
+          "id": "ggjt:i7",
+          "name": "Verdana Bold Italic",
+          "postscript_name": "Verdana-BoldItalic",
+          "style": "italic",
+          "weight": "700"
+        },
+        {
+          "id": "ggjt:n4",
+          "name": "Verdana Regular",
+          "postscript_name": "Verdana",
+          "style": "normal",
+          "weight": "400"
+        },
+        {
+          "id": "ggjt:n7",
+          "name": "Verdana Bold",
+          "postscript_name": "Verdana-Bold",
+          "style": "normal",
+          "weight": "700"
+        }
+      ]
+    }
+  ]
+}

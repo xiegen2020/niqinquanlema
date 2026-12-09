@@ -184,7 +184,7 @@ def test_builtin_catalog_schema_and_safety_boundaries() -> None:
     assert CATALOG_PATH.is_file(), "built-in catalog JSON must exist"
     data = json.loads(CATALOG_PATH.read_text(encoding="utf-8"))
     assert data["schema_version"] == "1.0"
-    assert data["catalog_version"] == "2026-12-02"
+    assert data["catalog_version"] == "2026-12-08"
 
     fonts = data["fonts"]
     foundries = data["commercial_risk_foundries"]
@@ -494,7 +494,7 @@ def test_exact_only_and_open_source_precedence_over_commercial_foundries() -> No
 
     catalog = FontCatalog.load_builtin()
     assert catalog.schema_version == "1.0"
-    assert catalog.catalog_version == "2026-12-02"
+    assert catalog.catalog_version == "2026-12-08"
     assert len(catalog.fonts) >= 100
     assert catalog.get_font("source-han-sans-sc") is not None
     assert catalog.get_font("non-existent-font-id") is None
@@ -851,7 +851,7 @@ def test_get_font_db_status_reports_counts_and_manual_hints(
     empty_dir = tmp_path / "empty_font_db"
     status = get_font_db_status(cache_dir=empty_dir)
     assert status["cache_dir"] == str(empty_dir)
-    assert status["catalog_version"] == "2026-12-02"
+    assert status["catalog_version"] == "2026-12-08"
     assert status["catalog_total"] >= 100
     assert status["by_category"]["open_source"] >= 60
     assert status["by_category"]["free_commercial_proprietary"] >= 20

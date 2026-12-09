@@ -176,13 +176,13 @@ ICON_PACKAGE_REGISTRY: dict[str, dict[str, Any]] = {
         "label": "Font Awesome Pro (商业付费库)",
         "license": "Font Awesome Pro Commercial License",
         "tier": "commercial_paid",
-        "note": "商业付费图标库，须持有有效商业席位订阅并在授权台账归档凭证",
+        "note": "商业付费图标库，须持有有效商业席位订阅并留存订阅凭证",
     },
     "@fortawesome/fontawesome-pro": {
         "label": "Font Awesome Pro (商业付费库)",
         "license": "Font Awesome Pro Commercial License",
         "tier": "commercial_paid",
-        "note": "商业付费图标库，须持有有效商业席位订阅并在授权台账归档凭证",
+        "note": "商业付费图标库，须持有有效商业席位订阅并留存订阅凭证",
     },
 }
 
@@ -1421,21 +1421,21 @@ def _tailored_attribution_or_mixed_recommendation(icon_source: str) -> str:
     if low == "thenounproject-cdn":
         return (
             "核实 The Noun Project 对应单枚图标的 CC-BY-3.0 署名要求，"
-            "或在 --rights-ledger 中补充 NounPro 商业授权购买凭证"
+            "或补充 NounPro 商业授权购买凭证"
         )
     if low == "flaticon-cdn":
         return (
             "核实 Flaticon 免费版显著署名要求，"
-            "或在 --rights-ledger 中补充 Flaticon Premium 商业订阅授权凭证"
+            "或补充 Flaticon Premium 商业订阅授权凭证"
         )
     if low == "fontawesome-kit-cdn":
         return (
             "核实 Font Awesome Kit 对应账号属于 Free（CC-BY-4.0 + 页面浏览量额度）还是 Pro 商业订阅，"
-            "并在 --rights-ledger 中补充对应凭证或改用自托管开源图标库"
+            "并留存对应凭证或改用自托管开源图标库"
         )
     if _is_fontawesome_source(icon_source):
         return "核对 Font Awesome Free 具体 LICENSE，保留 CC-BY-4.0 图标署名与 OFL 字体许可声明"
-    return "核对对应图标集具体 LICENSE，确认按适用协议保留署名与许可声明，或补充商业授权凭证至 --rights-ledger"
+    return "核对对应图标集具体 LICENSE，确认按适用协议保留署名与许可声明，或另行取得并留存商业授权凭证"
 
 
 def _extract_svg_embedded_licenses(svg_text: str) -> list[str]:
@@ -1976,7 +1976,7 @@ class IconInspectionDetector(Detector):
                             label = f"未收录 Iconify 图标集合引用（{prefix}:{icon_name}）"
                             declared_lic = None
                             brand_list = brands
-                            col_note = f"Iconify 图标集合 '{prefix}' 未在内置目录收录，须核验该集合实际开源/商业许可并在 --rights-ledger 登记"
+                            col_note = f"Iconify 图标集合 '{prefix}' 未在内置目录收录，须核验该集合实际的开源或商业许可并留存凭证"
                         _add_unique(
                             ("iconify", f"{prefix}:{icon_name}"),
                             self._template_for_tier(
@@ -2526,7 +2526,6 @@ class IconInspectionDetector(Detector):
                 # Check if explicitly cleared in resource-specific or exact-SHA256 standalone-icon rights ledger
                 match_basis = str(ev.get("ledger_match_basis") or "none")
                 declared_lic = template["license"].get("declared")
-                declared_lic_cat = classify_license_expression(declared_lic)
                 embedded_lic_list: list[str] = []
                 raw_emb_list = ev.get("embedded_declared_licenses")
                 if isinstance(raw_emb_list, list):
@@ -2561,7 +2560,7 @@ class IconInspectionDetector(Detector):
                         and match_basis != "path_candidate_only"
                     )
                     template["missing_evidence"] = [
-                        f"本地图标文件内嵌许可声明与当前使用场景冲突（{'；'.join(emb_triggers)}）；不得由外部台账或目录推断直接覆盖",
+                        f"本地图标文件内嵌许可声明与当前使用场景冲突（{'；'.join(emb_triggers)}）；不得由外部授权记录或目录推断直接覆盖",
                         *extra_invalid,
                     ]
                     template["recommendations"] = [
@@ -2637,7 +2636,7 @@ class IconInspectionDetector(Detector):
                             and not extra_invalid
                         )
                         template["missing_evidence"] = [
-                            f"图标授权台账或文件声明许可（{effective_lic_expr}）的所有可选分支均与当前使用场景冲突；不得仅凭布尔标记覆盖 NC/ND 限制",
+                            f"图标授权记录或文件声明许可（{effective_lic_expr}）的所有可选分支均与当前使用场景冲突；不得仅凭布尔标记覆盖 NC/ND 限制",
                             *extra_invalid,
                         ]
                         template["recommendations"] = [
@@ -2719,7 +2718,7 @@ class IconInspectionDetector(Detector):
                             f"图标声明许可（{declared_lic}）的所有可选分支均与当前使用场景冲突"
                         ]
                         template["recommendations"] = [
-                            "替换为允许当前商业/修改分发场景的开源或商业授权图标，或另行取得权利人书面授权并写入 --rights-ledger"
+                            "替换为允许当前商业/修改分发场景的开源或商业授权图标，或另行取得并留存权利人书面授权"
                         ]
                         out_list.append(template)
                         continue
@@ -2729,15 +2728,15 @@ class IconInspectionDetector(Detector):
                     template["risk"] = "high" if usage.commercial_use == "yes" else "medium"
                     template["license"]["conditions"] = ["commercial_license_required"]
                     template["missing_evidence"] = [
-                        note or f"检测到商业付费图标资源（{icon_source}），授权台账中未查到有效商业席位或订阅凭证"
+                        note or f"检测到商业付费图标资源（{icon_source}），未查到有效的商业席位或订阅凭证"
                     ]
                     if icon_source.lower() == "flaticon-cdn":
                         template["recommendations"] = [
-                            "核实 Flaticon 免费版显著署名要求，或在 --rights-ledger 中补充 Flaticon Premium 商业订阅授权凭证；也可替换为 Lucide（ISC）/ Heroicons（MIT）/ Tabler（MIT）/ Remix Icon（Apache-2.0）等开源商用图标库"
+                            "核实 Flaticon 免费版显著署名要求，或补充 Flaticon Premium 商业订阅授权凭证；也可替换为 Lucide（ISC）/ Heroicons（MIT）/ Tabler（MIT）/ Remix Icon（Apache-2.0）等开源商用图标库"
                         ]
                     else:
                         template["recommendations"] = [
-                            "在 --rights-ledger 中补充商业图标库订阅/席位凭证，或替换为 Lucide（ISC）/ Heroicons（MIT）/ Tabler（MIT）/ Remix Icon（Apache-2.0）等开源商用图标库"
+                            "补充商业图标库订阅/席位凭证，或替换为 Lucide（ISC）/ Heroicons（MIT）/ Tabler（MIT）/ Remix Icon（Apache-2.0）等开源商用图标库"
                         ]
                 elif tier == "per_icon_author_risk":
                     template["status"] = "needs_information"
@@ -2803,7 +2802,7 @@ class IconInspectionDetector(Detector):
                         note or f"代码引用了自定义/本地图标文件（{icon_source}），缺少原创设计稿或第三方图库授权凭证"
                     ]
                     template["recommendations"] = [
-                        "确认该本地图标是团队原创（保留设计源文件）或补充第三方来源与商用授权至 --rights-ledger"
+                        "确认该本地图标是团队原创（保留设计源文件）或补充第三方来源与商用授权凭证"
                     ]
 
                 out_list.append(template)

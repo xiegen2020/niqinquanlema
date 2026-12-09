@@ -24,6 +24,7 @@ from .governance import PolicyConfig, WaiverRegistry, evaluate_fail_on
 from .inventory import InventoryItem, scan_inventory, sha256_file
 from .models import Asset, ErrorRecord, Finding, UsageContext, make_finding_id
 from .report import write_reports
+from .report_bundle import write_markdown_report_bundle
 from .rights_taxonomy import infer_rights_implicated
 from .snapshot import SnapshotError, fetch_url_snapshot, looks_like_http_url, sanitize_url_for_report
 from .spdx_export import write_spdx_document
@@ -224,6 +225,7 @@ class ScanEngine:
         include_paths: set[str] | None = None,
         jobs: int = 1,
         search_provider_status: dict[str, Any] | None = None,
+        report_dir: Path | None = None,
     ) -> None:
         self.detectors = tuple(detectors)
         self.allow_network = allow_network
@@ -239,6 +241,7 @@ class ScanEngine:
         self.include_paths = include_paths
         self.jobs = max(1, int(jobs))
         self.search_provider_status = search_provider_status
+        self.report_dir = report_dir.absolute() if report_dir is not None else None
 
     def run(
         self,
@@ -262,6 +265,8 @@ class ScanEngine:
                 raise ValueError(f"input_not_found: {resolved_local_path}")
             if resolved_local_path.is_dir() and resolved_local_path == output_root:
                 raise ValueError("output directory must not equal the scan root")
+            if self.report_dir is not None and resolved_local_path.is_dir() and resolved_local_path == self.report_dir:
+                raise ValueError("report directory must not equal the scan root")
 
         output_root.mkdir(parents=True, exist_ok=True)
         run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ") + "-" + uuid.uuid4().hex[:8]
@@ -352,6 +357,7 @@ class ScanEngine:
                 inventory = scan_inventory(
                     resolved_local_path,
                     output_root,
+                    excluded_paths=[self.report_dir] if self.report_dir is not None else (),
                     include_paths=self.include_paths,
                 )
                 errors.extend(inventory.errors)
@@ -443,6 +449,7 @@ class ScanEngine:
                             "audio_role": meta.get("audio_role"),
                             "source_role": meta.get("source_role"),
                             "derived_from_video": meta.get("derived_from_video"),
+                            "used_on_video_timeline": meta.get("used_on_video_timeline"),
                             "separation_method": meta.get("separation_method"),
                             "narration_transcript_dispatched": meta.get("narration_transcript_dispatched"),
                             "narration_asr_status": meta.get("narration_asr_status"),
@@ -786,6 +793,38 @@ class ScanEngine:
                     findings=findings,
                 )
                 sarif_path = str(s_file)
+            run_bundle_dir = write_markdown_report_bundle(
+                run_dir / "report",
+                run_id=run_id,
+                input_label=str(raw_input_label),
+                status=status,
+                context=context,
+                assets=assets,
+                findings=findings,
+                errors=errors,
+                warnings=warnings,
+                detectors_manifest=detectors_manifest,
+                asset_paths_by_id=asset_paths_by_id,
+                run_dir=run_dir,
+                input_root=resolved_local_path if (resolved_local_path and resolved_local_path.is_dir()) else None,
+            )
+            primary_bundle_dir = run_bundle_dir
+            if self.report_dir is not None and self.report_dir != run_bundle_dir:
+                primary_bundle_dir = write_markdown_report_bundle(
+                    self.report_dir,
+                    run_id=run_id,
+                    input_label=str(raw_input_label),
+                    status=status,
+                    context=context,
+                    assets=assets,
+                    findings=findings,
+                    errors=errors,
+                    warnings=warnings,
+                    detectors_manifest=detectors_manifest,
+                    asset_paths_by_id=asset_paths_by_id,
+                    run_dir=run_dir,
+                    input_root=resolved_local_path if (resolved_local_path and resolved_local_path.is_dir()) else None,
+                )
             finished_at = _utc_now()
             _atomic_json(
                 run_dir / "run.json",
@@ -803,6 +842,7 @@ class ScanEngine:
                 "failure_count": len(errors),
                 "detectors_run": actually_run_detectors,
                 "report_path": str(run_dir / "report.md"),
+                "report_bundle_dir": str(primary_bundle_dir),
                 "web_search_queries_path": str(run_dir / "web-search-queries.json"),
             }
             if spdx_path:

@@ -7,11 +7,12 @@ import re
 from typing import TYPE_CHECKING, Any
 
 from .. import __version__
+from ..commercial_fonts import commercial_catalog_fingerprint, lookup_commercial_font
 from ..font_catalog import (
-    TARGET_NAME_IDS,
+    TARGET_NAME_IDS as TARGET_NAME_IDS,
     FontCatalog,
     LocalFontIndex,
-    parse_sfnt_name_table_stdlib,
+    parse_sfnt_name_table_stdlib as parse_sfnt_name_table_stdlib,
     read_font_name_summary,
 )
 from ..ledger import FontWhitelist, _check_string_list_scope
@@ -27,6 +28,56 @@ DEMO_OR_PERSONAL_RE = re.compile(
     re.IGNORECASE,
 )
 SUBSET_HINT_RE = re.compile(r"(subset|pyftsubset|fonttools\s+subset)", re.IGNORECASE)
+_FONT_OFL_11_RE = re.compile(
+    r"(?:sil\s+open\s+font\s+license(?:,\s*version\s*1\.1|\s+1\.1)?|\bofl[-\s]*1\.1\b|"
+    r"scripts\.sil\.org/ofl|openfontlicense\.org)",
+    re.IGNORECASE,
+)
+_FONT_OFL_10_RE = re.compile(
+    r"(?:sil\s+open\s+font\s+license(?:,\s*version\s*1\.0|\s+1\.0)|\bofl[-\s]*1\.0\b)",
+    re.IGNORECASE,
+)
+_FONT_APACHE_20_RE = re.compile(
+    r"(?:apache\s+license(?:,\s*version\s*2\.0|\s+2\.0)?|\bapache[-\s]*2\.0\b|apache\.org/licenses/license-2\.0)",
+    re.IGNORECASE,
+)
+_FONT_MIT_RE = re.compile(r"(?:\bmit\s+license\b|permission\s+is\s+hereby\s+granted,\s*free\s+of\s+charge)", re.IGNORECASE)
+_FONT_UBUNTU_RE = re.compile(r"(?:ubuntu\s+font\s+licen[cs]e|\bubuntu-font-1\.0\b)", re.IGNORECASE)
+_FONT_CC0_RE = re.compile(r"(?:\bcc0[-\s]*1\.0\b|creativecommons\.org/publicdomain/zero/1\.0)", re.IGNORECASE)
+_FONT_GPL_FONT_EXC_RE = re.compile(r"gnu\s+general\s+public\s+license.*font\s+exception", re.IGNORECASE | re.DOTALL)
+
+
+def _extract_spdx_from_font_name_table(
+    license_description: str | None,
+    license_url: str | None,
+    *,
+    has_demo_or_personal: bool = False,
+) -> str | None:
+    """Normalize standard open font license strings in SFNT nameID 13/14 to canonical SPDX identifiers.
+
+    This populates `license.declared` and `evidence.name_table_license_spdx` ONLY — it NEVER sets
+    `license.detected` or `license.concluded` (which strictly require official SHA-256 verification).
+    """
+    if has_demo_or_personal:
+        return None
+    blob = " ".join(s.strip() for s in (license_description or "", license_url or "") if s and s.strip())
+    if not blob:
+        return None
+    if _FONT_OFL_10_RE.search(blob) and "1.1" not in blob:
+        return "OFL-1.0"
+    if _FONT_OFL_11_RE.search(blob):
+        return "OFL-1.1"
+    if _FONT_APACHE_20_RE.search(blob):
+        return "Apache-2.0"
+    if _FONT_UBUNTU_RE.search(blob):
+        return "Ubuntu-Font-1.0"
+    if _FONT_GPL_FONT_EXC_RE.search(blob):
+        return "GPL-2.0-or-later WITH Font-exception-2.0" if "version 2" in blob.lower() else "GPL-3.0-or-later WITH Font-exception-2.0"
+    if _FONT_CC0_RE.search(blob):
+        return "CC0-1.0"
+    if _FONT_MIT_RE.search(blob):
+        return "MIT"
+    return None
 
 SAFE_OPEN_FONT_RECOMMENDATIONS = (
     "安全替换建议：使用经逐字体审核的开放字体重新排版，例如 Noto Sans CJK SC（SIL OFL 1.1）或 Google Fonts 中已核验哈希与 LICENSE 的具体版本字体，并重新检测实际字体文件。"
@@ -429,7 +480,11 @@ def _evaluate_unmatched_entry(
             f"命中内置参考字库词典（{catalog_match.get('label')}，参考许可 {catalog_match.get('reference_license')}）：{catalog_match.get('note')}"
         )
 
-    template["status"] = "needs_information"
+    catalog_references = template["evidence"].get("commercial_catalog_matches", [])
+    if catalog_references:
+        reference = catalog_references[0]
+        missing_items.insert(0, f"名称命中商业字体名录（{reference['family']}），具体字体来源与使用授权待核实")
+    template["status"] = "candidate_match" if catalog_references else "needs_information"
     template["risk"] = "medium"
     template["missing_evidence"] = missing_items
     template["recommendations"] = [
@@ -468,9 +523,10 @@ class FontInspectionDetector(Detector):
             config={
                 "whitelist_fingerprint": self.font_whitelist.fingerprint(),
                 "catalog_version": self.catalog.catalog_version,
+                "commercial_catalog_fingerprint": commercial_catalog_fingerprint(),
                 "local_index_fingerprint": self.local_index.fingerprint(),
             },
-            rules_version="font-rules-2026-12-v13",
+            rules_version="font-rules-2026-12-v14",
         )
 
     def check_available(self) -> AvailabilityResult:
@@ -543,29 +599,51 @@ class FontInspectionDetector(Detector):
             )
 
             if parsed.get("failed"):
-                failed_asset_ids.append(asset.asset_id)
-                font_errors.append(
-                    {
-                        "code": "font_parse_failed",
-                        "path": asset.path,
-                        "message": parsed.get("failure_reason") or "字体元数据解析失败",
-                        "retryable": True,
+                fail_reason = str(parsed.get("failure_reason") or "")
+                emb_name = str(asset.metadata.get("font_name") or "").strip()
+                if (
+                    asset.metadata.get("embedded_in_document")
+                    and emb_name
+                    and "name table" in fail_reason.lower()
+                ):
+                    parsed = {
+                        "tool": f"{parsed.get('tool') or 'sfnt'}+document-font-descriptor",
+                        "version": parsed.get("version") or __version__,
+                        "failed": False,
+                        "failure_reason": None,
+                        "summary": {
+                            "postscript_name": emb_name,
+                            "full_name": emb_name,
+                            "family": emb_name.split("-", 1)[0],
+                        },
+                        "raw_records": {},
+                        "subset_embedded": True,
+                        "name_table_stripped_in_subset": True,
                     }
-                )
-                findings_by_asset.setdefault(asset.asset_id, []).append(
-                    {
-                        "method": "font_file_parse",
-                        "status": "not_detectable",
-                        "risk": "not_assessable",
-                        "_skip_policy": True,
-                        "evidence": {"failure_reason": parsed.get("failure_reason")},
-                        "missing_evidence": [parsed.get("failure_reason") or "字体元数据解析失败"],
-                        "recommendations": [
-                            "安装 `fonttools`（WOFF2 另需 `brotli`）以解析该字体格式，或改用已审核开放字体重新排版"
-                        ],
-                    }
-                )
-                continue
+                else:
+                    failed_asset_ids.append(asset.asset_id)
+                    font_errors.append(
+                        {
+                            "code": "font_parse_failed",
+                            "path": asset.path,
+                            "message": fail_reason or "字体元数据解析失败",
+                            "retryable": True,
+                        }
+                    )
+                    findings_by_asset.setdefault(asset.asset_id, []).append(
+                        {
+                            "method": "font_file_parse",
+                            "status": "not_detectable",
+                            "risk": "not_assessable",
+                            "_skip_policy": True,
+                            "evidence": {"failure_reason": fail_reason},
+                            "missing_evidence": [fail_reason or "字体元数据解析失败"],
+                            "recommendations": [
+                                "安装 `fonttools`（WOFF2 另需 `brotli`）以解析该字体格式，或改用已审核开放字体重新排版"
+                            ],
+                        }
+                    )
+                    continue
 
             summary = parsed.get("summary", {})
             lic_desc = summary.get("license_description")
@@ -589,7 +667,16 @@ class FontInspectionDetector(Detector):
                         lic_desc = f"{lic_desc} AND {f_lic.strip()}"
             combined_text = " ".join(text_parts)
             has_demo_or_personal = bool(DEMO_OR_PERSONAL_RE.search(combined_text))
-            has_subset_hint = bool(SUBSET_HINT_RE.search(combined_text))
+            has_subset_hint = bool(
+                SUBSET_HINT_RE.search(combined_text)
+                or parsed.get("subset_embedded")
+                or asset.metadata.get("subset_embedded")
+            )
+            name_table_spdx = _extract_spdx_from_font_name_table(
+                lic_desc,
+                lic_url,
+                has_demo_or_personal=has_demo_or_personal,
+            )
             catalog_match = self.catalog.match_metadata(summary)
             # For TTC/OTC collections, check every parsed face so a commercial face inside a collection is never missed
             if (not catalog_match or not catalog_match.get("commercial_foundry_hit")) and parsed.get("collection_faces"):
@@ -604,6 +691,11 @@ class FontInspectionDetector(Detector):
             commercial_foundry_hit = bool(
                 catalog_match and catalog_match.get("commercial_foundry_hit")
             )
+            commercial_reference = None
+            for field in ("postscript_name", "full_name", "family"):
+                commercial_reference = lookup_commercial_font(summary.get(field) or "")
+                if commercial_reference:
+                    break
 
             matched_entry: dict[str, Any] | None = None
             if wl_entry is not None:
@@ -625,6 +717,8 @@ class FontInspectionDetector(Detector):
                 coverage_db = "local-font-candidate-index"
             elif catalog_match is not None:
                 coverage_db = "builtin-font-catalog+name-table"
+            elif commercial_reference is not None:
+                coverage_db = "commercial-font-catalog+name-table"
             else:
                 coverage_db = "font-name-table-only"
 
@@ -654,7 +748,8 @@ class FontInspectionDetector(Detector):
                         "landing_page": matched_entry.get("source_url") if matched_entry else None,
                     },
                     "license": {
-                        "declared": lic_desc
+                        "declared": name_table_spdx
+                        or lic_desc
                         or (matched_entry.get("license") if matched_entry else None),
                         "detected": matched_entry.get("license") if matched_entry else None,
                         "concluded": None,
@@ -667,6 +762,29 @@ class FontInspectionDetector(Detector):
                         "raw_score": None,
                         "calibrated_confidence": None,
                         "parser_tool": parsed.get("tool"),
+                        **({"font_format": parsed.get("font_format")} if parsed.get("font_format") else {}),
+                        **({"name_table_license_spdx": name_table_spdx} if name_table_spdx else {}),
+                        **(
+                            {
+                                "document_font_provenance": {
+                                    k: asset.metadata[k]
+                                    for k in (
+                                        "page_num",
+                                        "pdf_object_ref",
+                                        "pdf_stream_key",
+                                        "pdf_font_subtype",
+                                        "base_font",
+                                        "font_name",
+                                        "eot_unwrapped",
+                                        "eot_compressed",
+                                        "deobfuscated_odttf",
+                                    )
+                                    if asset.metadata.get(k) is not None
+                                }
+                            }
+                            if asset.metadata.get("embedded_in_document")
+                            else {}
+                        ),
                         "name_table_summary": summary,
                         "whitelist_entry": matched_entry,
                         "local_index_entry": idx_entry,
@@ -674,6 +792,7 @@ class FontInspectionDetector(Detector):
                         "has_subset_hint": has_subset_hint,
                         "builtin_font_catalog_match": catalog_match,
                         "commercial_foundry_hit": commercial_foundry_hit,
+                        "commercial_catalog_matches": [commercial_reference] if commercial_reference else [],
                         "candidate_reference_license": reference_license,
                         "candidate_reference_name": reference_name,
                     },

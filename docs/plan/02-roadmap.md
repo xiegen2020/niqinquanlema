@@ -15,7 +15,7 @@
 - [x] 实现全局使用场景采集和第三方上传开关。
 - [x] 定义 `assets.jsonl`、`findings.jsonl` 和原始证据目录。
 - [x] 定义检测器插件接口、版本记录和错误模型。
-- [x] 实现统一 Markdown 报告和人工复核清单。
+- [x] 实现统一 Markdown 报告、风险优先型 Markdown 审查报告文件夹（`README.md` 一屏风险总览 + `details.md` 按素材聚合卡片 + `ai-review.md` 置顶 AI 二审 + `appendix/audit-metadata.md` 技术附录 + `evidence/` 视觉证据副本）和人工复核清单。
 - [x] 建立工具、规则、模型、字体和数据库的许可登记格式。
 
 ### 验收
@@ -37,8 +37,8 @@
 
 ### 完整依赖版本
 
-- [x] 支持纯离线锁文件传递依赖解析（`package-lock.json` / `pnpm-lock.yaml` / `Cargo.lock` / `go.sum` / `uv.lock` / `poetry.lock` / `composer.lock` 及本地 `node_modules`/`vendor`/`.venv`）；重型跨生态源码拉取仍可按需对接 ORT。
-- [x] 配置允许、禁止、需复核的许可证、项目例外（`--policy`）与 SHA-256 防篡改人工豁免闭环（`--waivers` / `waiver apply` / `--fail-on`）。
+- [x] 支持纯离线锁文件传递依赖解析（`package-lock.json` / `pnpm-lock.yaml` / `Cargo.lock` / `go.sum` / `uv.lock` / `poetry.lock` / `composer.lock` / Maven `pom.xml` / Gradle `gradle.lockfile` & `verification-metadata.xml` / NuGet `packages.lock.json` / SwiftPM `Package.resolved` / CocoaPods `Podfile.lock` 及工作区内本地依赖缓存目录）；重型跨生态源码拉取仍可按需对接 ORT。
+- [x] 配置允许、禁止、需复核的许可证、项目例外（`--policy`）与 SHA-256 防篡改人工豁免闭环（`--waivers` / `waiver apply` / `--fail-on`），提供幂等 `pr-comment` 子命令与 GitHub Actions PR 门禁模板。
 - [x] 按需生成 SPDX 2.3、CycloneDX 1.5、`THIRD-PARTY-NOTICES.md` 与 SARIF 2.1.0（`--export-all`）。
 - [ ] 容器场景再评估 Syft，安全扫描场景再评估 Trivy，不默认叠加。
 
@@ -51,7 +51,7 @@
 
 ## 4. 第二阶段：文章与博客
 
-- [x] 文件输入接入 Docling，网页正文接入 Trafilatura（内置纯标准库 DOM/Markdown/DOCX 兜底，装有开源包时自动启用）。
+- [x] 文件输入接入 Docling，网页正文接入 Trafilatura（内置纯标准库 DOM/Markdown/DOCX/PPTX/PDF 兜底，装有开源包时自动启用）；支持扫描版图像 PDF 离线 RapidOCR 自动补全正文，并提取 PDF/DOCX/PPTX 内嵌字库（含 OOXML `.odttf` 反混淆）回流 `font_inspect`。
 - [x] 从原始 DOM 单独提取链接、引文块、图片、图注和音视频元素，并将内嵌媒体回流素材清单。
 - [x] 用 Extruct（及内置 JSON-LD/OG/Dublin Core 提取器）保存作者、creator、license、sameAs 等结构化声明及作用域。
 - [x] 抽取有辨识度的特征句，记录查询词、时间、语言和引擎。
@@ -91,7 +91,7 @@
 
 ### 图片
 
-- [x] 优先用 ExifTool 提取 EXIF／IPTC／XMP 元数据，并内置 PNG/JPEG/SVG/XMP 纯标准库解析兜底。
+- [x] 优先用 ExifTool 提取 EXIF／IPTC／XMP 元数据，并内置 PNG/JPEG/SVG/XMP 纯标准库解析兜底；内置离线商业图库水印检测（水平与 ±35° 斜铺半透明水印 + 元数据图库署名核验）。
 - [x] 接入 `c2patool` 离线模式保存 C2PA 解析与验证原始报告，显式控制网络行为。
 - [x] 用 ImageHash 做本地近重复预分组，无依赖时回退精确 SHA-256 重复分组。
 - [x] 建立来源 URL、落地页、作者、许可版本、署名文本和授权凭证台账（`--rights-ledger`）。
@@ -103,7 +103,7 @@
 - [x] 优先用 fontTools（并内置 TTF/OTF SFNT 纯标准库兜底）读取 `nameID 0/1/4/8/9/11/13/14` 等原始字段。
 - [x] 对字体文件计算 SHA-256，与官方版本、许可证、Reserved Font Name 和来源 URL 绑定（`--font-whitelist`）。
 - [x] 逐字体 SHA-256 白名单审核机制，不全库无差别放行、不凭 `nameID 13` 字符串放行。
-- [x] 提供 B 线画面字体候选保守判定规则与“重新排版为已核验开放字体（Noto CJK / Google Fonts）”安全替换建议，严格禁用 Mixfont Lens / Fontina 等非商用权重。
+- [x] 提供 B 线画面字体候选保守判定规则与“重新排版为已核验开放字体（Noto CJK / Google Fonts）”安全替换建议，严格禁用 Mixfont Lens / Fontina 等非商用权重；扩展内置免费商用字体目录至 112 款（63 款直连同步源），支持可变字体多字重渲染、CJK 同源字族归并、显式只读本机系统商业字体负锚点（`--check-system-commercial-fonts`，支持 `.ttf`/`.ttc`）与显式纯离线近分重排（`--enable-fontdna`，`ClosedBrain/FontDNA-V2` MIT 模型卡，登记为 `review_required` 且绝不抬高几何分数或放宽低风险门槛）。
 
 ### 验收
 
@@ -123,6 +123,7 @@
 - [x] 每个事件／采样点选出代表时间戳，并从原视频按 PTS 重取全分辨率 PNG 帧。
 - [x] 音轨、字幕文本与原分辨率代表帧通过引擎派生流转自动复用音频、文章和图片检测器。
 - [x] 汇总跨模态时间轴事件并输出统一报告（及可选 SPDX 2.3 导出）。
+- [x] 拆包尚未导出的剪辑工程（`editing_project_inspect`）：Premiere `.prproj`、剪映/CapCut 明文草稿、FCPXML、MLT（Kdenlive/Shotcut），把引用素材经 `parent_asset_id` 回流视频、音频、图片、字体与文章检测器，并盘点本机缺失、未读取的媒体、素材库资源与字体引用；读取画面文字的字体与文案（Premiere 旧版标题 / 文字图层 / 字幕轨 / 模板文字控件，After Effects `.aep` 与 `.mogrt` / `.aegraphic` 模板的文字图层，不再当视频送检）；DaVinci Resolve / VEGAS 等私有格式输出替代路径。
 
 ### 验收
 
@@ -130,6 +131,9 @@
 - 不只依赖场景切换，避免漏掉同一镜头内持续变化的字幕。
 - OCR 字幕与文本字幕轨可标疑似对应，首版不擅自删除其中一方。
 - 不自动擦除、替换烧录文字，不修改原视频。
+- 工程文件只记录引用关系，不证明授权；加密草稿（剪映 6.0+）与私有格式工程如实标为不可检测并给出替代路径，不解密、不臆测内容；读不出的标题 / 字幕数据只报告“无法按已知格式解读”，不猜测字体。
+- 默认只读取扫描根目录内的引用素材，根目录之外的引用须 `--follow-project-media` 显式开启，且永不跟随网络/UNC 路径。
+- 只在素材箱、未上时间轴的素材只进清单：不读取、不产生缺失/未读取告警；时间轴结构未被识别时不断言“未使用”。
 
 ## 8. 合规与质量门
 

@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import platform
 import sys
+from typing import Any
 
 from . import __version__
 from .audio_recognition import load_audio_recognition_config
@@ -14,8 +15,15 @@ from .detectors.audio_inspect import find_local_whisper_model
 from .detectors.cli_tool import probe_external_tools, probe_optional_python_packages
 from .detectors.ffmpeg_utils import inspect_ffmpeg_build
 from .detectors.font_inspect import parse_font_metadata
+from .detectors.screen_font_enhancers import (
+    SYSTEM_COMMERCIAL_ANCHORS_ENV_VAR,
+    discover_system_commercial_anchors,
+    find_local_fontdna_model,
+)
+from .commercial_fonts import lookup_commercial_font
 from .detectors.registry import TOPOLOGICAL_ORDER, resolve_detectors
 from .engine import ScanEngine, ScanRunError
+from .exports import build_pr_comment_markdown, write_pr_comment_markdown
 from .font_catalog import (
     FontCatalog,
     LocalFontIndex,
@@ -34,9 +42,21 @@ from .governance import (
 from .inventory import guess_mime, kind_for, resolve_git_changed_paths, sha256_file
 from .ledger import FontWhitelist, LyricsCorpus, RightsLedger
 from .models import SCHEMA_VERSION, UsageContext
+from .report_bundle import write_markdown_report_bundle_from_run_dir
 from .rights_taxonomy import NETWORK_CAPABILITY_MATRIX
 from .search_providers import load_search_provider_config, validate_local_path
 from .snapshot import looks_like_http_url
+
+
+def _print_json(payload: object, *, sort_keys: bool = False) -> None:
+    output = json.dumps(payload, ensure_ascii=False, sort_keys=sort_keys)
+    encoding = getattr(sys.stdout, "encoding", None)
+    if encoding:
+        try:
+            output.encode(encoding)
+        except UnicodeEncodeError:
+            output = json.dumps(payload, ensure_ascii=True, sort_keys=sort_keys)
+    print(output)
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -45,11 +65,15 @@ def _parser() -> argparse.ArgumentParser:
     scan = subcommands.add_parser("scan", help="Inventory and precheck a local path or public blog URL")
     scan.add_argument("path", help="Local file/directory path, or http(s) URL (requires dual network consent)")
     scan.add_argument("--output", default="rights-precheck-output")
+    scan.add_argument(
+        "--report-dir",
+        help="Export a standalone Markdown report with a risk overview, evidence, AI review, and an audit appendix",
+    )
     scan.add_argument("--context")
     scan.add_argument(
         "--detectors",
         default="auto",
-        help="Detector selection: auto (default), none, all, code, icons, articles, audio, images, fonts, screen_font, video, or comma-separated list",
+        help="Detector selection: auto (default), none, all, code, icons, articles, audio, images, photoshop, fonts, screen_font, video, editing_project, or comma-separated list",
     )
     scan.add_argument(
         "--reference-corpus",
@@ -78,7 +102,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     scan.add_argument(
         "--rights-ledger",
-        help="Optional JSON authorization ledger for audio (recording + composition + sync), icons, images, and asset rights verification",
+        help="Optional (advanced) JSON authorization ledger for audio (recording + composition + sync), icons, images, and asset rights verification; see references/input-contracts.md section 2",
     )
     scan.add_argument(
         "--font-whitelist",
@@ -87,6 +111,16 @@ def _parser() -> argparse.ArgumentParser:
     scan.add_argument(
         "--font-corpus-dir",
         help="Optional local directory of free-commercial font files (.ttf/.otf) to mount for offline SHA-256 verification and screen glyph comparison",
+    )
+    scan.add_argument(
+        "--check-system-commercial-fonts",
+        action="store_true",
+        help="Read-only local comparison against OS-bundled commercial system fonts (never bundled/whitelisted) to suppress false free-font candidates and flag likely commercial system fonts",
+    )
+    scan.add_argument(
+        "--enable-fontdna",
+        action="store_true",
+        help="Explicit opt-in to run locally cached ClosedBrain/FontDNA-V2 ONNX tie-break reranking on tight screen-font candidates (strictly offline, never downloads)",
     )
     scan.add_argument(
         "--export-spdx",
@@ -149,6 +183,15 @@ def _parser() -> argparse.ArgumentParser:
         help="Explicit opt-in to use locally installed offline Demucs (requires RIGHTS_PRECHECK_DEMUCS_REPO local weights; default uses free built-in FFmpeg isolation)",
     )
     scan.add_argument(
+        "--follow-project-media",
+        action="store_true",
+        help=(
+            "Explicit opt-in to read media referenced by editing projects (Premiere .prproj, CapCut/JianYing drafts, "
+            "FCPXML, MLT) that live OUTSIDE the scan root; network/UNC paths are never followed. Off by default: "
+            "such references are only listed"
+        ),
+    )
+    scan.add_argument(
         "--allow-lyrics-search",
         action="store_true",
         help="Explicit opt-in to query free public LRCLIB lyrics API (EXCLUDED by default; also requires dual network consent)",
@@ -174,6 +217,12 @@ def _parser() -> argparse.ArgumentParser:
         help="Show built-in free-commercial font catalog and local indexed font cache status",
     )
     fdb_status.add_argument("--dir", help="Optional local font DB cache directory override")
+
+    fdb_lookup = font_db_sub.add_parser(
+        "commercial-lookup",
+        help="Find a family or PostScript name in the bundled commercial font reference catalog (offline)",
+    )
+    fdb_lookup.add_argument("name", help="Exact family, style, or PostScript name")
 
     fdb_list = font_db_sub.add_parser(
         "list",
@@ -225,7 +274,7 @@ def _parser() -> argparse.ArgumentParser:
     # Scaffold subcommands: ledger, whitelist, waiver
     ledger_cmd = subcommands.add_parser(
         "ledger",
-        help="Initialize or add SHA-256-bound records to a --rights-ledger JSON file",
+        help="Advanced: initialize or add SHA-256-bound records to a --rights-ledger JSON file",
     )
     ledger_sub = ledger_cmd.add_subparsers(dest="ledger_command", required=True)
     l_init = ledger_sub.add_parser("init", help="Create a blank rights-ledger JSON file")
@@ -274,6 +323,25 @@ def _parser() -> argparse.ArgumentParser:
     w_apply.add_argument("--assets-jsonl", help="Optional assets.jsonl for SHA-256 binding (auto-detected if sibling)")
     w_apply.add_argument("--reviewer", default="manual-reviewer", help="Default reviewer identity")
     w_apply.add_argument("--expires-at", help="Optional default expiration date (YYYY-MM-DD)")
+
+    pr_cmd = subcommands.add_parser(
+        "pr-comment",
+        help="Render an idempotent Markdown PR review comment from a completed scan run directory",
+    )
+    pr_cmd.add_argument("--run-dir", required=True, help="Scan output root or specific run directory containing findings.jsonl")
+    pr_cmd.add_argument("--output", help="Optional Markdown file path to write (prints to stdout when omitted)")
+    pr_cmd.add_argument("--max-rows", type=int, default=30, help="Maximum rows per table section (default: 30)")
+    pr_cmd.add_argument(
+        "--include-context-only",
+        action="store_true",
+        help="Also include untouched root context-only findings from incremental scans",
+    )
+    rb_cmd = subcommands.add_parser(
+        "report-bundle",
+        help="Generate or export a standalone Markdown review report folder from a completed scan run directory",
+    )
+    rb_cmd.add_argument("--run-dir", required=True, help="Scan output root or specific run directory containing findings.jsonl")
+    rb_cmd.add_argument("--output", required=True, help="Target directory for the Markdown review report folder")
     return parser
 
 
@@ -288,13 +356,17 @@ def _context(path: str | None) -> UsageContext:
 def _run_font_db(args: argparse.Namespace) -> int:
     subcmd = args.font_db_command
     try:
+        if subcmd == "commercial-lookup":
+            _print_json({"query": args.name, "match": lookup_commercial_font(args.name)})
+            return 0
+
         if subcmd == "status":
             cache_dir = _validate_font_local_path(args.dir, label="font db dir") if args.dir else None
             if cache_dir is not None and cache_dir.exists() and not cache_dir.is_dir():
                 print(f"font_db_error: font db dir is not a directory: {cache_dir}", file=sys.stderr)
                 return 3
             payload = get_font_db_status(cache_dir=cache_dir)
-            print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
+            _print_json(payload, sort_keys=True)
             return 0
 
         if subcmd == "list":
@@ -327,7 +399,7 @@ def _run_font_db(args: argparse.Namespace) -> int:
                 "indexed_records_count": index.indexed_records_count,
                 "fonts": fonts_out,
             }
-            print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
+            _print_json(payload, sort_keys=True)
             return 0
 
         if subcmd == "sync":
@@ -346,7 +418,7 @@ def _run_font_db(args: argparse.Namespace) -> int:
                 families=families,
                 cache_dir=cache_dir,
             )
-            print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+            _print_json(result, sort_keys=True)
             if result.get("errors"):
                 return 4
             return 0
@@ -371,7 +443,7 @@ def _run_font_db(args: argparse.Namespace) -> int:
                 )
                 return 3
             result = index_local_font_dir(source_dir, cache_dir=cache_dir, persist=True)
-            print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+            _print_json(result, sort_keys=True)
             return 0
     except (OSError, ValueError) as exc:
         print(f"font_db_error: {exc}", file=sys.stderr)
@@ -404,7 +476,7 @@ def _run_ledger(args: argparse.Namespace) -> int:
                 print(f"ledger_error: file already exists: {ledger_path}", file=sys.stderr)
                 return 3
             _write_json_records(ledger_path, [], "records", wrapped=True)
-            print(json.dumps({"ledger_file": str(ledger_path), "record_count": 0}, ensure_ascii=False))
+            _print_json({"ledger_file": str(ledger_path), "record_count": 0})
             return 0
         if args.ledger_command == "add":
             asset_path = validate_local_path(args.asset_file, label="asset file")
@@ -453,7 +525,7 @@ def _run_ledger(args: argparse.Namespace) -> int:
             records = [r for r in records if str(r.get("sha256", "")).removeprefix("sha256:").lower() != digest.lower()]
             records.append(entry)
             _write_json_records(ledger_path, records, "records", wrapped=wrapped)
-            print(json.dumps({"ledger_file": str(ledger_path), "sha256": digest, "kind": asset_kind, "record_count": len(records)}, ensure_ascii=False))
+            _print_json({"ledger_file": str(ledger_path), "sha256": digest, "kind": asset_kind, "record_count": len(records)})
             return 0
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         print(f"ledger_error: {exc}", file=sys.stderr)
@@ -497,7 +569,7 @@ def _run_whitelist(args: argparse.Namespace) -> int:
             records = [r for r in records if str(r.get("sha256", "")).removeprefix("sha256:").lower() != digest.lower()]
             records.append(entry)
             _write_json_records(wl_path, records, "fonts", wrapped=wrapped)
-            print(json.dumps({"whitelist_file": str(wl_path), "font_name": font_name, "version": version, "sha256": digest, "record_count": len(records)}, ensure_ascii=False))
+            _print_json({"whitelist_file": str(wl_path), "font_name": font_name, "version": version, "sha256": digest, "record_count": len(records)})
             return 0
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         print(f"whitelist_error: {exc}", file=sys.stderr)
@@ -522,7 +594,7 @@ def _run_waiver(args: argparse.Namespace) -> int:
             )
             out_path.parent.mkdir(parents=True, exist_ok=True)
             out_path.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-            print(json.dumps({"output": str(out_path), "waiver_count": len(doc["waivers"])}, ensure_ascii=False))
+            _print_json({"output": str(out_path), "waiver_count": len(doc["waivers"])})
             return 0
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         print(f"waiver_error: {exc}", file=sys.stderr)
@@ -539,6 +611,8 @@ def main(argv: list[str] | None = None) -> int:
             font_db_status: dict[str, Any] = get_font_db_status()
         except (ValueError, OSError) as exc:
             font_db_status = {"valid": False, "error": str(exc)}
+        sys_anchors = discover_system_commercial_anchors()
+        fontdna_model = find_local_fontdna_model()
         payload = {
             "schema_version": SCHEMA_VERSION,
             "package_version": __version__,
@@ -547,17 +621,27 @@ def main(argv: list[str] | None = None) -> int:
             "default_mode": "auto",
             "topological_detectors": list(TOPOLOGICAL_ORDER),
             "builtin_detectors": [
+                "editing_project_inspect",
                 "builtin_code_declarations",
                 "icon_inspect",
                 "article_inspect",
                 "article_similarity",
                 "audio_inspect",
                 "image_inspect",
+                "photoshop_inspect",
                 "font_inspect",
                 "screen_font_inspect",
                 "video_pipeline",
             ],
             "font_db": font_db_status,
+            "screen_font_enhancers": {
+                "system_commercial_anchors_count": len(sys_anchors),
+                "system_commercial_anchors_opt_in_flag": "--check-system-commercial-fonts",
+                "fontdna_model_ready": fontdna_model is not None,
+                "fontdna_model_path": str(fontdna_model) if fontdna_model is not None else None,
+                "fontdna_opt_in_flag": "--enable-fontdna",
+                "network_download_allowed": False,
+            },
             "free_offline_policy": NETWORK_CAPABILITY_MATRIX,
             "search_providers": load_search_provider_config(None),
             "audio_recognition_providers": load_audio_recognition_config(None).to_public_dict(),
@@ -579,7 +663,7 @@ def main(argv: list[str] | None = None) -> int:
             },
             "searxng_configured": bool(os.environ.get("RIGHTS_PRECHECK_SEARXNG_URL", "").strip()),
         }
-        print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
+        _print_json(payload, sort_keys=True)
         return 0
     if args.command == "font-db":
         return _run_font_db(args)
@@ -589,12 +673,48 @@ def main(argv: list[str] | None = None) -> int:
         return _run_whitelist(args)
     if args.command == "waiver":
         return _run_waiver(args)
+    if args.command == "pr-comment":
+        try:
+            rdir = validate_local_path(args.run_dir, label="run dir")
+            if args.output:
+                out_p = validate_local_path(args.output, label="pr comment output")
+                write_pr_comment_markdown(
+                    rdir,
+                    out_p,
+                    max_rows=max(1, int(args.max_rows)),
+                    include_context_only=bool(args.include_context_only),
+                )
+                _print_json({"pr_comment_path": str(out_p)})
+            else:
+                print(
+                    build_pr_comment_markdown(
+                        rdir,
+                        max_rows=max(1, int(args.max_rows)),
+                        include_context_only=bool(args.include_context_only),
+                    ),
+                    end="",
+                )
+            return 0
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            print(f"pr_comment_error: {exc}", file=sys.stderr)
+            return 3
+    if args.command == "report-bundle":
+        try:
+            rdir = validate_local_path(args.run_dir, label="run dir")
+            out_dir = validate_local_path(args.output, label="report bundle dir")
+            bundle_path = write_markdown_report_bundle_from_run_dir(rdir, out_dir)
+            _print_json({"report_bundle_dir": str(bundle_path)})
+            return 0
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            print(f"report_bundle_error: {exc}", file=sys.stderr)
+            return 3
     if args.command != "scan":
         return 2
 
     raw_target = args.path
     try:
         output_root = validate_local_path(args.output, label="output")
+        report_dir = validate_local_path(args.report_dir, label="report dir") if args.report_dir else None
         input_target: Path | str
         if looks_like_http_url(raw_target):
             input_target = raw_target.strip()
@@ -688,6 +808,10 @@ def main(argv: list[str] | None = None) -> int:
         )
         network_enabled = bool(args.allow_network and context.allow_external_services)
         jobs = max(1, int(args.jobs))
+        check_sys_comm = bool(
+            args.check_system_commercial_fonts
+            or os.environ.get(SYSTEM_COMMERCIAL_ANCHORS_ENV_VAR, "").strip().lower() in {"1", "true", "yes"}
+        )
         detectors, optional_ids = resolve_detectors(
             args.detectors,
             reference_corpus=reference_corpus,
@@ -702,6 +826,9 @@ def main(argv: list[str] | None = None) -> int:
             enable_stem_separation=bool(args.enable_stem_separation),
             font_corpus_dir=font_corpus_dir,
             jobs=jobs,
+            follow_project_media=bool(args.follow_project_media),
+            check_system_commercial_fonts=check_sys_comm,
+            enable_fontdna=bool(args.enable_fontdna),
         )
         export_all = bool(args.export_all)
         summary = ScanEngine(
@@ -719,6 +846,7 @@ def main(argv: list[str] | None = None) -> int:
             include_paths=include_paths,
             jobs=jobs,
             search_provider_status=search_provider_status,
+            report_dir=report_dir,
         ).run(
             input_path=input_target,
             output_root=output_root,
@@ -734,7 +862,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"internal_error: {exc}", file=sys.stderr)
         return 5
 
-    print(json.dumps(summary, ensure_ascii=False, sort_keys=True))
+    _print_json(summary, sort_keys=True)
     if summary["status"] == "completed_with_errors":
         return 4
     if summary["status"] == "failed":

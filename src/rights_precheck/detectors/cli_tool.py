@@ -358,6 +358,7 @@ OPTIONAL_PYTHON_PACKAGES: tuple[dict[str, str], ...] = (
     {"id": "faster-whisper", "import_name": "faster_whisper", "stage": "stage3-audio", "license": "MIT (check checkpoint card)"},
     {"id": "imagehash", "import_name": "imagehash", "stage": "stage4-image", "license": "BSD-2-Clause"},
     {"id": "Pillow", "import_name": "PIL", "stage": "stage4-image", "license": "MIT-CMU"},
+    {"id": "psd-tools", "import_name": "psd_tools", "stage": "stage4-image", "license": "MIT"},
     {"id": "opencv-python", "import_name": "cv2", "stage": "stage4-image/stage5-video", "license": "Apache-2.0"},
     {"id": "fonttools", "import_name": "fontTools", "stage": "stage4-font", "license": "MIT"},
     {"id": "pysubs2", "import_name": "pysubs2", "stage": "stage5-video", "license": "MIT"},

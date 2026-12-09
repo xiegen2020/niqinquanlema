@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "rights-precheck"
-version = "0.2.0"
+version = "0.3.0"
 description = "Local, free-first, evidence-first cross-media copyright, trademark, and license precheck"
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -23,6 +23,7 @@ images = [
     "Pillow>=10.0",
     "ImageHash>=4.3",
     "opencv-python>=4.9",
+    "psd-tools>=1.27,<2",
 ]
 fonts = [
     "fonttools>=4.50",
@@ -47,6 +48,7 @@ full = [
     "trafilatura>=1.8.0",
     "extruct>=0.16",
     "pypdf>=4.0",
+    "psd-tools>=1.27,<2",
     "Pillow>=10.0",
     "ImageHash>=4.3",
     "opencv-python>=4.9",

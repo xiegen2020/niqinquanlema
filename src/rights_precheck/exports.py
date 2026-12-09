@@ -30,9 +30,20 @@ def _purl_for_pkg(ecosystem: str, name: str, version: str | None) -> str:
         "poetry": "pypi",
         "pypi": "pypi",
         "composer": "composer",
+        "maven": "maven",
+        "gradle": "maven",
+        "nuget": "nuget",
+        "swift": "swift",
+        "cocoapods": "cocoapods",
     }
     p_type = eco_map.get(ecosystem.lower(), "generic")
-    encoded_name = name.replace("@", "%40", 1) if p_type == "npm" and name.startswith("@") else name
+    if p_type == "npm" and name.startswith("@"):
+        encoded_name = name.replace("@", "%40", 1)
+    elif p_type == "maven" and ":" in name:
+        group_id, artifact_id = name.split(":", 1)
+        encoded_name = f"{group_id}/{artifact_id}"
+    else:
+        encoded_name = name
     ver_part = f"@{version}" if version else ""
     return f"pkg:{p_type}/{encoded_name}{ver_part}"
 
@@ -263,8 +274,8 @@ def build_third_party_notices(
     lines.extend(["## 1. 代码文件与直接包许可声明", ""])
     if code_entries:
         lines.extend(["| 路径 | 许可证 | 版权声明/作者 |", "|---|---|---|"])
-        for p, l, a in sorted(code_entries):
-            lines.append(f"| `{p}` | `{l}` | {a.replace('|', '/')} |")
+        for p, lic, a in sorted(code_entries):
+            lines.append(f"| `{p}` | `{lic}` | {a.replace('|', '/')} |")
     else:
         lines.append("_无检出代码许可记录。_")
     lines.append("")
@@ -443,4 +454,181 @@ def write_sarif_document(
         findings=findings,
     )
     _atomic_text(output_path, json.dumps(doc, ensure_ascii=False, indent=2) + "\n")
+    return output_path
+
+
+def _md_cell(text: str, *, max_len: int = 120) -> str:
+    cleaned = " ".join(str(text or "").split()).replace("|", "\\|")
+    if len(cleaned) > max_len:
+        return cleaned[: max_len - 1] + "…"
+    return cleaned or "-"
+
+
+def build_pr_comment_markdown(
+    run_dir: Path,
+    *,
+    max_rows: int = 30,
+    include_context_only: bool = False,
+) -> str:
+    """Build an idempotent GitHub/GitLab PR review comment Markdown summary from a completed scan run directory."""
+    run_path = Path(run_dir)
+    if (run_path / "runs").is_dir() and not (run_path / "findings.jsonl").is_file():
+        candidates = sorted(p for p in (run_path / "runs").iterdir() if p.is_dir() and (p / "findings.jsonl").is_file())
+        if candidates:
+            run_path = candidates[-1]
+
+    findings_file = run_path / "findings.jsonl"
+    assets_file = run_path / "assets.jsonl"
+    run_json_file = run_path / "run.json"
+    if not findings_file.is_file():
+        raise FileNotFoundError(f"findings.jsonl not found in run directory: {run_path}")
+
+    run_meta = json.loads(run_json_file.read_text(encoding="utf-8")) if run_json_file.is_file() else {}
+    assets_by_id: dict[str, dict[str, Any]] = {}
+    if assets_file.is_file():
+        for line in assets_file.read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                a = json.loads(line)
+                assets_by_id[a["asset_id"]] = a
+
+    all_findings = [
+        json.loads(line)
+        for line in findings_file.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+
+    context_only_skipped = 0
+    active_findings: list[dict[str, Any]] = []
+    for f in all_findings:
+        ev = f.get("evidence") or {}
+        if not include_context_only and ev.get("changed_only_context_only") is True:
+            context_only_skipped += 1
+            continue
+        active_findings.append(f)
+
+    high_items: list[dict[str, Any]] = []
+    review_items: list[dict[str, Any]] = []
+    waived_items: list[dict[str, Any]] = []
+    counts = {"high": 0, "medium": 0, "needs_evidence": 0, "low": 0, "not_assessable": 0, "waived": 0}
+
+    for f in active_findings:
+        ev = f.get("evidence") or {}
+        is_waived = f.get("review_status") in VALID_WAIVER_STATUSES or ev.get("waiver_status") == "applied"
+        risk = str(f.get("risk") or "needs_evidence")
+        if is_waived:
+            counts["waived"] += 1
+            waived_items.append(f)
+            continue
+        if risk in counts:
+            counts[risk] += 1
+        if risk == "high":
+            high_items.append(f)
+        elif risk in {"medium", "needs_evidence", "not_assessable"}:
+            review_items.append(f)
+
+    if counts["high"] > 0:
+        badge = f"❌ 阻断：发现 **{counts['high']}** 项高风险问题必须清除或替换"
+    elif counts["medium"] + counts["needs_evidence"] + counts["not_assessable"] > 0:
+        badge = f"⚠️ 需人工复核：无高风险阻断项，发现 **{counts['medium']}** 项中风险、**{counts['needs_evidence']}** 项待补证"
+    else:
+        badge = "✅ 通过：当前变更范围内未发现版权/许可阻断项"
+
+    run_id = str(run_meta.get("run_id") or run_path.name)
+    lines: list[str] = [
+        "<!-- rights-precheck-pr-comment -->",
+        "## Rights Precheck 跨媒介版权与许可预检",
+        "",
+        badge,
+        "",
+        "| 风险级别 | 数量 | 处置建议 |",
+        "|---|---:|---|",
+        f"| 🔴 High（高风险阻断） | {counts['high']} | 必须清除、替换或取得书面授权 |",
+        f"| 🟠 Medium（中风险） | {counts['medium']} | 核对适用许可义务或补充来源/授权证明 |",
+        f"| 🟡 Needs Evidence（待补证） | {counts['needs_evidence']} | 补充来源页、授权凭证或人工确认 |",
+        f"| ⚪ Not Assessable（无法评估） | {counts['not_assessable']} | 检查损坏/加密文件或补齐检测工具 |",
+        f"| 🟢 Low（低风险） | {counts['low']} | 保留常规版权与 NOTICE 声明即可 |",
+        f"| 🛡️ Waived（已豁免） | {counts['waived']} | 已命中有效 SHA-256 绑定人工复核豁免 |",
+        "",
+    ]
+
+    if context_only_skipped > 0:
+        lines.append(
+            f"> 注：增量模式（`--changed-only` / `--git-diff`）已自动隔离 **{context_only_skipped}** 条未改动根目录既有上下文发现，避免误阻断本次 PR。"
+        )
+        lines.append("")
+
+    def _fmt_row(f: dict[str, Any]) -> str:
+        aid = str(f.get("asset_id") or "")
+        path_str = (assets_by_id.get(aid) or {}).get("path") or aid
+        lic = f.get("license") or {}
+        lic_disp = lic.get("detected") or lic.get("declared") or (f.get("candidate") or {}).get("title") or "-"
+        recs = f.get("recommendations") or f.get("missing_evidence") or []
+        action = recs[0] if recs else "-"
+        return f"| `{_md_cell(path_str, max_len=70)}` | `{_md_cell(f.get('detector', '') + '/' + f.get('method', ''), max_len=48)}` | {_md_cell(str(lic_disp), max_len=48)} | {_md_cell(str(action), max_len=95)} |"
+
+    if high_items:
+        lines.append("### 🔴 必须清除 / 替换（High）")
+        lines.append("")
+        lines.append("| 素材路径 | 检测器/规则 | 识别许可/图库 | 处置建议 |")
+        lines.append("|---|---|---|---|")
+        for f in high_items[:max_rows]:
+            lines.append(_fmt_row(f))
+        if len(high_items) > max_rows:
+            lines.append(f"\n*另有 {len(high_items) - max_rows} 条高风险项已省略，请查看完整 `report.md` 或 SARIF 报告。*")
+        lines.append("")
+
+    if review_items:
+        use_details = len(review_items) > 8
+        if use_details:
+            lines.append(f"<details><summary>🟠 需补证 / 人工复核清单（共 {len(review_items)} 项，点击展开）</summary>")
+            lines.append("")
+        else:
+            lines.append("### 🟠 需补证 / 人工复核清单")
+            lines.append("")
+        lines.append("| 素材路径 | 检测器/规则 | 声明/候选 | 下一步建议 |")
+        lines.append("|---|---|---|---|")
+        for f in review_items[:max_rows]:
+            lines.append(_fmt_row(f))
+        if len(review_items) > max_rows:
+            lines.append(f"\n*另有 {len(review_items) - max_rows} 条复核项已省略，请查看 `review-queue.csv`。*")
+        if use_details:
+            lines.append("")
+            lines.append("</details>")
+        lines.append("")
+
+    if waived_items:
+        lines.append("<details><summary>🛡️ 已命中有效人工复核豁免（" + str(len(waived_items)) + " 项）</summary>")
+        lines.append("")
+        lines.append("| 素材路径 | 豁免 ID | 审核人 | 有效期 | 说明 |")
+        lines.append("|---|---|---|---|---|")
+        for f in waived_items[:max_rows]:
+            aid = str(f.get("asset_id") or "")
+            path_str = (assets_by_id.get(aid) or {}).get("path") or aid
+            w = (f.get("evidence") or {}).get("waiver") or {}
+            lines.append(
+                f"| `{_md_cell(path_str, max_len=64)}` | `{_md_cell(w.get('waiver_id', '-'), max_len=32)}` "
+                f"| {_md_cell(w.get('reviewer', '-'), max_len=24)} | {_md_cell(w.get('expires_at') or '永久', max_len=16)} "
+                f"| {_md_cell(w.get('reason', '-'), max_len=70)} |"
+            )
+        lines.append("")
+        lines.append("</details>")
+        lines.append("")
+
+    lines.append(f"<sub>Run ID: `{run_id}` · rights-precheck v{__version__} · 默认纯离线预检，不构成法律意见</sub>")
+    return "\n".join(lines) + "\n"
+
+
+def write_pr_comment_markdown(
+    run_dir: Path,
+    output_path: Path,
+    *,
+    max_rows: int = 30,
+    include_context_only: bool = False,
+) -> Path:
+    md = build_pr_comment_markdown(
+        run_dir,
+        max_rows=max_rows,
+        include_context_only=include_context_only,
+    )
+    _atomic_text(output_path, md)
     return output_path

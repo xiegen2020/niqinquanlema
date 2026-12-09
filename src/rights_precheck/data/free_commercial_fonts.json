@@ -1,14 +1,25 @@
 {
   "schema_version": "1.0",
-  "catalog_version": "2026-12-02",
+  "catalog_version": "2026-12-08",
   "fonts": [
     {
       "font_id": "source-han-sans-sc",
       "display_name": "思源黑体 (Source Han Sans SC)",
-      "family_names": ["Source Han Sans SC", "Source Han Sans CN", "思源黑体", "思源黑体 CN"],
-      "postscript_prefixes": ["SourceHanSansSC", "SourceHanSansCN"],
+      "family_names": [
+        "Source Han Sans SC",
+        "Source Han Sans CN",
+        "思源黑体",
+        "思源黑体 CN"
+      ],
+      "postscript_prefixes": [
+        "SourceHanSansSC",
+        "SourceHanSansCN"
+      ],
       "exact_only": false,
-      "scripts": ["zh-Hans", "latin"],
+      "scripts": [
+        "zh-Hans",
+        "latin"
+      ],
       "style": "sans",
       "license_category": "open_source",
       "license_spdx": "OFL-1.1",
@@ -23,12 +34,16 @@
         {
           "url": "https://raw.githubusercontent.com/adobe-fonts/source-han-sans/release/OTF/SimplifiedChinese/SourceHanSansSC-Regular.otf",
           "archive": "none",
-          "include_globs": ["SourceHanSansSC-Regular.otf"]
+          "include_globs": [
+            "SourceHanSansSC-Regular.otf"
+          ]
         },
         {
           "url": "https://raw.githubusercontent.com/adobe-fonts/source-han-sans/release/OTF/SimplifiedChinese/SourceHanSansSC-Bold.otf",
           "archive": "none",
-          "include_globs": ["SourceHanSansSC-Bold.otf"]
+          "include_globs": [
+            "SourceHanSansSC-Bold.otf"
+          ]
         }
       ],
       "notes": "SIL OFL 1.1；可免费商用、嵌入与修改，衍生修改版不得沿用保留字体名 Source Han"
@@ -36,10 +51,21 @@
     {
       "font_id": "source-han-serif-sc",
       "display_name": "思源宋体 (Source Han Serif SC)",
-      "family_names": ["Source Han Serif SC", "Source Han Serif CN", "思源宋体", "思源宋体 CN"],
-      "postscript_prefixes": ["SourceHanSerifSC", "SourceHanSerifCN"],
+      "family_names": [
+        "Source Han Serif SC",
+        "Source Han Serif CN",
+        "思源宋体",
+        "思源宋体 CN"
+      ],
+      "postscript_prefixes": [
+        "SourceHanSerifSC",
+        "SourceHanSerifCN"
+      ],
       "exact_only": false,
-      "scripts": ["zh-Hans", "latin"],
+      "scripts": [
+        "zh-Hans",
+        "latin"
+      ],
       "style": "serif",
       "license_category": "open_source",
       "license_spdx": "OFL-1.1",
@@ -54,12 +80,16 @@
         {
           "url": "https://raw.githubusercontent.com/adobe-fonts/source-han-serif/release/OTF/SimplifiedChinese/SourceHanSerifSC-Regular.otf",
           "archive": "none",
-          "include_globs": ["SourceHanSerifSC-Regular.otf"]
+          "include_globs": [
+            "SourceHanSerifSC-Regular.otf"
+          ]
         },
         {
           "url": "https://raw.githubusercontent.com/adobe-fonts/source-han-serif/release/OTF/SimplifiedChinese/SourceHanSerifSC-Bold.otf",
           "archive": "none",
-          "include_globs": ["SourceHanSerifSC-Bold.otf"]
+          "include_globs": [
+            "SourceHanSerifSC-Bold.otf"
+          ]
         }
       ],
       "notes": "SIL OFL 1.1；可免费商用、嵌入与修改，衍生修改版不得沿用保留字体名 Source Han"
@@ -67,10 +97,19 @@
     {
       "font_id": "source-han-mono",
       "display_name": "思源等宽 (Source Han Mono)",
-      "family_names": ["Source Han Mono", "Source Han Mono SC", "思源等宽"],
-      "postscript_prefixes": ["SourceHanMono"],
+      "family_names": [
+        "Source Han Mono",
+        "Source Han Mono SC",
+        "思源等宽"
+      ],
+      "postscript_prefixes": [
+        "SourceHanMono"
+      ],
       "exact_only": false,
-      "scripts": ["zh-Hans", "latin"],
+      "scripts": [
+        "zh-Hans",
+        "latin"
+      ],
       "style": "mono",
       "license_category": "open_source",
       "license_spdx": "OFL-1.1",
@@ -81,22 +120,26 @@
       "attribution_required": false,
       "reserved_font_name": "Source Han",
       "source_url": "https://github.com/adobe-fonts/source-han-mono",
-      "sync_sources": [
-        {
-          "url": "https://github.com/adobe-fonts/source-han-mono/releases/download/1.002/SourceHanMono.ttc",
-          "archive": "none",
-          "include_globs": ["SourceHanMono.ttc"]
-        }
-      ],
+      "sync_sources": [],
       "notes": "SIL OFL 1.1；可免费商用与代码/终端排版，衍生版本须遵守保留字体名约定"
     },
     {
       "font_id": "noto-sans-cjk-sc",
       "display_name": "Google Noto Sans CJK SC",
-      "family_names": ["Noto Sans CJK SC", "Noto Sans SC", "思源黑体 Google 版"],
-      "postscript_prefixes": ["NotoSansCJKsc", "NotoSansSC"],
+      "family_names": [
+        "Noto Sans CJK SC",
+        "Noto Sans SC",
+        "思源黑体 Google 版"
+      ],
+      "postscript_prefixes": [
+        "NotoSansCJKsc",
+        "NotoSansSC"
+      ],
       "exact_only": false,
-      "scripts": ["zh-Hans", "latin"],
+      "scripts": [
+        "zh-Hans",
+        "latin"
+      ],
       "style": "sans",
       "license_category": "open_source",
       "license_spdx": "OFL-1.1",
@@ -106,18 +149,25 @@
       "modification_allowed": true,
       "attribution_required": false,
       "reserved_font_name": "Noto",
-      "allowed_vendor_foundries": ["monotype_type", "adobe_proprietary"],
+      "allowed_vendor_foundries": [
+        "monotype_type",
+        "adobe_proprietary"
+      ],
       "source_url": "https://github.com/notofonts/noto-cjk",
       "sync_sources": [
         {
           "url": "https://raw.githubusercontent.com/notofonts/noto-cjk/main/Sans/OTF/SimplifiedChinese/NotoSansCJKsc-Regular.otf",
           "archive": "none",
-          "include_globs": ["NotoSansCJKsc-Regular.otf"]
+          "include_globs": [
+            "NotoSansCJKsc-Regular.otf"
+          ]
         },
         {
           "url": "https://raw.githubusercontent.com/notofonts/noto-cjk/main/Sans/OTF/SimplifiedChinese/NotoSansCJKsc-Bold.otf",
           "archive": "none",
-          "include_globs": ["NotoSansCJKsc-Bold.otf"]
+          "include_globs": [
+            "NotoSansCJKsc-Bold.otf"
+          ]
         }
       ],
       "notes": "SIL OFL 1.1；Google Noto 官方简中无衬线字族，修改或子集化不得沿用保留名 Noto"
@@ -125,10 +175,20 @@
     {
       "font_id": "noto-serif-cjk-sc",
       "display_name": "Google Noto Serif CJK SC",
-      "family_names": ["Noto Serif CJK SC", "Noto Serif SC", "思源宋体 Google 版"],
-      "postscript_prefixes": ["NotoSerifCJKsc", "NotoSerifSC"],
+      "family_names": [
+        "Noto Serif CJK SC",
+        "Noto Serif SC",
+        "思源宋体 Google 版"
+      ],
+      "postscript_prefixes": [
+        "NotoSerifCJKsc",
+        "NotoSerifSC"
+      ],
       "exact_only": false,
-      "scripts": ["zh-Hans", "latin"],
+      "scripts": [
+        "zh-Hans",
+        "latin"
+      ],
       "style": "serif",
       "license_category": "open_source",
       "license_spdx": "OFL-1.1",
@@ -138,18 +198,25 @@
       "modification_allowed": true,
       "attribution_required": false,
       "reserved_font_name": "Noto",
-      "allowed_vendor_foundries": ["monotype_type", "adobe_proprietary"],
+      "allowed_vendor_foundries": [
+        "monotype_type",
+        "adobe_proprietary"
+      ],
       "source_url": "https://github.com/notofonts/noto-cjk",
       "sync_sources": [
         {
           "url": "https://raw.githubusercontent.com/notofonts/noto-cjk/main/Serif/OTF/SimplifiedChinese/NotoSerifCJKsc-Regular.otf",
           "archive": "none",
-          "include_globs": ["NotoSerifCJKsc-Regular.otf"]
+          "include_globs": [
+            "NotoSerifCJKsc-Regular.otf"
+          ]
         },
         {
           "url": "https://raw.githubusercontent.com/notofonts/noto-cjk/main/Serif/OTF/SimplifiedChinese/NotoSerifCJKsc-Bold.otf",
           "archive": "none",
-          "include_globs": ["NotoSerifCJKsc-Bold.otf"]
+          "include_globs": [
+            "NotoSerifCJKsc-Bold.otf"
+          ]
         }
       ],
       "notes": "SIL OFL 1.1；Google Noto 官方简中衬线字族，修改或子集化不得沿用保留名 Noto"
@@ -157,10 +224,20 @@
     {
       "font_id": "lxgw-wenkai",
       "display_name": "霞鹜文楷 (LXGW WenKai)",
-      "family_names": ["LXGW WenKai", "霞鹜文楷", "LXGW WenKai GB"],
-      "postscript_prefixes": ["LXGWWenKai"],
+      "family_names": [
+        "LXGW WenKai",
+        "霞鹜文楷",
+        "LXGW WenKai GB"
+      ],
+      "postscript_prefixes": [
+        "LXGWWenKai"
+      ],
       "exact_only": false,
-      "scripts": ["zh-Hans", "zh-Hant", "latin"],
+      "scripts": [
+        "zh-Hans",
+        "zh-Hant",
+        "latin"
+      ],
       "style": "kai",
       "license_category": "open_source",
       "license_spdx": "OFL-1.1",
@@ -175,7 +252,9 @@
         {
           "url": "https://github.com/lxgw/LxgwWenKai/releases/latest/download/LXGWWenKai-Regular.ttf",
           "archive": "none",
-          "include_globs": ["LXGWWenKai-Regular.ttf"]
+          "include_globs": [
+            "LXGWWenKai-Regular.ttf"
+          ]
         }
       ],
       "notes": "SIL OFL 1.1；可免费商用、嵌入及合规再分发，须附带 OFL 许可文本"
@@ -183,10 +262,19 @@
     {
       "font_id": "lxgw-wenkai-mono",
       "display_name": "霞鹜文楷等宽 (LXGW WenKai Mono)",
-      "family_names": ["LXGW WenKai Mono", "霞鹜文楷等宽"],
-      "postscript_prefixes": ["LXGWWenKaiMono"],
+      "family_names": [
+        "LXGW WenKai Mono",
+        "霞鹜文楷等宽"
+      ],
+      "postscript_prefixes": [
+        "LXGWWenKaiMono"
+      ],
       "exact_only": false,
-      "scripts": ["zh-Hans", "zh-Hant", "latin"],
+      "scripts": [
+        "zh-Hans",
+        "zh-Hant",
+        "latin"
+      ],
       "style": "mono",
       "license_category": "open_source",
       "license_spdx": "OFL-1.1",
@@ -201,7 +289,9 @@
         {
           "url": "https://github.com/lxgw/LxgwWenKai/releases/latest/download/LXGWWenKaiMono-Regular.ttf",
           "archive": "none",
-          "include_globs": ["LXGWWenKaiMono-Regular.ttf"]
+          "include_globs": [
+            "LXGWWenKaiMono-Regular.ttf"
+          ]
         }
       ],
       "notes": "SIL OFL 1.1；霞鹜文楷等宽版本，可免费商用与嵌入"
@@ -209,10 +299,18 @@
     {
       "font_id": "lxgw-neo-xihei",
       "display_name": "霞鹜新晰黑 (LXGW Neo XiHei)",
-      "family_names": ["LXGW Neo XiHei", "霞鹜新晰黑"],
-      "postscript_prefixes": ["LXGWNeoXiHei"],
+      "family_names": [
+        "LXGW Neo XiHei",
+        "霞鹜新晰黑"
+      ],
+      "postscript_prefixes": [
+        "LXGWNeoXiHei"
+      ],
       "exact_only": false,
-      "scripts": ["zh-Hans", "latin"],
+      "scripts": [
+        "zh-Hans",
+        "latin"
+      ],
       "style": "sans",
       "license_category": "open_source",
       "license_spdx": "OFL-1.1",
@@ -227,7 +325,9 @@
         {
           "url": "https://github.com/lxgw/LxgwNeoXiHei/releases/latest/download/LXGWNeoXiHei.ttf",
           "archive": "none",
-          "include_globs": ["LXGWNeoXiHei.ttf"]
+          "include_globs": [
+            "LXGWNeoXiHei.ttf"
+          ]
         }
       ],
       "notes": "SIL OFL 1.1；基于 IPAex Gothic 的开源黑体，支持免费商用"
@@ -235,10 +335,18 @@
     {
       "font_id": "lxgw-marker-gothic",
       "display_name": "霞鹜漫黑 (LXGW Marker Gothic)",
-      "family_names": ["LXGW Marker Gothic", "霞鹜漫黑"],
-      "postscript_prefixes": ["LXGWMarkerGothic"],
+      "family_names": [
+        "LXGW Marker Gothic",
+        "霞鹜漫黑"
+      ],
+      "postscript_prefixes": [
+        "LXGWMarkerGothic"
+      ],
       "exact_only": false,
-      "scripts": ["zh-Hans", "latin"],
+      "scripts": [
+        "zh-Hans",
+        "latin"
+      ],
       "style": "handwriting",
       "license_category": "open_source",
       "license_spdx": "OFL-1.1",
@@ -253,7 +361,9 @@
         {
           "url": "https://github.com/lxgw/LxgwMarkerGothic/releases/download/v1.012/LxgwMarkerGothic-v1.012.zip",
           "archive": "zip",
-          "include_globs": ["*.ttf"]
+          "include_globs": [
+            "*.ttf"
+          ]
         }
       ],
       "notes": "SIL OFL 1.1；开源手写马克笔风格字体，支持免费商用"
@@ -261,10 +371,18 @@
     {
       "font_id": "douyin-sans",
       "display_name": "抖音美好体 (Douyin Sans)",
-      "family_names": ["Douyin Sans", "抖音美好体"],
-      "postscript_prefixes": ["DouyinSans"],
+      "family_names": [
+        "Douyin Sans",
+        "抖音美好体"
+      ],
+      "postscript_prefixes": [
+        "DouyinSans"
+      ],
       "exact_only": false,
-      "scripts": ["zh-Hans", "latin"],
+      "scripts": [
+        "zh-Hans",
+        "latin"
+      ],
       "style": "sans",
       "license_category": "open_source",
       "license_spdx": "OFL-1.1",
@@ -274,13 +392,17 @@
       "modification_allowed": true,
       "attribution_required": false,
       "reserved_font_name": "Douyin",
-      "allowed_vendor_foundries": ["founder_type"],
+      "allowed_vendor_foundries": [
+        "founder_type"
+      ],
       "source_url": "https://github.com/bytedance/fonts",
       "sync_sources": [
         {
           "url": "https://raw.githubusercontent.com/bytedance/fonts/main/DouyinSans/DouyinSansBold.ttf",
           "archive": "none",
-          "include_globs": ["DouyinSansBold.ttf"]
+          "include_globs": [
+            "DouyinSansBold.ttf"
+          ]
         }
       ],
       "notes": "SIL OFL 1.1；字节跳动开源发布，可免费商用，修改版本不得沿用保留名 Douyin"
@@ -288,10 +410,19 @@
     {
       "font_id": "smiley-sans",
       "display_name": "得意黑 (Smiley Sans)",
-      "family_names": ["Smiley Sans", "得意黑", "Smiley Sans Oblique"],
-      "postscript_prefixes": ["SmileySans"],
+      "family_names": [
+        "Smiley Sans",
+        "得意黑",
+        "Smiley Sans Oblique"
+      ],
+      "postscript_prefixes": [
+        "SmileySans"
+      ],
       "exact_only": false,
-      "scripts": ["zh-Hans", "latin"],
+      "scripts": [
+        "zh-Hans",
+        "latin"
+      ],
       "style": "display",
       "license_category": "open_source",
       "license_spdx": "OFL-1.1",
@@ -306,7 +437,10 @@
         {
           "url": "https://github.com/atelier-anchor/smiley-sans/releases/download/v2.0.1/smiley-sans-v2.0.1.zip",
           "archive": "zip",
-          "include_globs": ["*.ttf", "*.otf"]
+          "include_globs": [
+            "*.ttf",
+            "*.otf"
+          ]
         }
       ],
       "notes": "SIL OFL 1.1；狭长斜体美术字，允许免费商用与嵌入，衍生版不得沿用保留名"
@@ -314,10 +448,18 @@
     {
       "font_id": "zcool-kuaile",
       "display_name": "站酷快乐体 (ZCOOL KuaiLe)",
-      "family_names": ["ZCOOL KuaiLe", "站酷快乐体"],
-      "postscript_prefixes": ["ZCOOLKuaiLe"],
+      "family_names": [
+        "ZCOOL KuaiLe",
+        "站酷快乐体"
+      ],
+      "postscript_prefixes": [
+        "ZCOOLKuaiLe"
+      ],
       "exact_only": false,
-      "scripts": ["zh-Hans", "latin"],
+      "scripts": [
+        "zh-Hans",
+        "latin"
+      ],
       "style": "display",
       "license_category": "open_source",
       "license_spdx": "OFL-1.1",
@@ -332,7 +474,9 @@
         {
           "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/zcoolkuaile/ZCOOLKuaiLe-Regular.ttf",
           "archive": "none",
-          "include_globs": ["ZCOOLKuaiLe-Regular.ttf"]
+          "include_globs": [
+            "ZCOOLKuaiLe-Regular.ttf"
+          ]
         }
       ],
       "notes": "SIL OFL 1.1；通过 Google Fonts 开源发布，可免费商用"
@@ -340,10 +484,18 @@
     {
       "font_id": "zcool-qingke-huangyou",
       "display_name": "站酷庆科黄油体 (ZCOOL QingKe HuangYou)",
-      "family_names": ["ZCOOL QingKe HuangYou", "站酷庆科黄油体"],
-      "postscript_prefixes": ["ZCOOLQingKeHuangYou"],
+      "family_names": [
+        "ZCOOL QingKe HuangYou",
+        "站酷庆科黄油体"
+      ],
+      "postscript_prefixes": [
+        "ZCOOLQingKeHuangYou"
+      ],
       "exact_only": false,
-      "scripts": ["zh-Hans", "latin"],
+      "scripts": [
+        "zh-Hans",
+        "latin"
+      ],
       "style": "display",
       "license_category": "open_source",
       "license_spdx": "OFL-1.1",
@@ -358,7 +510,9 @@
         {
           "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/zcoolqingkehuangyou/ZCOOLQingKeHuangYou-Regular.ttf",
           "archive": "none",
-          "include_globs": ["ZCOOLQingKeHuangYou-Regular.ttf"]
+          "include_globs": [
+            "ZCOOLQingKeHuangYou-Regular.ttf"
+          ]
         }
       ],
       "notes": "SIL OFL 1.1；通过 Google Fonts 开源发布，可免费商用"
@@ -366,10 +520,19 @@
     {
       "font_id": "zcool-xiaowei",
       "display_name": "站酷小薇 LOGO 体 (ZCOOL XiaoWei)",
-      "family_names": ["ZCOOL XiaoWei", "站酷小薇LOGO体", "站酷小薇体"],
-      "postscript_prefixes": ["ZCOOLXiaoWei"],
+      "family_names": [
+        "ZCOOL XiaoWei",
+        "站酷小薇LOGO体",
+        "站酷小薇体"
+      ],
+      "postscript_prefixes": [
+        "ZCOOLXiaoWei"
+      ],
       "exact_only": false,
-      "scripts": ["zh-Hans", "latin"],
+      "scripts": [
+        "zh-Hans",
+        "latin"
+      ],
       "style": "serif",
       "license_category": "open_source",
       "license_spdx": "OFL-1.1",
@@ -384,7 +547,9 @@
         {
           "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/zcoolxiaowei/ZCOOLXiaoWei-Regular.ttf",
           "archive": "none",
-          "include_globs": ["ZCOOLXiaoWei-Regular.ttf"]
+          "include_globs": [
+            "ZCOOLXiaoWei-Regular.ttf"
+          ]
         }
       ],
       "notes": "SIL OFL 1.1；通过 Google Fonts 开源发布，可免费商用"
@@ -392,10 +557,18 @@
     {
       "font_id": "ma-shan-zheng",
       "display_name": "马善政毛笔楷书 (Ma Shan Zheng)",
-      "family_names": ["Ma Shan Zheng", "马善政毛笔楷书"],
-      "postscript_prefixes": ["MaShanZheng"],
+      "family_names": [
+        "Ma Shan Zheng",
+        "马善政毛笔楷书"
+      ],
+      "postscript_prefixes": [
+        "MaShanZheng"
+      ],
       "exact_only": false,
-      "scripts": ["zh-Hans", "latin"],
+      "scripts": [
+        "zh-Hans",
+        "latin"
+      ],
       "style": "handwriting",
       "license_category": "open_source",
       "license_spdx": "OFL-1.1",
@@ -410,7 +583,9 @@
         {
           "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/mashanzheng/MaShanZheng-Regular.ttf",
           "archive": "none",
-          "include_globs": ["MaShanZheng-Regular.ttf"]
+          "include_globs": [
+            "MaShanZheng-Regular.ttf"
+          ]
         }
       ],
       "notes": "SIL OFL 1.1；毛笔楷书开源字体，可免费商用"
@@ -418,10 +593,18 @@
     {
       "font_id": "liu-jian-mao-cao",
       "display_name": "钟齐流江毛草 (Liu Jian Mao Cao)",
-      "family_names": ["Liu Jian Mao Cao", "钟齐流江毛草"],
-      "postscript_prefixes": ["LiuJianMaoCao"],
+      "family_names": [
+        "Liu Jian Mao Cao",
+        "钟齐流江毛草"
+      ],
+      "postscript_prefixes": [
+        "LiuJianMaoCao"
+      ],
       "exact_only": false,
-      "scripts": ["zh-Hans", "latin"],
+      "scripts": [
+        "zh-Hans",
+        "latin"
+      ],
       "style": "handwriting",
       "license_category": "open_source",
       "license_spdx": "OFL-1.1",
@@ -436,7 +619,9 @@
         {
           "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/liujianmaocao/LiuJianMaoCao-Regular.ttf",
           "archive": "none",
-          "include_globs": ["LiuJianMaoCao-Regular.ttf"]
+          "include_globs": [
+            "LiuJianMaoCao-Regular.ttf"
+          ]
         }
       ],
       "notes": "SIL OFL 1.1；书法毛草体，可免费商用"
@@ -444,10 +629,19 @@
     {
       "font_id": "long-cang",
       "display_name": "有字工厂龙藏体 (Long Cang)",
-      "family_names": ["Long Cang", "龙藏体", "有字工厂龙藏体"],
-      "postscript_prefixes": ["LongCang"],
+      "family_names": [
+        "Long Cang",
+        "龙藏体",
+        "有字工厂龙藏体"
+      ],
+      "postscript_prefixes": [
+        "LongCang"
+      ],
       "exact_only": false,
-      "scripts": ["zh-Hans", "latin"],
+      "scripts": [
+        "zh-Hans",
+        "latin"
+      ],
       "style": "handwriting",
       "license_category": "open_source",
       "license_spdx": "OFL-1.1",
@@ -462,7 +656,9 @@
         {
           "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/longcang/LongCang-Regular.ttf",
           "archive": "none",
-          "include_globs": ["LongCang-Regular.ttf"]
+          "include_globs": [
+            "LongCang-Regular.ttf"
+          ]
         }
       ],
       "notes": "SIL OFL 1.1；书法行草体，可免费商用"
@@ -470,10 +666,18 @@
     {
       "font_id": "zhi-mang-xing",
       "display_name": "钟齐志莽行书 (Zhi Mang Xing)",
-      "family_names": ["Zhi Mang Xing", "钟齐志莽行书"],
-      "postscript_prefixes": ["ZhiMangXing"],
+      "family_names": [
+        "Zhi Mang Xing",
+        "钟齐志莽行书"
+      ],
+      "postscript_prefixes": [
+        "ZhiMangXing"
+      ],
       "exact_only": false,
-      "scripts": ["zh-Hans", "latin"],
+      "scripts": [
+        "zh-Hans",
+        "latin"
+      ],
       "style": "handwriting",
       "license_category": "open_source",
       "license_spdx": "OFL-1.1",
@@ -488,7 +692,9 @@
         {
           "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/zhimangxing/ZhiMangXing-Regular.ttf",
           "archive": "none",
-          "include_globs": ["ZhiMangXing-Regular.ttf"]
+          "include_globs": [
+            "ZhiMangXing-Regular.ttf"
+          ]
         }
       ],
       "notes": "SIL OFL 1.1；行书开源字体，可免费商用"
@@ -496,10 +702,21 @@
     {
       "font_id": "sarasa-gothic",
       "display_name": "更纱黑体 (Sarasa Gothic)",
-      "family_names": ["Sarasa Gothic", "Sarasa Mono SC", "Sarasa UI SC", "更纱黑体"],
-      "postscript_prefixes": ["Sarasa"],
+      "family_names": [
+        "Sarasa Gothic",
+        "Sarasa Mono SC",
+        "Sarasa UI SC",
+        "更纱黑体"
+      ],
+      "postscript_prefixes": [
+        "Sarasa"
+      ],
       "exact_only": false,
-      "scripts": ["zh-Hans", "zh-Hant", "latin"],
+      "scripts": [
+        "zh-Hans",
+        "zh-Hant",
+        "latin"
+      ],
       "style": "mono",
       "license_category": "open_source",
       "license_spdx": "OFL-1.1",
@@ -516,10 +733,20 @@
     {
       "font_id": "maple-mono-cn",
       "display_name": "Maple Mono CN",
-      "family_names": ["Maple Mono CN", "Maple Mono NF CN", "Maple Mono"],
-      "postscript_prefixes": ["MapleMonoCN", "MapleMono"],
+      "family_names": [
+        "Maple Mono CN",
+        "Maple Mono NF CN",
+        "Maple Mono"
+      ],
+      "postscript_prefixes": [
+        "MapleMonoCN",
+        "MapleMono"
+      ],
       "exact_only": false,
-      "scripts": ["zh-Hans", "latin"],
+      "scripts": [
+        "zh-Hans",
+        "latin"
+      ],
       "style": "mono",
       "license_category": "open_source",
       "license_spdx": "OFL-1.1",
@@ -534,7 +761,9 @@
         {
           "url": "https://github.com/subframe7536/maple-font/releases/latest/download/MapleMono-CN.zip",
           "archive": "zip",
-          "include_globs": ["*Regular*.ttf"]
+          "include_globs": [
+            "*Regular*.ttf"
+          ]
         }
       ],
       "notes": "SIL OFL 1.1；开源圆角等宽编程字体（中文连字支持）"
@@ -542,10 +771,18 @@
     {
       "font_id": "wqy-microhei",
       "display_name": "文泉驿微米黑 (WenQuanYi Micro Hei)",
-      "family_names": ["WenQuanYi Micro Hei", "文泉驿微米黑"],
-      "postscript_prefixes": ["WenQuanYiMicroHei"],
+      "family_names": [
+        "WenQuanYi Micro Hei",
+        "文泉驿微米黑"
+      ],
+      "postscript_prefixes": [
+        "WenQuanYiMicroHei"
+      ],
       "exact_only": false,
-      "scripts": ["zh-Hans", "latin"],
+      "scripts": [
+        "zh-Hans",
+        "latin"
+      ],
       "style": "sans",
       "license_category": "open_source",
       "license_spdx": "Apache-2.0",
@@ -562,10 +799,18 @@
     {
       "font_id": "wqy-zenhei",
       "display_name": "文泉驿正黑 (WenQuanYi Zen Hei)",
-      "family_names": ["WenQuanYi Zen Hei", "文泉驿正黑"],
-      "postscript_prefixes": ["WenQuanYiZenHei"],
+      "family_names": [
+        "WenQuanYi Zen Hei",
+        "文泉驿正黑"
+      ],
+      "postscript_prefixes": [
+        "WenQuanYiZenHei"
+      ],
       "exact_only": false,
-      "scripts": ["zh-Hans", "latin"],
+      "scripts": [
+        "zh-Hans",
+        "latin"
+      ],
       "style": "sans",
       "license_category": "open_source",
       "license_spdx": "GPL-2.0-or-later WITH Font-exception-2.0",
@@ -582,10 +827,21 @@
     {
       "font_id": "jf-openhuninn",
       "display_name": "jf open 粉圆 (jf-openhuninn)",
-      "family_names": ["jf-openhuninn-2.1", "jf-openhuninn-2.0", "jf-openhuninn", "粉圆"],
-      "postscript_prefixes": ["jf-openhuninn"],
+      "family_names": [
+        "jf-openhuninn-2.1",
+        "jf-openhuninn-2.0",
+        "jf-openhuninn",
+        "粉圆"
+      ],
+      "postscript_prefixes": [
+        "jf-openhuninn"
+      ],
       "exact_only": false,
-      "scripts": ["zh-Hant", "zh-Hans", "latin"],
+      "scripts": [
+        "zh-Hant",
+        "zh-Hans",
+        "latin"
+      ],
       "style": "round",
       "license_category": "open_source",
       "license_spdx": "OFL-1.1",
@@ -600,7 +856,9 @@
         {
           "url": "https://github.com/justfont/open-huninn-font/releases/download/v2.1/jf-openhuninn-2.1.ttf",
           "archive": "none",
-          "include_globs": ["jf-openhuninn-2.1.ttf"]
+          "include_globs": [
+            "jf-openhuninn-2.1.ttf"
+          ]
         }
       ],
       "notes": "SIL OFL 1.1；可免费商用圆体字体，衍生改作不得沿用保留名"
@@ -608,10 +866,20 @@
     {
       "font_id": "glow-sans",
       "display_name": "未来荧黑 (Glow Sans)",
-      "family_names": ["Glow Sans SC", "Glow Sans", "未来荧黑"],
-      "postscript_prefixes": ["GlowSans"],
+      "family_names": [
+        "Glow Sans SC",
+        "Glow Sans",
+        "未来荧黑"
+      ],
+      "postscript_prefixes": [
+        "GlowSans"
+      ],
       "exact_only": false,
-      "scripts": ["zh-Hans", "zh-Hant", "latin"],
+      "scripts": [
+        "zh-Hans",
+        "zh-Hant",
+        "latin"
+      ],
       "style": "sans",
       "license_category": "open_source",
       "license_spdx": "OFL-1.1",
@@ -626,7 +894,9 @@
         {
           "url": "https://github.com/welai/glow-sans/releases/download/v0.93/GlowSansSC-Normal-v0.93.zip",
           "archive": "zip",
-          "include_globs": ["*Regular*.otf"]
+          "include_globs": [
+            "*Regular*.otf"
+          ]
         }
       ],
       "notes": "SIL OFL 1.1；现代几何感无衬线黑体，可免费商用"
@@ -634,10 +904,23 @@
     {
       "font_id": "gen-seki-gothic",
       "display_name": "源石黑体 (GenSekiGothic)",
-      "family_names": ["GenSekiGothic", "源石黑体", "GenSekiGothic TW"],
-      "postscript_prefixes": ["GenSekiGothic"],
+      "family_names": [
+        "GenSekiGothic",
+        "源石黑体",
+        "GenSekiGothic TW",
+        "GenSekiGothic2",
+        "GenSekiGothic2 TW"
+      ],
+      "postscript_prefixes": [
+        "GenSekiGothic",
+        "GenSekiGothic2"
+      ],
       "exact_only": false,
-      "scripts": ["zh-Hant", "zh-Hans", "latin"],
+      "scripts": [
+        "zh-Hant",
+        "zh-Hans",
+        "latin"
+      ],
       "style": "sans",
       "license_category": "open_source",
       "license_spdx": "OFL-1.1",
@@ -648,16 +931,35 @@
       "attribution_required": false,
       "reserved_font_name": "GenSekiGothic",
       "source_url": "https://github.com/ButTaiwan/genseki-font",
-      "sync_sources": [],
+      "sync_sources": [
+        {
+          "url": "https://github.com/ButTaiwan/genseki-font/releases/download/v2.100/GenSekiGothic2TW-otf.zip",
+          "archive": "zip",
+          "include_globs": [
+            "*-R.otf",
+            "*-B.otf"
+          ]
+        }
+      ],
       "notes": "SIL OFL 1.1；基于思源黑体改造的微硬朗风格字体，可免费商用"
     },
     {
       "font_id": "resource-han-rounded",
       "display_name": "资源圆体 (Resource Han Rounded)",
-      "family_names": ["Resource Han Rounded CN", "Resource Han Rounded", "资源圆体"],
-      "postscript_prefixes": ["ResourceHanRounded"],
+      "family_names": [
+        "Resource Han Rounded CN",
+        "Resource Han Rounded",
+        "资源圆体"
+      ],
+      "postscript_prefixes": [
+        "ResourceHanRounded"
+      ],
       "exact_only": false,
-      "scripts": ["zh-Hans", "zh-Hant", "latin"],
+      "scripts": [
+        "zh-Hans",
+        "zh-Hant",
+        "latin"
+      ],
       "style": "round",
       "license_category": "open_source",
       "license_spdx": "OFL-1.1",
@@ -674,10 +976,22 @@
     {
       "font_id": "gen-sen-rounded",
       "display_name": "源泉圆体 (GenSenRounded)",
-      "family_names": ["GenSenRounded", "源泉圆体"],
-      "postscript_prefixes": ["GenSenRounded"],
+      "family_names": [
+        "GenSenRounded",
+        "源泉圆体",
+        "GenSenRounded2",
+        "GenSenRounded2 TW"
+      ],
+      "postscript_prefixes": [
+        "GenSenRounded",
+        "GenSenRounded2"
+      ],
       "exact_only": false,
-      "scripts": ["zh-Hant", "zh-Hans", "latin"],
+      "scripts": [
+        "zh-Hant",
+        "zh-Hans",
+        "latin"
+      ],
       "style": "round",
       "license_category": "open_source",
       "license_spdx": "OFL-1.1",
@@ -688,16 +1002,37 @@
       "attribution_required": false,
       "reserved_font_name": "GenSenRounded",
       "source_url": "https://github.com/ButTaiwan/gensen-font",
-      "sync_sources": [],
+      "sync_sources": [
+        {
+          "url": "https://github.com/ButTaiwan/gensen-font/releases/download/v2.100/GenSenRounded2TW-otf.zip",
+          "archive": "zip",
+          "include_globs": [
+            "*-R.otf",
+            "*-B.otf"
+          ]
+        }
+      ],
       "notes": "SIL OFL 1.1；可免费商用圆体字族"
     },
     {
       "font_id": "gen-wan-min",
       "display_name": "源云明体 (GenWanMin)",
-      "family_names": ["GenWanMin", "源云明体"],
-      "postscript_prefixes": ["GenWanMin"],
+      "family_names": [
+        "GenWanMin",
+        "源云明体",
+        "GenWanMin2",
+        "GenWanMin2 TW"
+      ],
+      "postscript_prefixes": [
+        "GenWanMin",
+        "GenWanMin2"
+      ],
       "exact_only": false,
-      "scripts": ["zh-Hant", "zh-Hans", "latin"],
+      "scripts": [
+        "zh-Hant",
+        "zh-Hans",
+        "latin"
+      ],
       "style": "serif",
       "license_category": "open_source",
       "license_spdx": "OFL-1.1",
@@ -708,16 +1043,34 @@
       "attribution_required": false,
       "reserved_font_name": "GenWanMin",
       "source_url": "https://github.com/ButTaiwan/genwan-font",
-      "sync_sources": [],
+      "sync_sources": [
+        {
+          "url": "https://github.com/ButTaiwan/genwan-font/releases/download/v2.100/GenWanMin2TW-otf.zip",
+          "archive": "zip",
+          "include_globs": [
+            "*-R.otf",
+            "*-B.otf"
+          ]
+        }
+      ],
       "notes": "SIL OFL 1.1；柔化明体开源字体，可免费商用"
     },
     {
       "font_id": "gen-yo-gothic",
       "display_name": "源样黑体 (GenYoGothic)",
-      "family_names": ["GenYoGothic", "源样黑体"],
-      "postscript_prefixes": ["GenYoGothic"],
+      "family_names": [
+        "GenYoGothic",
+        "源样黑体"
+      ],
+      "postscript_prefixes": [
+        "GenYoGothic"
+      ],
       "exact_only": false,
-      "scripts": ["zh-Hant", "zh-Hans", "latin"],
+      "scripts": [
+        "zh-Hant",
+        "zh-Hans",
+        "latin"
+      ],
       "style": "sans",
       "license_category": "open_source",
       "license_spdx": "OFL-1.1",
@@ -734,10 +1087,20 @@
     {
       "font_id": "chill-round",
       "display_name": "寒蝉全圆体 (ChillRound)",
-      "family_names": ["ChillRound", "ChillRoundF", "ChillRoundM", "寒蝉全圆体"],
-      "postscript_prefixes": ["ChillRound"],
+      "family_names": [
+        "ChillRound",
+        "ChillRoundF",
+        "ChillRoundM",
+        "寒蝉全圆体"
+      ],
+      "postscript_prefixes": [
+        "ChillRound"
+      ],
       "exact_only": false,
-      "scripts": ["zh-Hans", "latin"],
+      "scripts": [
+        "zh-Hans",
+        "latin"
+      ],
       "style": "round",
       "license_category": "open_source",
       "license_spdx": "OFL-1.1",
@@ -748,16 +1111,35 @@
       "attribution_required": false,
       "reserved_font_name": null,
       "source_url": "https://github.com/Warren2060/ChillRound",
-      "sync_sources": [],
+      "sync_sources": [
+        {
+          "url": "https://github.com/Warren2060/ChillRound/releases/download/v1.805/ChillRoundM_v1.805.zip",
+          "archive": "zip",
+          "include_globs": [
+            "*.ttf",
+            "*.otf"
+          ]
+        }
+      ],
       "notes": "SIL OFL 1.1；全圆角黑体，可免费商用"
     },
     {
       "font_id": "huiwen-mincho",
       "display_name": "汇文明朝体 (Huiwen-mincho)",
-      "family_names": ["Huiwen-mincho", "HuiwenMincho", "汇文明朝体"],
-      "postscript_prefixes": ["Huiwen"],
+      "family_names": [
+        "Huiwen-mincho",
+        "HuiwenMincho",
+        "汇文明朝体"
+      ],
+      "postscript_prefixes": [
+        "Huiwen"
+      ],
       "exact_only": false,
-      "scripts": ["zh-Hans", "zh-Hant", "latin"],
+      "scripts": [
+        "zh-Hans",
+        "zh-Hant",
+        "latin"
+      ],
       "style": "serif",
       "license_category": "open_source",
       "license_spdx": "OFL-1.1",
@@ -774,10 +1156,18 @@
     {
       "font_id": "zhuque-fangsong",
       "display_name": "朱雀仿宋 (Zhuque Fangsong)",
-      "family_names": ["Zhuque Fangsong", "朱雀仿宋"],
-      "postscript_prefixes": ["ZhuqueFangsong"],
+      "family_names": [
+        "Zhuque Fangsong",
+        "朱雀仿宋"
+      ],
+      "postscript_prefixes": [
+        "ZhuqueFangsong"
+      ],
       "exact_only": false,
-      "scripts": ["zh-Hans", "latin"],
+      "scripts": [
+        "zh-Hans",
+        "latin"
+      ],
       "style": "serif",
       "license_category": "open_source",
       "license_spdx": "OFL-1.1",
@@ -792,7 +1182,9 @@
         {
           "url": "https://github.com/TrionesType/zhuque/releases/download/v0.212/ZhuqueFangsong-v0.212.zip",
           "archive": "zip",
-          "include_globs": ["*.ttf"]
+          "include_globs": [
+            "*.ttf"
+          ]
         }
       ],
       "notes": "SIL OFL 1.1；开源精品仿宋体，可免费商用"
@@ -800,10 +1192,19 @@
     {
       "font_id": "yozai-font",
       "display_name": "悠哉字体 (Yozai Font)",
-      "family_names": ["Yozai", "Yozai Font", "悠哉字体"],
-      "postscript_prefixes": ["Yozai"],
+      "family_names": [
+        "Yozai",
+        "Yozai Font",
+        "悠哉字体"
+      ],
+      "postscript_prefixes": [
+        "Yozai"
+      ],
       "exact_only": false,
-      "scripts": ["zh-Hans", "latin"],
+      "scripts": [
+        "zh-Hans",
+        "latin"
+      ],
       "style": "handwriting",
       "license_category": "open_source",
       "license_spdx": "OFL-1.1",
@@ -818,7 +1219,9 @@
         {
           "url": "https://github.com/lxgw/yozai-font/releases/latest/download/Yozai-Regular.ttf",
           "archive": "none",
-          "include_globs": ["Yozai-Regular.ttf"]
+          "include_globs": [
+            "Yozai-Regular.ttf"
+          ]
         }
       ],
       "notes": "SIL OFL 1.1；手写硬笔风格，可免费商用"
@@ -826,10 +1229,20 @@
     {
       "font_id": "jiangxi-zhuokai",
       "display_name": "江西拙楷 (Jiangxi Zhuokai)",
-      "family_names": ["jiangxizhuokai", "Jiangxi Zhuokai", "江西拙楷"],
-      "postscript_prefixes": ["jiangxizhuokai", "JiangxiZhuokai"],
+      "family_names": [
+        "jiangxizhuokai",
+        "Jiangxi Zhuokai",
+        "江西拙楷"
+      ],
+      "postscript_prefixes": [
+        "jiangxizhuokai",
+        "JiangxiZhuokai"
+      ],
       "exact_only": false,
-      "scripts": ["zh-Hans", "latin"],
+      "scripts": [
+        "zh-Hans",
+        "latin"
+      ],
       "style": "kai",
       "license_category": "open_source",
       "license_spdx": "OFL-1.1",
@@ -846,10 +1259,21 @@
     {
       "font_id": "qingsong-handwriting",
       "display_name": "清松手写体 (Jason Handwriting)",
-      "family_names": ["JasonHandwriting1", "JasonHandwriting2", "JasonHandwriting3", "清松手写体"],
-      "postscript_prefixes": ["JasonHandwriting"],
+      "family_names": [
+        "JasonHandwriting1",
+        "JasonHandwriting2",
+        "JasonHandwriting3",
+        "清松手写体"
+      ],
+      "postscript_prefixes": [
+        "JasonHandwriting"
+      ],
       "exact_only": false,
-      "scripts": ["zh-Hant", "zh-Hans", "latin"],
+      "scripts": [
+        "zh-Hant",
+        "zh-Hans",
+        "latin"
+      ],
       "style": "handwriting",
       "license_category": "open_source",
       "license_spdx": "OFL-1.1",
@@ -866,10 +1290,19 @@
     {
       "font_id": "maoken-zhuyuan",
       "display_name": "猫啃珠圆体 (Maoken Zhuyuan)",
-      "family_names": ["MaokenZhuyuanTi", "Maoken Zhuyuan", "猫啃珠圆体"],
-      "postscript_prefixes": ["MaokenZhuyuan"],
+      "family_names": [
+        "MaokenZhuyuanTi",
+        "Maoken Zhuyuan",
+        "猫啃珠圆体"
+      ],
+      "postscript_prefixes": [
+        "MaokenZhuyuan"
+      ],
       "exact_only": false,
-      "scripts": ["zh-Hans", "latin"],
+      "scripts": [
+        "zh-Hans",
+        "latin"
+      ],
       "style": "round",
       "license_category": "open_source",
       "license_spdx": "OFL-1.1",
@@ -886,10 +1319,19 @@
     {
       "font_id": "maoken-wangxingyuan",
       "display_name": "猫啃忘形圆 (Maoken Wangxingyuan)",
-      "family_names": ["MaokenWangxingyuan", "Maoken Wangxingyuan", "猫啃忘形圆"],
-      "postscript_prefixes": ["MaokenWangxingyuan"],
+      "family_names": [
+        "MaokenWangxingyuan",
+        "Maoken Wangxingyuan",
+        "猫啃忘形圆"
+      ],
+      "postscript_prefixes": [
+        "MaokenWangxingyuan"
+      ],
       "exact_only": false,
-      "scripts": ["zh-Hans", "latin"],
+      "scripts": [
+        "zh-Hans",
+        "latin"
+      ],
       "style": "round",
       "license_category": "open_source",
       "license_spdx": "OFL-1.1",
@@ -906,10 +1348,20 @@
     {
       "font_id": "maoken-shijinhei",
       "display_name": "猫啃什锦黑 (Maoken Shijinhei)",
-      "family_names": ["MaokenAssortedSans", "Maoken Shijinhei", "猫啃什锦黑"],
-      "postscript_prefixes": ["MaokenAssortedSans", "MaokenShijinhei"],
+      "family_names": [
+        "MaokenAssortedSans",
+        "Maoken Shijinhei",
+        "猫啃什锦黑"
+      ],
+      "postscript_prefixes": [
+        "MaokenAssortedSans",
+        "MaokenShijinhei"
+      ],
       "exact_only": false,
-      "scripts": ["zh-Hans", "latin"],
+      "scripts": [
+        "zh-Hans",
+        "latin"
+      ],
       "style": "display",
       "license_category": "open_source",
       "license_spdx": "OFL-1.1",
@@ -926,10 +1378,21 @@
     {
       "font_id": "alibaba-puhuiti",
       "display_name": "阿里巴巴普惠体 (Alibaba PuHuiTi)",
-      "family_names": ["Alibaba PuHuiTi", "Alibaba PuHuiTi 2.0", "Alibaba PuHuiTi 3.0", "阿里巴巴普惠体"],
-      "postscript_prefixes": ["AlibabaPuHuiTi", "Alibaba-PuHuiTi"],
+      "family_names": [
+        "Alibaba PuHuiTi",
+        "Alibaba PuHuiTi 2.0",
+        "Alibaba PuHuiTi 3.0",
+        "阿里巴巴普惠体"
+      ],
+      "postscript_prefixes": [
+        "AlibabaPuHuiTi",
+        "Alibaba-PuHuiTi"
+      ],
       "exact_only": false,
-      "scripts": ["zh-Hans", "latin"],
+      "scripts": [
+        "zh-Hans",
+        "latin"
+      ],
       "style": "sans",
       "license_category": "free_commercial_proprietary",
       "license_spdx": "Proprietary-Free-Commercial",
@@ -946,10 +1409,18 @@
     {
       "font_id": "alimama-shuheiti",
       "display_name": "阿里妈妈数黑体 (Alimama ShuHeiTi)",
-      "family_names": ["Alimama ShuHeiTi", "阿里妈妈数黑体"],
-      "postscript_prefixes": ["AlimamaShuHeiTi"],
+      "family_names": [
+        "Alimama ShuHeiTi",
+        "阿里妈妈数黑体"
+      ],
+      "postscript_prefixes": [
+        "AlimamaShuHeiTi"
+      ],
       "exact_only": false,
-      "scripts": ["zh-Hans", "latin"],
+      "scripts": [
+        "zh-Hans",
+        "latin"
+      ],
       "style": "display",
       "license_category": "free_commercial_proprietary",
       "license_spdx": "Proprietary-Free-Commercial",
@@ -966,10 +1437,18 @@
     {
       "font_id": "alimama-dongfangdakai",
       "display_name": "阿里妈妈东方大楷 (Alimama DongFangDaKai)",
-      "family_names": ["Alimama DongFangDaKai", "阿里妈妈东方大楷"],
-      "postscript_prefixes": ["AlimamaDongFangDaKai"],
+      "family_names": [
+        "Alimama DongFangDaKai",
+        "阿里妈妈东方大楷"
+      ],
+      "postscript_prefixes": [
+        "AlimamaDongFangDaKai"
+      ],
       "exact_only": false,
-      "scripts": ["zh-Hans", "latin"],
+      "scripts": [
+        "zh-Hans",
+        "latin"
+      ],
       "style": "kai",
       "license_category": "free_commercial_proprietary",
       "license_spdx": "Proprietary-Free-Commercial",
@@ -986,10 +1465,19 @@
     {
       "font_id": "alimama-fangyuanti",
       "display_name": "阿里妈妈方圆体 (Alimama FangYuanTi)",
-      "family_names": ["Alimama FangYuanTi VF", "Alimama FangYuanTi", "阿里妈妈方圆体"],
-      "postscript_prefixes": ["AlimamaFangYuanTi"],
+      "family_names": [
+        "Alimama FangYuanTi VF",
+        "Alimama FangYuanTi",
+        "阿里妈妈方圆体"
+      ],
+      "postscript_prefixes": [
+        "AlimamaFangYuanTi"
+      ],
       "exact_only": false,
-      "scripts": ["zh-Hans", "latin"],
+      "scripts": [
+        "zh-Hans",
+        "latin"
+      ],
       "style": "round",
       "license_category": "free_commercial_proprietary",
       "license_spdx": "Proprietary-Free-Commercial",
@@ -1006,10 +1494,18 @@
     {
       "font_id": "alimama-daoliti",
       "display_name": "阿里妈妈刀隶体 (Alimama DaoLiTi)",
-      "family_names": ["Alimama DaoLiTi", "阿里妈妈刀隶体"],
-      "postscript_prefixes": ["AlimamaDaoLiTi"],
+      "family_names": [
+        "Alimama DaoLiTi",
+        "阿里妈妈刀隶体"
+      ],
+      "postscript_prefixes": [
+        "AlimamaDaoLiTi"
+      ],
       "exact_only": false,
-      "scripts": ["zh-Hans", "latin"],
+      "scripts": [
+        "zh-Hans",
+        "latin"
+      ],
       "style": "display",
       "license_category": "free_commercial_proprietary",
       "license_spdx": "Proprietary-Free-Commercial",
@@ -1026,10 +1522,18 @@
     {
       "font_id": "alimama-agile",
       "display_name": "阿里妈妈灵动体 (Alimama Agile)",
-      "family_names": ["Alimama Agile", "阿里妈妈灵动体"],
-      "postscript_prefixes": ["AlimamaAgile"],
+      "family_names": [
+        "Alimama Agile",
+        "阿里妈妈灵动体"
+      ],
+      "postscript_prefixes": [
+        "AlimamaAgile"
+      ],
       "exact_only": false,
-      "scripts": ["latin", "zh-Hans"],
+      "scripts": [
+        "latin",
+        "zh-Hans"
+      ],
       "style": "sans",
       "license_category": "free_commercial_proprietary",
       "license_spdx": "Proprietary-Free-Commercial",
@@ -1046,10 +1550,21 @@
     {
       "font_id": "harmonyos-sans",
       "display_name": "HarmonyOS Sans (鸿蒙黑体)",
-      "family_names": ["HarmonyOS Sans", "HarmonyOS Sans SC", "HarmonyOS Sans Naskh", "鸿蒙黑体"],
-      "postscript_prefixes": ["HarmonyOS_Sans", "HarmonyOSSans"],
+      "family_names": [
+        "HarmonyOS Sans",
+        "HarmonyOS Sans SC",
+        "HarmonyOS Sans Naskh",
+        "鸿蒙黑体"
+      ],
+      "postscript_prefixes": [
+        "HarmonyOS_Sans",
+        "HarmonyOSSans"
+      ],
       "exact_only": false,
-      "scripts": ["zh-Hans", "latin"],
+      "scripts": [
+        "zh-Hans",
+        "latin"
+      ],
       "style": "sans",
       "license_category": "free_commercial_proprietary",
       "license_spdx": "Proprietary-Free-Commercial",
@@ -1066,10 +1581,20 @@
     {
       "font_id": "misans",
       "display_name": "MiSans (小米字体)",
-      "family_names": ["MiSans", "MiSans Latin", "MiSans VF", "小米字体"],
-      "postscript_prefixes": ["MiSans"],
+      "family_names": [
+        "MiSans",
+        "MiSans Latin",
+        "MiSans VF",
+        "小米字体"
+      ],
+      "postscript_prefixes": [
+        "MiSans"
+      ],
       "exact_only": false,
-      "scripts": ["zh-Hans", "latin"],
+      "scripts": [
+        "zh-Hans",
+        "latin"
+      ],
       "style": "sans",
       "license_category": "free_commercial_proprietary",
       "license_spdx": "Proprietary-Free-Commercial",
@@ -1086,10 +1611,20 @@
     {
       "font_id": "oppo-sans",
       "display_name": "OPPO Sans",
-      "family_names": ["OPPO Sans", "OPPOSans", "OPPO Sans 4.0"],
-      "postscript_prefixes": ["OPPOSans", "OPPO-Sans"],
+      "family_names": [
+        "OPPO Sans",
+        "OPPOSans",
+        "OPPO Sans 4.0"
+      ],
+      "postscript_prefixes": [
+        "OPPOSans",
+        "OPPO-Sans"
+      ],
       "exact_only": false,
-      "scripts": ["zh-Hans", "latin"],
+      "scripts": [
+        "zh-Hans",
+        "latin"
+      ],
       "style": "sans",
       "license_category": "free_commercial_proprietary",
       "license_spdx": "Proprietary-Free-Commercial",
@@ -1106,10 +1641,20 @@
     {
       "font_id": "honor-sans",
       "display_name": "HONOR Sans (荣耀字体)",
-      "family_names": ["HONOR Sans", "HONOR Sans CN", "荣耀字体"],
-      "postscript_prefixes": ["HONORSans", "HonorSans"],
+      "family_names": [
+        "HONOR Sans",
+        "HONOR Sans CN",
+        "荣耀字体"
+      ],
+      "postscript_prefixes": [
+        "HONORSans",
+        "HonorSans"
+      ],
       "exact_only": false,
-      "scripts": ["zh-Hans", "latin"],
+      "scripts": [
+        "zh-Hans",
+        "latin"
+      ],
       "style": "sans",
       "license_category": "free_commercial_proprietary",
       "license_spdx": "Proprietary-Free-Commercial",
@@ -1126,10 +1671,19 @@
     {
       "font_id": "dingtalk-jinbuti",
       "display_name": "钉钉进步体 (DingTalk JinBuTi)",
-      "family_names": ["DingTalk JinBuTi", "钉钉进步体"],
-      "postscript_prefixes": ["DingTalkJinBuTi", "DingTalk-JinBuTi"],
+      "family_names": [
+        "DingTalk JinBuTi",
+        "钉钉进步体"
+      ],
+      "postscript_prefixes": [
+        "DingTalkJinBuTi",
+        "DingTalk-JinBuTi"
+      ],
       "exact_only": false,
-      "scripts": ["zh-Hans", "latin"],
+      "scripts": [
+        "zh-Hans",
+        "latin"
+      ],
       "style": "display",
       "license_category": "free_commercial_proprietary",
       "license_spdx": "Proprietary-Free-Commercial",
@@ -1146,10 +1700,20 @@
     {
       "font_id": "kingsoft-cloud-font",
       "display_name": "金山云技术体 (Kingsoft Cloud Font)",
-      "family_names": ["Kingsoft_Cloud_Font", "Kingsoft Cloud Font", "金山云技术体"],
-      "postscript_prefixes": ["Kingsoft_Cloud_Font", "KingsoftCloudFont"],
+      "family_names": [
+        "Kingsoft_Cloud_Font",
+        "Kingsoft Cloud Font",
+        "金山云技术体"
+      ],
+      "postscript_prefixes": [
+        "Kingsoft_Cloud_Font",
+        "KingsoftCloudFont"
+      ],
       "exact_only": false,
-      "scripts": ["zh-Hans", "latin"],
+      "scripts": [
+        "zh-Hans",
+        "latin"
+      ],
       "style": "display",
       "license_category": "free_commercial_proprietary",
       "license_spdx": "Proprietary-Free-Commercial",
@@ -1166,10 +1730,20 @@
     {
       "font_id": "zcool-gaoduanhei",
       "display_name": "站酷高端黑 (ZCOOL GaoDuanHei)",
-      "family_names": ["zcool-gdh", "ZCOOL GaoDuanHei", "站酷高端黑"],
-      "postscript_prefixes": ["zcool-gdh", "ZCOOLGaoDuanHei"],
+      "family_names": [
+        "zcool-gdh",
+        "ZCOOL GaoDuanHei",
+        "站酷高端黑"
+      ],
+      "postscript_prefixes": [
+        "zcool-gdh",
+        "ZCOOLGaoDuanHei"
+      ],
       "exact_only": false,
-      "scripts": ["zh-Hans", "latin"],
+      "scripts": [
+        "zh-Hans",
+        "latin"
+      ],
       "style": "display",
       "license_category": "free_commercial_proprietary",
       "license_spdx": "Proprietary-Free-Commercial",
@@ -1186,10 +1760,19 @@
     {
       "font_id": "zcool-kuhei",
       "display_name": "站酷酷黑 (ZCOOL KuHei)",
-      "family_names": ["ZCOOL KuHei", "站酷酷黑"],
-      "postscript_prefixes": ["ZCOOLKuHei", "HuXiaoBoKuHei"],
+      "family_names": [
+        "ZCOOL KuHei",
+        "站酷酷黑"
+      ],
+      "postscript_prefixes": [
+        "ZCOOLKuHei",
+        "HuXiaoBoKuHei"
+      ],
       "exact_only": false,
-      "scripts": ["zh-Hans", "latin"],
+      "scripts": [
+        "zh-Hans",
+        "latin"
+      ],
       "style": "display",
       "license_category": "free_commercial_proprietary",
       "license_spdx": "Proprietary-Free-Commercial",
@@ -1206,10 +1789,20 @@
     {
       "font_id": "zcool-wenyiti",
       "display_name": "站酷文艺体 (ZCOOL WenYiTi)",
-      "family_names": ["zcoolwenyiti", "ZCOOL WenYiTi", "站酷文艺体"],
-      "postscript_prefixes": ["zcoolwenyiti", "ZCOOLWenYiTi"],
+      "family_names": [
+        "zcoolwenyiti",
+        "ZCOOL WenYiTi",
+        "站酷文艺体"
+      ],
+      "postscript_prefixes": [
+        "zcoolwenyiti",
+        "ZCOOLWenYiTi"
+      ],
       "exact_only": false,
-      "scripts": ["zh-Hans", "latin"],
+      "scripts": [
+        "zh-Hans",
+        "latin"
+      ],
       "style": "serif",
       "license_category": "free_commercial_proprietary",
       "license_spdx": "Proprietary-Free-Commercial",
@@ -1226,10 +1819,19 @@
     {
       "font_id": "tsanger-yuyangt",
       "display_name": "站酷仓耳渔阳体 (TsangerYuYangT)",
-      "family_names": ["TsangerYuYangT", "仓耳渔阳体", "站酷仓耳渔阳体"],
-      "postscript_prefixes": ["TsangerYuYangT"],
+      "family_names": [
+        "TsangerYuYangT",
+        "仓耳渔阳体",
+        "站酷仓耳渔阳体"
+      ],
+      "postscript_prefixes": [
+        "TsangerYuYangT"
+      ],
       "exact_only": false,
-      "scripts": ["zh-Hans", "latin"],
+      "scripts": [
+        "zh-Hans",
+        "latin"
+      ],
       "style": "sans",
       "license_category": "free_commercial_proprietary",
       "license_spdx": "Proprietary-Free-Commercial",
@@ -1246,10 +1848,21 @@
     {
       "font_id": "tsanger-jinkai",
       "display_name": "仓耳今楷 (TsangerJinKai)",
-      "family_names": ["TsangerJinKai01", "TsangerJinKai02", "TsangerJinKai03", "TsangerJinKai", "仓耳今楷"],
-      "postscript_prefixes": ["TsangerJinKai"],
+      "family_names": [
+        "TsangerJinKai01",
+        "TsangerJinKai02",
+        "TsangerJinKai03",
+        "TsangerJinKai",
+        "仓耳今楷"
+      ],
+      "postscript_prefixes": [
+        "TsangerJinKai"
+      ],
       "exact_only": false,
-      "scripts": ["zh-Hans", "latin"],
+      "scripts": [
+        "zh-Hans",
+        "latin"
+      ],
       "style": "kai",
       "license_category": "free_commercial_proprietary",
       "license_spdx": "Proprietary-Free-Commercial",
@@ -1266,10 +1879,18 @@
     {
       "font_id": "pangmenzhengdao-title",
       "display_name": "庞门正道标题体 (PangMenZhengDao Title)",
-      "family_names": ["PangMenZhengDao", "庞门正道标题体"],
-      "postscript_prefixes": ["PangMenZhengDao"],
+      "family_names": [
+        "PangMenZhengDao",
+        "庞门正道标题体"
+      ],
+      "postscript_prefixes": [
+        "PangMenZhengDao"
+      ],
       "exact_only": false,
-      "scripts": ["zh-Hans", "latin"],
+      "scripts": [
+        "zh-Hans",
+        "latin"
+      ],
       "style": "display",
       "license_category": "free_commercial_proprietary",
       "license_spdx": "Proprietary-Free-Commercial",
@@ -1286,10 +1907,18 @@
     {
       "font_id": "pangmenzhengdao-cushu",
       "display_name": "庞门正道粗书体 (PangMenZhengDao CuShu)",
-      "family_names": ["PangMenZhengDaoCuShu", "庞门正道粗书体"],
-      "postscript_prefixes": ["PangMenZhengDaoCuShu"],
+      "family_names": [
+        "PangMenZhengDaoCuShu",
+        "庞门正道粗书体"
+      ],
+      "postscript_prefixes": [
+        "PangMenZhengDaoCuShu"
+      ],
       "exact_only": false,
-      "scripts": ["zh-Hans", "latin"],
+      "scripts": [
+        "zh-Hans",
+        "latin"
+      ],
       "style": "handwriting",
       "license_category": "free_commercial_proprietary",
       "license_spdx": "Proprietary-Free-Commercial",
@@ -1306,10 +1935,18 @@
     {
       "font_id": "youshe-biaotihei",
       "display_name": "优设标题黑 (YouSheBiaoTiHei)",
-      "family_names": ["YouSheBiaoTiHei", "优设标题黑"],
-      "postscript_prefixes": ["YouSheBiaoTiHei"],
+      "family_names": [
+        "YouSheBiaoTiHei",
+        "优设标题黑"
+      ],
+      "postscript_prefixes": [
+        "YouSheBiaoTiHei"
+      ],
       "exact_only": false,
-      "scripts": ["zh-Hans", "latin"],
+      "scripts": [
+        "zh-Hans",
+        "latin"
+      ],
       "style": "display",
       "license_category": "free_commercial_proprietary",
       "license_spdx": "Proprietary-Free-Commercial",
@@ -1326,10 +1963,20 @@
     {
       "font_id": "yangrendong-zhushiti",
       "display_name": "杨任东竹石体 (YangRenDong ZhuShiTi)",
-      "family_names": ["YRDZST", "YangRenDongZhuShiTi", "杨任东竹石体"],
-      "postscript_prefixes": ["YRDZST", "YangRenDong"],
+      "family_names": [
+        "YRDZST",
+        "YangRenDongZhuShiTi",
+        "杨任东竹石体"
+      ],
+      "postscript_prefixes": [
+        "YRDZST",
+        "YangRenDong"
+      ],
       "exact_only": false,
-      "scripts": ["zh-Hans", "latin"],
+      "scripts": [
+        "zh-Hans",
+        "latin"
+      ],
       "style": "handwriting",
       "license_category": "free_commercial_proprietary",
       "license_spdx": "Proprietary-Free-Commercial",
@@ -1346,10 +1993,20 @@
     {
       "font_id": "huxiaobo-nanshen",
       "display_name": "胡晓波男神体 (HuXiaoBo NanShen)",
-      "family_names": ["HuXiaoBo-NanShen", "HuXiaoBoNanShen", "胡晓波男神体"],
-      "postscript_prefixes": ["HuXiaoBo-NanShen", "HuXiaoBoNanShen"],
+      "family_names": [
+        "HuXiaoBo-NanShen",
+        "HuXiaoBoNanShen",
+        "胡晓波男神体"
+      ],
+      "postscript_prefixes": [
+        "HuXiaoBo-NanShen",
+        "HuXiaoBoNanShen"
+      ],
       "exact_only": false,
-      "scripts": ["zh-Hans", "latin"],
+      "scripts": [
+        "zh-Hans",
+        "latin"
+      ],
       "style": "display",
       "license_category": "free_commercial_proprietary",
       "license_spdx": "Proprietary-Free-Commercial",
@@ -1366,10 +2023,20 @@
     {
       "font_id": "huxiaobo-saobao",
       "display_name": "胡晓波骚包体 (HuXiaoBo SaoBao)",
-      "family_names": ["HuXiaoBo-SaoBao", "HuXiaoBoSaoBao", "胡晓波骚包体"],
-      "postscript_prefixes": ["HuXiaoBo-SaoBao", "HuXiaoBoSaoBao"],
+      "family_names": [
+        "HuXiaoBo-SaoBao",
+        "HuXiaoBoSaoBao",
+        "胡晓波骚包体"
+      ],
+      "postscript_prefixes": [
+        "HuXiaoBo-SaoBao",
+        "HuXiaoBoSaoBao"
+      ],
       "exact_only": false,
-      "scripts": ["zh-Hans", "latin"],
+      "scripts": [
+        "zh-Hans",
+        "latin"
+      ],
       "style": "display",
       "license_category": "free_commercial_proprietary",
       "license_spdx": "Proprietary-Free-Commercial",
@@ -1386,10 +2053,20 @@
     {
       "font_id": "huxiaobo-zhenshuai",
       "display_name": "胡晓波真帅体 (HuXiaoBo ZhenShuai)",
-      "family_names": ["HuXiaoBo-ZhenShuai", "HuXiaoBoZhenShuai", "胡晓波真帅体"],
-      "postscript_prefixes": ["HuXiaoBo-ZhenShuai", "HuXiaoBoZhenShuai"],
+      "family_names": [
+        "HuXiaoBo-ZhenShuai",
+        "HuXiaoBoZhenShuai",
+        "胡晓波真帅体"
+      ],
+      "postscript_prefixes": [
+        "HuXiaoBo-ZhenShuai",
+        "HuXiaoBoZhenShuai"
+      ],
       "exact_only": false,
-      "scripts": ["zh-Hans", "latin"],
+      "scripts": [
+        "zh-Hans",
+        "latin"
+      ],
       "style": "display",
       "license_category": "free_commercial_proprietary",
       "license_spdx": "Proprietary-Free-Commercial",
@@ -1406,10 +2083,20 @@
     {
       "font_id": "baotu-xiaobaiti",
       "display_name": "包图小白体 (BaoTu XiaoBaiTi)",
-      "family_names": ["baotuxiaobaiti", "BaoTuXiaoBaiTi", "包图小白体"],
-      "postscript_prefixes": ["baotuxiaobaiti", "BaoTuXiaoBaiTi"],
+      "family_names": [
+        "baotuxiaobaiti",
+        "BaoTuXiaoBaiTi",
+        "包图小白体"
+      ],
+      "postscript_prefixes": [
+        "baotuxiaobaiti",
+        "BaoTuXiaoBaiTi"
+      ],
       "exact_only": false,
-      "scripts": ["zh-Hans", "latin"],
+      "scripts": [
+        "zh-Hans",
+        "latin"
+      ],
       "style": "display",
       "license_category": "free_commercial_proprietary",
       "license_spdx": "Proprietary-Free-Commercial",
@@ -1426,10 +2113,19 @@
     {
       "font_id": "honglei-banshu",
       "display_name": "鸿雷板书简体 (HongLei BanShu)",
-      "family_names": ["HongLeiBanShuJianTi", "HongLei BanShu", "鸿雷板书简体"],
-      "postscript_prefixes": ["HongLeiBanShu"],
+      "family_names": [
+        "HongLeiBanShuJianTi",
+        "HongLei BanShu",
+        "鸿雷板书简体"
+      ],
+      "postscript_prefixes": [
+        "HongLeiBanShu"
+      ],
       "exact_only": false,
-      "scripts": ["zh-Hans", "latin"],
+      "scripts": [
+        "zh-Hans",
+        "latin"
+      ],
       "style": "handwriting",
       "license_category": "free_commercial_proprietary",
       "license_spdx": "Proprietary-Free-Commercial",
@@ -1446,10 +2142,19 @@
     {
       "font_id": "honglei-xingshu",
       "display_name": "鸿雷行书简体 (HongLei XingShu)",
-      "family_names": ["HongLeiXingShuJianTi", "HongLei XingShu", "鸿雷行书简体"],
-      "postscript_prefixes": ["HongLeiXingShu"],
+      "family_names": [
+        "HongLeiXingShuJianTi",
+        "HongLei XingShu",
+        "鸿雷行书简体"
+      ],
+      "postscript_prefixes": [
+        "HongLeiXingShu"
+      ],
       "exact_only": false,
-      "scripts": ["zh-Hans", "latin"],
+      "scripts": [
+        "zh-Hans",
+        "latin"
+      ],
       "style": "handwriting",
       "license_category": "free_commercial_proprietary",
       "license_spdx": "Proprietary-Free-Commercial",
@@ -1466,10 +2171,19 @@
     {
       "font_id": "yanshi-xiaxingkai",
       "display_name": "演示夏行楷 (YanShi XiaXingKai)",
-      "family_names": ["Slidefu", "YanShiXiaXingKai", "演示夏行楷"],
-      "postscript_prefixes": ["YanShiXiaXingKai"],
+      "family_names": [
+        "Slidefu",
+        "YanShiXiaXingKai",
+        "演示夏行楷"
+      ],
+      "postscript_prefixes": [
+        "YanShiXiaXingKai"
+      ],
       "exact_only": false,
-      "scripts": ["zh-Hans", "latin"],
+      "scripts": [
+        "zh-Hans",
+        "latin"
+      ],
       "style": "handwriting",
       "license_category": "free_commercial_proprietary",
       "license_spdx": "Proprietary-Free-Commercial",
@@ -1486,10 +2200,18 @@
     {
       "font_id": "yanshi-youranxiaokai",
       "display_name": "演示悠然小楷 (YanShi YouRanXiaoKai)",
-      "family_names": ["YanShiYouRanXiaoKai", "演示悠然小楷"],
-      "postscript_prefixes": ["YanShiYouRanXiaoKai"],
+      "family_names": [
+        "YanShiYouRanXiaoKai",
+        "演示悠然小楷"
+      ],
+      "postscript_prefixes": [
+        "YanShiYouRanXiaoKai"
+      ],
       "exact_only": false,
-      "scripts": ["zh-Hans", "latin"],
+      "scripts": [
+        "zh-Hans",
+        "latin"
+      ],
       "style": "kai",
       "license_category": "free_commercial_proprietary",
       "license_spdx": "Proprietary-Free-Commercial",
@@ -1506,10 +2228,18 @@
     {
       "font_id": "yanshi-qiuhongkai",
       "display_name": "演示秋鸿楷 (YanShi QiuHongKai)",
-      "family_names": ["YanShiQiuHongKai", "演示秋鸿楷"],
-      "postscript_prefixes": ["YanShiQiuHongKai"],
+      "family_names": [
+        "YanShiQiuHongKai",
+        "演示秋鸿楷"
+      ],
+      "postscript_prefixes": [
+        "YanShiQiuHongKai"
+      ],
       "exact_only": false,
-      "scripts": ["zh-Hans", "latin"],
+      "scripts": [
+        "zh-Hans",
+        "latin"
+      ],
       "style": "kai",
       "license_category": "free_commercial_proprietary",
       "license_spdx": "Proprietary-Free-Commercial",
@@ -1526,10 +2256,18 @@
     {
       "font_id": "yanshi-foxiti",
       "display_name": "演示佛系体 (YanShi FoXiTi)",
-      "family_names": ["YanShiFoXiTi", "演示佛系体"],
-      "postscript_prefixes": ["YanShiFoXiTi"],
+      "family_names": [
+        "YanShiFoXiTi",
+        "演示佛系体"
+      ],
+      "postscript_prefixes": [
+        "YanShiFoXiTi"
+      ],
       "exact_only": false,
-      "scripts": ["zh-Hans", "latin"],
+      "scripts": [
+        "zh-Hans",
+        "latin"
+      ],
       "style": "handwriting",
       "license_category": "free_commercial_proprietary",
       "license_spdx": "Proprietary-Free-Commercial",
@@ -1546,10 +2284,18 @@
     {
       "font_id": "biaoxiaozhi-wujiehei",
       "display_name": "标小智无界黑 (BiaoXiaoZhi WuJieHei)",
-      "family_names": ["BiaoXiaoZhiWuJieHei", "标小智无界黑"],
-      "postscript_prefixes": ["BiaoXiaoZhiWuJieHei"],
+      "family_names": [
+        "BiaoXiaoZhiWuJieHei",
+        "标小智无界黑"
+      ],
+      "postscript_prefixes": [
+        "BiaoXiaoZhiWuJieHei"
+      ],
       "exact_only": false,
-      "scripts": ["zh-Hans", "latin"],
+      "scripts": [
+        "zh-Hans",
+        "latin"
+      ],
       "style": "sans",
       "license_category": "free_commercial_proprietary",
       "license_spdx": "Proprietary-Free-Commercial",
@@ -1566,10 +2312,20 @@
     {
       "font_id": "zihun-biantaoti",
       "display_name": "字魂扁桃体 (ZiHun BianTaoTi)",
-      "family_names": ["字魂扁桃体", "ZiHun BianTaoTi", "ZihunBiantaoti"],
-      "postscript_prefixes": ["ZihunBiantaoti", "ZiHunBianTaoTi"],
+      "family_names": [
+        "字魂扁桃体",
+        "ZiHun BianTaoTi",
+        "ZihunBiantaoti"
+      ],
+      "postscript_prefixes": [
+        "ZihunBiantaoti",
+        "ZiHunBianTaoTi"
+      ],
       "exact_only": true,
-      "scripts": ["zh-Hans", "latin"],
+      "scripts": [
+        "zh-Hans",
+        "latin"
+      ],
       "style": "display",
       "license_category": "free_commercial_proprietary",
       "license_spdx": "Proprietary-Free-Commercial",
@@ -1611,7 +2367,11 @@
         "FZKTFW"
       ],
       "exact_only": true,
-      "scripts": ["zh-Hans", "zh-Hant", "latin"],
+      "scripts": [
+        "zh-Hans",
+        "zh-Hant",
+        "latin"
+      ],
       "style": "serif",
       "license_category": "conditional_free_commercial",
       "license_spdx": "Conditional-Free-Commercial",
@@ -1628,10 +2388,18 @@
     {
       "font_id": "inter",
       "display_name": "Inter",
-      "family_names": ["Inter", "Inter Variable", "Inter Tight"],
-      "postscript_prefixes": ["Inter"],
+      "family_names": [
+        "Inter",
+        "Inter Variable",
+        "Inter Tight"
+      ],
+      "postscript_prefixes": [
+        "Inter"
+      ],
       "exact_only": false,
-      "scripts": ["latin"],
+      "scripts": [
+        "latin"
+      ],
       "style": "sans",
       "license_category": "open_source",
       "license_spdx": "OFL-1.1",
@@ -1646,7 +2414,9 @@
         {
           "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/inter/Inter%5Bopsz%2Cwght%5D.ttf",
           "archive": "none",
-          "include_globs": ["Inter*.ttf"]
+          "include_globs": [
+            "Inter*.ttf"
+          ]
         }
       ],
       "notes": "SIL OFL 1.1；UI 与正文主流开源无衬线字体，可免费商用与嵌入"
@@ -1654,10 +2424,17 @@
     {
       "font_id": "roboto",
       "display_name": "Roboto",
-      "family_names": ["Roboto", "Roboto Flex"],
-      "postscript_prefixes": ["Roboto"],
+      "family_names": [
+        "Roboto",
+        "Roboto Flex"
+      ],
+      "postscript_prefixes": [
+        "Roboto"
+      ],
       "exact_only": false,
-      "scripts": ["latin"],
+      "scripts": [
+        "latin"
+      ],
       "style": "sans",
       "license_category": "open_source",
       "license_spdx": "OFL-1.1",
@@ -1672,7 +2449,9 @@
         {
           "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/roboto/Roboto%5Bwdth%2Cwght%5D.ttf",
           "archive": "none",
-          "include_globs": ["Roboto*.ttf"]
+          "include_globs": [
+            "Roboto*.ttf"
+          ]
         }
       ],
       "notes": "SIL OFL 1.1（Google Fonts 现行版本；早期 2.x 曾使用 Apache-2.0）；Android 与 Web 常用开源无衬线体，可免费商用"
@@ -1680,10 +2459,16 @@
     {
       "font_id": "roboto-mono",
       "display_name": "Roboto Mono",
-      "family_names": ["Roboto Mono"],
-      "postscript_prefixes": ["RobotoMono"],
+      "family_names": [
+        "Roboto Mono"
+      ],
+      "postscript_prefixes": [
+        "RobotoMono"
+      ],
       "exact_only": false,
-      "scripts": ["latin"],
+      "scripts": [
+        "latin"
+      ],
       "style": "mono",
       "license_category": "open_source",
       "license_spdx": "OFL-1.1",
@@ -1698,7 +2483,9 @@
         {
           "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/robotomono/RobotoMono%5Bwght%5D.ttf",
           "archive": "none",
-          "include_globs": ["RobotoMono*.ttf"]
+          "include_globs": [
+            "RobotoMono*.ttf"
+          ]
         }
       ],
       "notes": "SIL OFL 1.1（Google Fonts 现行版本）；等宽开源字体，可免费商用并随软件分发"
@@ -1706,10 +2493,16 @@
     {
       "font_id": "open-sans",
       "display_name": "Open Sans",
-      "family_names": ["Open Sans"],
-      "postscript_prefixes": ["OpenSans"],
+      "family_names": [
+        "Open Sans"
+      ],
+      "postscript_prefixes": [
+        "OpenSans"
+      ],
       "exact_only": false,
-      "scripts": ["latin"],
+      "scripts": [
+        "latin"
+      ],
       "style": "sans",
       "license_category": "open_source",
       "license_spdx": "OFL-1.1",
@@ -1719,13 +2512,17 @@
       "modification_allowed": true,
       "attribution_required": false,
       "reserved_font_name": "Open Sans",
-      "allowed_vendor_foundries": ["monotype_type"],
+      "allowed_vendor_foundries": [
+        "monotype_type"
+      ],
       "source_url": "https://github.com/googlefonts/opensans",
       "sync_sources": [
         {
           "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/opensans/OpenSans%5Bwdth%2Cwght%5D.ttf",
           "archive": "none",
-          "include_globs": ["OpenSans*.ttf"]
+          "include_globs": [
+            "OpenSans*.ttf"
+          ]
         }
       ],
       "notes": "SIL OFL 1.1；高可读性西文无衬线体，可免费商用"
@@ -1733,10 +2530,16 @@
     {
       "font_id": "lato",
       "display_name": "Lato",
-      "family_names": ["Lato"],
-      "postscript_prefixes": ["Lato"],
+      "family_names": [
+        "Lato"
+      ],
+      "postscript_prefixes": [
+        "Lato"
+      ],
       "exact_only": false,
-      "scripts": ["latin"],
+      "scripts": [
+        "latin"
+      ],
       "style": "sans",
       "license_category": "open_source",
       "license_spdx": "OFL-1.1",
@@ -1751,7 +2554,9 @@
         {
           "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/lato/Lato-Regular.ttf",
           "archive": "none",
-          "include_globs": ["Lato-Regular.ttf"]
+          "include_globs": [
+            "Lato-Regular.ttf"
+          ]
         }
       ],
       "notes": "SIL OFL 1.1；经典企业与网页开源字体，可免费商用"
@@ -1759,10 +2564,16 @@
     {
       "font_id": "montserrat",
       "display_name": "Montserrat",
-      "family_names": ["Montserrat"],
-      "postscript_prefixes": ["Montserrat"],
+      "family_names": [
+        "Montserrat"
+      ],
+      "postscript_prefixes": [
+        "Montserrat"
+      ],
       "exact_only": false,
-      "scripts": ["latin"],
+      "scripts": [
+        "latin"
+      ],
       "style": "sans",
       "license_category": "open_source",
       "license_spdx": "OFL-1.1",
@@ -1777,7 +2588,9 @@
         {
           "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/montserrat/Montserrat%5Bwght%5D.ttf",
           "archive": "none",
-          "include_globs": ["Montserrat*.ttf"]
+          "include_globs": [
+            "Montserrat*.ttf"
+          ]
         }
       ],
       "notes": "SIL OFL 1.1；几何标题开源西文字体，可免费商用"
@@ -1785,10 +2598,16 @@
     {
       "font_id": "poppins",
       "display_name": "Poppins",
-      "family_names": ["Poppins"],
-      "postscript_prefixes": ["Poppins"],
+      "family_names": [
+        "Poppins"
+      ],
+      "postscript_prefixes": [
+        "Poppins"
+      ],
       "exact_only": false,
-      "scripts": ["latin"],
+      "scripts": [
+        "latin"
+      ],
       "style": "sans",
       "license_category": "open_source",
       "license_spdx": "OFL-1.1",
@@ -1803,7 +2622,9 @@
         {
           "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/poppins/Poppins-Regular.ttf",
           "archive": "none",
-          "include_globs": ["Poppins-Regular.ttf"]
+          "include_globs": [
+            "Poppins-Regular.ttf"
+          ]
         }
       ],
       "notes": "SIL OFL 1.1；现代几何无衬线字体，可免费商用"
@@ -1811,10 +2632,18 @@
     {
       "font_id": "source-sans-3",
       "display_name": "Source Sans 3",
-      "family_names": ["Source Sans 3", "Source Sans Pro"],
-      "postscript_prefixes": ["SourceSans3", "SourceSansPro"],
+      "family_names": [
+        "Source Sans 3",
+        "Source Sans Pro"
+      ],
+      "postscript_prefixes": [
+        "SourceSans3",
+        "SourceSansPro"
+      ],
       "exact_only": false,
-      "scripts": ["latin"],
+      "scripts": [
+        "latin"
+      ],
       "style": "sans",
       "license_category": "open_source",
       "license_spdx": "OFL-1.1",
@@ -1829,7 +2658,9 @@
         {
           "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/sourcesans3/SourceSans3%5Bwght%5D.ttf",
           "archive": "none",
-          "include_globs": ["SourceSans3*.ttf"]
+          "include_globs": [
+            "SourceSans3*.ttf"
+          ]
         }
       ],
       "notes": "SIL OFL 1.1；Adobe 开源西文无衬线体，可免费商用"
@@ -1837,10 +2668,18 @@
     {
       "font_id": "source-serif-4",
       "display_name": "Source Serif 4",
-      "family_names": ["Source Serif 4", "Source Serif Pro"],
-      "postscript_prefixes": ["SourceSerif4", "SourceSerifPro"],
+      "family_names": [
+        "Source Serif 4",
+        "Source Serif Pro"
+      ],
+      "postscript_prefixes": [
+        "SourceSerif4",
+        "SourceSerifPro"
+      ],
       "exact_only": false,
-      "scripts": ["latin"],
+      "scripts": [
+        "latin"
+      ],
       "style": "serif",
       "license_category": "open_source",
       "license_spdx": "OFL-1.1",
@@ -1855,7 +2694,9 @@
         {
           "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/sourceserif4/SourceSerif4%5Bopsz%2Cwght%5D.ttf",
           "archive": "none",
-          "include_globs": ["SourceSerif4*.ttf"]
+          "include_globs": [
+            "SourceSerif4*.ttf"
+          ]
         }
       ],
       "notes": "SIL OFL 1.1；Adobe 开源西文衬线体，可免费商用"
@@ -1863,10 +2704,16 @@
     {
       "font_id": "source-code-pro",
       "display_name": "Source Code Pro",
-      "family_names": ["Source Code Pro"],
-      "postscript_prefixes": ["SourceCodePro"],
+      "family_names": [
+        "Source Code Pro"
+      ],
+      "postscript_prefixes": [
+        "SourceCodePro"
+      ],
       "exact_only": false,
-      "scripts": ["latin"],
+      "scripts": [
+        "latin"
+      ],
       "style": "mono",
       "license_category": "open_source",
       "license_spdx": "OFL-1.1",
@@ -1881,7 +2728,9 @@
         {
           "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/sourcecodepro/SourceCodePro%5Bwght%5D.ttf",
           "archive": "none",
-          "include_globs": ["SourceCodePro*.ttf"]
+          "include_globs": [
+            "SourceCodePro*.ttf"
+          ]
         }
       ],
       "notes": "SIL OFL 1.1；Adobe 开源等宽代码字体，可免费商用"
@@ -1889,10 +2738,17 @@
     {
       "font_id": "jetbrains-mono",
       "display_name": "JetBrains Mono",
-      "family_names": ["JetBrains Mono", "JetBrains Mono NL"],
-      "postscript_prefixes": ["JetBrainsMono"],
+      "family_names": [
+        "JetBrains Mono",
+        "JetBrains Mono NL"
+      ],
+      "postscript_prefixes": [
+        "JetBrainsMono"
+      ],
       "exact_only": false,
-      "scripts": ["latin"],
+      "scripts": [
+        "latin"
+      ],
       "style": "mono",
       "license_category": "open_source",
       "license_spdx": "OFL-1.1",
@@ -1907,7 +2763,9 @@
         {
           "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/jetbrainsmono/JetBrainsMono%5Bwght%5D.ttf",
           "archive": "none",
-          "include_globs": ["JetBrainsMono*.ttf"]
+          "include_globs": [
+            "JetBrainsMono*.ttf"
+          ]
         }
       ],
       "notes": "SIL OFL 1.1；JetBrains 开源开发者字体，可免费商用与嵌入"
@@ -1915,10 +2773,16 @@
     {
       "font_id": "fira-code",
       "display_name": "Fira Code",
-      "family_names": ["Fira Code"],
-      "postscript_prefixes": ["FiraCode"],
+      "family_names": [
+        "Fira Code"
+      ],
+      "postscript_prefixes": [
+        "FiraCode"
+      ],
       "exact_only": false,
-      "scripts": ["latin"],
+      "scripts": [
+        "latin"
+      ],
       "style": "mono",
       "license_category": "open_source",
       "license_spdx": "OFL-1.1",
@@ -1933,7 +2797,9 @@
         {
           "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/firacode/FiraCode%5Bwght%5D.ttf",
           "archive": "none",
-          "include_globs": ["FiraCode*.ttf"]
+          "include_globs": [
+            "FiraCode*.ttf"
+          ]
         }
       ],
       "notes": "SIL OFL 1.1；连字编程等宽字体，可免费商用"
@@ -1941,10 +2807,17 @@
     {
       "font_id": "fira-sans",
       "display_name": "Fira Sans",
-      "family_names": ["Fira Sans", "Fira Sans Condensed"],
-      "postscript_prefixes": ["FiraSans"],
+      "family_names": [
+        "Fira Sans",
+        "Fira Sans Condensed"
+      ],
+      "postscript_prefixes": [
+        "FiraSans"
+      ],
       "exact_only": false,
-      "scripts": ["latin"],
+      "scripts": [
+        "latin"
+      ],
       "style": "sans",
       "license_category": "open_source",
       "license_spdx": "OFL-1.1",
@@ -1959,7 +2832,9 @@
         {
           "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/firasans/FiraSans-Regular.ttf",
           "archive": "none",
-          "include_globs": ["FiraSans-Regular.ttf"]
+          "include_globs": [
+            "FiraSans-Regular.ttf"
+          ]
         }
       ],
       "notes": "SIL OFL 1.1；Mozilla 开源 UI 与正文无衬线体，可免费商用"
@@ -1967,10 +2842,17 @@
     {
       "font_id": "ibm-plex-sans",
       "display_name": "IBM Plex Sans",
-      "family_names": ["IBM Plex Sans", "IBM Plex Sans SC"],
-      "postscript_prefixes": ["IBMPlexSans"],
+      "family_names": [
+        "IBM Plex Sans",
+        "IBM Plex Sans SC"
+      ],
+      "postscript_prefixes": [
+        "IBMPlexSans"
+      ],
       "exact_only": false,
-      "scripts": ["latin"],
+      "scripts": [
+        "latin"
+      ],
       "style": "sans",
       "license_category": "open_source",
       "license_spdx": "OFL-1.1",
@@ -1985,7 +2867,9 @@
         {
           "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/ibmplexsans/IBMPlexSans%5Bwdth%2Cwght%5D.ttf",
           "archive": "none",
-          "include_globs": ["IBMPlexSans*.ttf"]
+          "include_globs": [
+            "IBMPlexSans*.ttf"
+          ]
         }
       ],
       "notes": "SIL OFL 1.1；IBM 开源企业级字体族，可免费商用"
@@ -1993,10 +2877,16 @@
     {
       "font_id": "ibm-plex-serif",
       "display_name": "IBM Plex Serif",
-      "family_names": ["IBM Plex Serif"],
-      "postscript_prefixes": ["IBMPlexSerif"],
+      "family_names": [
+        "IBM Plex Serif"
+      ],
+      "postscript_prefixes": [
+        "IBMPlexSerif"
+      ],
       "exact_only": false,
-      "scripts": ["latin"],
+      "scripts": [
+        "latin"
+      ],
       "style": "serif",
       "license_category": "open_source",
       "license_spdx": "OFL-1.1",
@@ -2011,7 +2901,9 @@
         {
           "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/ibmplexserif/IBMPlexSerif-Regular.ttf",
           "archive": "none",
-          "include_globs": ["IBMPlexSerif-Regular.ttf"]
+          "include_globs": [
+            "IBMPlexSerif-Regular.ttf"
+          ]
         }
       ],
       "notes": "SIL OFL 1.1；IBM 开源衬线字体，可免费商用"
@@ -2019,10 +2911,16 @@
     {
       "font_id": "ibm-plex-mono",
       "display_name": "IBM Plex Mono",
-      "family_names": ["IBM Plex Mono"],
-      "postscript_prefixes": ["IBMPlexMono"],
+      "family_names": [
+        "IBM Plex Mono"
+      ],
+      "postscript_prefixes": [
+        "IBMPlexMono"
+      ],
       "exact_only": false,
-      "scripts": ["latin"],
+      "scripts": [
+        "latin"
+      ],
       "style": "mono",
       "license_category": "open_source",
       "license_spdx": "OFL-1.1",
@@ -2037,7 +2935,9 @@
         {
           "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/ibmplexmono/IBMPlexMono-Regular.ttf",
           "archive": "none",
-          "include_globs": ["IBMPlexMono-Regular.ttf"]
+          "include_globs": [
+            "IBMPlexMono-Regular.ttf"
+          ]
         }
       ],
       "notes": "SIL OFL 1.1；IBM 开源等宽字体，可免费商用"
@@ -2045,10 +2945,17 @@
     {
       "font_id": "ubuntu",
       "display_name": "Ubuntu",
-      "family_names": ["Ubuntu", "Ubuntu Mono"],
-      "postscript_prefixes": ["Ubuntu"],
+      "family_names": [
+        "Ubuntu",
+        "Ubuntu Mono"
+      ],
+      "postscript_prefixes": [
+        "Ubuntu"
+      ],
       "exact_only": false,
-      "scripts": ["latin"],
+      "scripts": [
+        "latin"
+      ],
       "style": "sans",
       "license_category": "open_source",
       "license_spdx": "Ubuntu-Font-1.0",
@@ -2063,7 +2970,9 @@
         {
           "url": "https://raw.githubusercontent.com/google/fonts/main/ufl/ubuntu/Ubuntu-Regular.ttf",
           "archive": "none",
-          "include_globs": ["Ubuntu-Regular.ttf"]
+          "include_globs": [
+            "Ubuntu-Regular.ttf"
+          ]
         }
       ],
       "notes": "Ubuntu Font Licence 1.0；可免费商用，修改版本不得沿用 Ubuntu 名称"
@@ -2071,10 +2980,16 @@
     {
       "font_id": "dejavu-sans",
       "display_name": "DejaVu Sans",
-      "family_names": ["DejaVu Sans"],
-      "postscript_prefixes": ["DejaVuSans"],
+      "family_names": [
+        "DejaVu Sans"
+      ],
+      "postscript_prefixes": [
+        "DejaVuSans"
+      ],
       "exact_only": false,
-      "scripts": ["latin"],
+      "scripts": [
+        "latin"
+      ],
       "style": "sans",
       "license_category": "open_source",
       "license_spdx": "Bitstream-Vera",
@@ -2089,7 +3004,10 @@
         {
           "url": "https://github.com/dejavu-fonts/dejavu-fonts/releases/download/version_2_37/dejavu-fonts-ttf-2.37.zip",
           "archive": "zip",
-          "include_globs": ["*DejaVuSans.ttf", "*DejaVuSans-Bold.ttf"]
+          "include_globs": [
+            "*DejaVuSans.ttf",
+            "*DejaVuSans-Bold.ttf"
+          ]
         }
       ],
       "notes": "Bitstream Vera / Arev 开源许可；可免费商用，修改版本不得保留原名"
@@ -2097,10 +3015,16 @@
     {
       "font_id": "dejavu-serif",
       "display_name": "DejaVu Serif",
-      "family_names": ["DejaVu Serif"],
-      "postscript_prefixes": ["DejaVuSerif"],
+      "family_names": [
+        "DejaVu Serif"
+      ],
+      "postscript_prefixes": [
+        "DejaVuSerif"
+      ],
       "exact_only": false,
-      "scripts": ["latin"],
+      "scripts": [
+        "latin"
+      ],
       "style": "serif",
       "license_category": "open_source",
       "license_spdx": "Bitstream-Vera",
@@ -2115,7 +3039,9 @@
         {
           "url": "https://github.com/dejavu-fonts/dejavu-fonts/releases/download/version_2_37/dejavu-fonts-ttf-2.37.zip",
           "archive": "zip",
-          "include_globs": ["*DejaVuSerif.ttf"]
+          "include_globs": [
+            "*DejaVuSerif.ttf"
+          ]
         }
       ],
       "notes": "Bitstream Vera / Arev 开源许可；可免费商用"
@@ -2123,10 +3049,16 @@
     {
       "font_id": "dejavu-mono",
       "display_name": "DejaVu Sans Mono",
-      "family_names": ["DejaVu Sans Mono"],
-      "postscript_prefixes": ["DejaVuSansMono"],
+      "family_names": [
+        "DejaVu Sans Mono"
+      ],
+      "postscript_prefixes": [
+        "DejaVuSansMono"
+      ],
       "exact_only": false,
-      "scripts": ["latin"],
+      "scripts": [
+        "latin"
+      ],
       "style": "mono",
       "license_category": "open_source",
       "license_spdx": "Bitstream-Vera",
@@ -2141,7 +3073,9 @@
         {
           "url": "https://github.com/dejavu-fonts/dejavu-fonts/releases/download/version_2_37/dejavu-fonts-ttf-2.37.zip",
           "archive": "zip",
-          "include_globs": ["*DejaVuSansMono.ttf"]
+          "include_globs": [
+            "*DejaVuSansMono.ttf"
+          ]
         }
       ],
       "notes": "Bitstream Vera / Arev 开源许可；可免费商用"
@@ -2149,10 +3083,16 @@
     {
       "font_id": "liberation-sans",
       "display_name": "Liberation Sans",
-      "family_names": ["Liberation Sans"],
-      "postscript_prefixes": ["LiberationSans"],
+      "family_names": [
+        "Liberation Sans"
+      ],
+      "postscript_prefixes": [
+        "LiberationSans"
+      ],
       "exact_only": false,
-      "scripts": ["latin"],
+      "scripts": [
+        "latin"
+      ],
       "style": "sans",
       "license_category": "open_source",
       "license_spdx": "OFL-1.1",
@@ -2169,10 +3109,16 @@
     {
       "font_id": "liberation-serif",
       "display_name": "Liberation Serif",
-      "family_names": ["Liberation Serif"],
-      "postscript_prefixes": ["LiberationSerif"],
+      "family_names": [
+        "Liberation Serif"
+      ],
+      "postscript_prefixes": [
+        "LiberationSerif"
+      ],
       "exact_only": false,
-      "scripts": ["latin"],
+      "scripts": [
+        "latin"
+      ],
       "style": "serif",
       "license_category": "open_source",
       "license_spdx": "OFL-1.1",
@@ -2189,10 +3135,16 @@
     {
       "font_id": "liberation-mono",
       "display_name": "Liberation Mono",
-      "family_names": ["Liberation Mono"],
-      "postscript_prefixes": ["LiberationMono"],
+      "family_names": [
+        "Liberation Mono"
+      ],
+      "postscript_prefixes": [
+        "LiberationMono"
+      ],
       "exact_only": false,
-      "scripts": ["latin"],
+      "scripts": [
+        "latin"
+      ],
       "style": "mono",
       "license_category": "open_source",
       "license_spdx": "OFL-1.1",
@@ -2209,10 +3161,18 @@
     {
       "font_id": "cascadia-code",
       "display_name": "Cascadia Code",
-      "family_names": ["Cascadia Code", "Cascadia Mono"],
-      "postscript_prefixes": ["CascadiaCode", "CascadiaMono"],
+      "family_names": [
+        "Cascadia Code",
+        "Cascadia Mono"
+      ],
+      "postscript_prefixes": [
+        "CascadiaCode",
+        "CascadiaMono"
+      ],
       "exact_only": false,
-      "scripts": ["latin"],
+      "scripts": [
+        "latin"
+      ],
       "style": "mono",
       "license_category": "open_source",
       "license_spdx": "OFL-1.1",
@@ -2227,7 +3187,10 @@
         {
           "url": "https://github.com/microsoft/cascadia-code/releases/download/v2407.24/CascadiaCode-2407.24.zip",
           "archive": "zip",
-          "include_globs": ["*CascadiaCode.ttf", "*CascadiaCode-Regular.ttf"]
+          "include_globs": [
+            "*CascadiaCode.ttf",
+            "*CascadiaCode-Regular.ttf"
+          ]
         }
       ],
       "notes": "SIL OFL 1.1；微软官方开源终端等宽字体（区别于闭源系统字体），可免费商用"
@@ -2235,10 +3198,16 @@
     {
       "font_id": "dm-sans",
       "display_name": "DM Sans",
-      "family_names": ["DM Sans"],
-      "postscript_prefixes": ["DMSans"],
+      "family_names": [
+        "DM Sans"
+      ],
+      "postscript_prefixes": [
+        "DMSans"
+      ],
       "exact_only": false,
-      "scripts": ["latin"],
+      "scripts": [
+        "latin"
+      ],
       "style": "sans",
       "license_category": "open_source",
       "license_spdx": "OFL-1.1",
@@ -2253,7 +3222,9 @@
         {
           "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/dmsans/DMSans%5Bopsz%2Cwght%5D.ttf",
           "archive": "none",
-          "include_globs": ["DMSans*.ttf"]
+          "include_globs": [
+            "DMSans*.ttf"
+          ]
         }
       ],
       "notes": "SIL OFL 1.1；现代低对比度几何无衬线字体，可免费商用"
@@ -2261,10 +3232,16 @@
     {
       "font_id": "plus-jakarta-sans",
       "display_name": "Plus Jakarta Sans",
-      "family_names": ["Plus Jakarta Sans"],
-      "postscript_prefixes": ["PlusJakartaSans"],
+      "family_names": [
+        "Plus Jakarta Sans"
+      ],
+      "postscript_prefixes": [
+        "PlusJakartaSans"
+      ],
       "exact_only": false,
-      "scripts": ["latin"],
+      "scripts": [
+        "latin"
+      ],
       "style": "sans",
       "license_category": "open_source",
       "license_spdx": "OFL-1.1",
@@ -2279,7 +3256,9 @@
         {
           "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/plusjakartasans/PlusJakartaSans%5Bwght%5D.ttf",
           "archive": "none",
-          "include_globs": ["PlusJakartaSans*.ttf"]
+          "include_globs": [
+            "PlusJakartaSans*.ttf"
+          ]
         }
       ],
       "notes": "SIL OFL 1.1；UI/网页流行现代无衬线字体，可免费商用"
@@ -2287,10 +3266,16 @@
     {
       "font_id": "work-sans",
       "display_name": "Work Sans",
-      "family_names": ["Work Sans"],
-      "postscript_prefixes": ["WorkSans"],
+      "family_names": [
+        "Work Sans"
+      ],
+      "postscript_prefixes": [
+        "WorkSans"
+      ],
       "exact_only": false,
-      "scripts": ["latin"],
+      "scripts": [
+        "latin"
+      ],
       "style": "sans",
       "license_category": "open_source",
       "license_spdx": "OFL-1.1",
@@ -2305,7 +3290,9 @@
         {
           "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/worksans/WorkSans%5Bwght%5D.ttf",
           "archive": "none",
-          "include_globs": ["WorkSans*.ttf"]
+          "include_globs": [
+            "WorkSans*.ttf"
+          ]
         }
       ],
       "notes": "SIL OFL 1.1；屏幕与标题兼顾的无衬线字体，可免费商用"
@@ -2313,10 +3300,16 @@
     {
       "font_id": "merriweather",
       "display_name": "Merriweather",
-      "family_names": ["Merriweather"],
-      "postscript_prefixes": ["Merriweather"],
+      "family_names": [
+        "Merriweather"
+      ],
+      "postscript_prefixes": [
+        "Merriweather"
+      ],
       "exact_only": false,
-      "scripts": ["latin"],
+      "scripts": [
+        "latin"
+      ],
       "style": "serif",
       "license_category": "open_source",
       "license_spdx": "OFL-1.1",
@@ -2331,7 +3324,9 @@
         {
           "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/merriweather/Merriweather%5Bopsz%2Cwdth%2Cwght%5D.ttf",
           "archive": "none",
-          "include_globs": ["Merriweather*.ttf"]
+          "include_globs": [
+            "Merriweather*.ttf"
+          ]
         }
       ],
       "notes": "SIL OFL 1.1；高可读性西文衬线正文体，可免费商用"
@@ -2339,10 +3334,16 @@
     {
       "font_id": "playfair-display",
       "display_name": "Playfair Display",
-      "family_names": ["Playfair Display"],
-      "postscript_prefixes": ["PlayfairDisplay"],
+      "family_names": [
+        "Playfair Display"
+      ],
+      "postscript_prefixes": [
+        "PlayfairDisplay"
+      ],
       "exact_only": false,
-      "scripts": ["latin"],
+      "scripts": [
+        "latin"
+      ],
       "style": "serif",
       "license_category": "open_source",
       "license_spdx": "OFL-1.1",
@@ -2357,7 +3358,9 @@
         {
           "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/playfairdisplay/PlayfairDisplay%5Bwght%5D.ttf",
           "archive": "none",
-          "include_globs": ["PlayfairDisplay*.ttf"]
+          "include_globs": [
+            "PlayfairDisplay*.ttf"
+          ]
         }
       ],
       "notes": "SIL OFL 1.1；高对比杂志风衬线标题体，可免费商用"
@@ -2365,10 +3368,16 @@
     {
       "font_id": "oswald",
       "display_name": "Oswald",
-      "family_names": ["Oswald"],
-      "postscript_prefixes": ["Oswald"],
+      "family_names": [
+        "Oswald"
+      ],
+      "postscript_prefixes": [
+        "Oswald"
+      ],
       "exact_only": false,
-      "scripts": ["latin"],
+      "scripts": [
+        "latin"
+      ],
       "style": "display",
       "license_category": "open_source",
       "license_spdx": "OFL-1.1",
@@ -2383,7 +3392,9 @@
         {
           "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/oswald/Oswald%5Bwght%5D.ttf",
           "archive": "none",
-          "include_globs": ["Oswald*.ttf"]
+          "include_globs": [
+            "Oswald*.ttf"
+          ]
         }
       ],
       "notes": "SIL OFL 1.1；窄体无衬线标题字体，可免费商用"
@@ -2391,10 +3402,17 @@
     {
       "font_id": "nunito",
       "display_name": "Nunito",
-      "family_names": ["Nunito", "Nunito Sans"],
-      "postscript_prefixes": ["Nunito"],
+      "family_names": [
+        "Nunito",
+        "Nunito Sans"
+      ],
+      "postscript_prefixes": [
+        "Nunito"
+      ],
       "exact_only": false,
-      "scripts": ["latin"],
+      "scripts": [
+        "latin"
+      ],
       "style": "round",
       "license_category": "open_source",
       "license_spdx": "OFL-1.1",
@@ -2409,7 +3427,9 @@
         {
           "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/nunito/Nunito%5Bwght%5D.ttf",
           "archive": "none",
-          "include_globs": ["Nunito*.ttf"]
+          "include_globs": [
+            "Nunito*.ttf"
+          ]
         }
       ],
       "notes": "SIL OFL 1.1；圆润平衡西文无衬线字体，可免费商用"
@@ -2417,10 +3437,16 @@
     {
       "font_id": "noto-sans",
       "display_name": "Google Noto Sans",
-      "family_names": ["Noto Sans"],
-      "postscript_prefixes": ["NotoSans"],
+      "family_names": [
+        "Noto Sans"
+      ],
+      "postscript_prefixes": [
+        "NotoSans"
+      ],
       "exact_only": false,
-      "scripts": ["latin"],
+      "scripts": [
+        "latin"
+      ],
       "style": "sans",
       "license_category": "open_source",
       "license_spdx": "OFL-1.1",
@@ -2430,13 +3456,17 @@
       "modification_allowed": true,
       "attribution_required": false,
       "reserved_font_name": "Noto",
-      "allowed_vendor_foundries": ["monotype_type"],
+      "allowed_vendor_foundries": [
+        "monotype_type"
+      ],
       "source_url": "https://github.com/notofonts/latin-greek-cyrillic",
       "sync_sources": [
         {
           "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/notosans/NotoSans%5Bwdth%2Cwght%5D.ttf",
           "archive": "none",
-          "include_globs": ["NotoSans*.ttf"]
+          "include_globs": [
+            "NotoSans*.ttf"
+          ]
         }
       ],
       "notes": "SIL OFL 1.1；Google Noto 西文无衬线家族，可免费商用"
@@ -2444,10 +3474,16 @@
     {
       "font_id": "noto-serif",
       "display_name": "Google Noto Serif",
-      "family_names": ["Noto Serif"],
-      "postscript_prefixes": ["NotoSerif"],
+      "family_names": [
+        "Noto Serif"
+      ],
+      "postscript_prefixes": [
+        "NotoSerif"
+      ],
       "exact_only": false,
-      "scripts": ["latin"],
+      "scripts": [
+        "latin"
+      ],
       "style": "serif",
       "license_category": "open_source",
       "license_spdx": "OFL-1.1",
@@ -2457,13 +3493,17 @@
       "modification_allowed": true,
       "attribution_required": false,
       "reserved_font_name": "Noto",
-      "allowed_vendor_foundries": ["monotype_type"],
+      "allowed_vendor_foundries": [
+        "monotype_type"
+      ],
       "source_url": "https://github.com/notofonts/latin-greek-cyrillic",
       "sync_sources": [
         {
           "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/notoserif/NotoSerif%5Bwdth%2Cwght%5D.ttf",
           "archive": "none",
-          "include_globs": ["NotoSerif*.ttf"]
+          "include_globs": [
+            "NotoSerif*.ttf"
+          ]
         }
       ],
       "notes": "SIL OFL 1.1；Google Noto 西文衬线家族，可免费商用"
@@ -2471,10 +3511,18 @@
     {
       "font_id": "noto-mono",
       "display_name": "Google Noto Sans Mono",
-      "family_names": ["Noto Sans Mono", "Noto Mono"],
-      "postscript_prefixes": ["NotoSansMono", "NotoMono"],
+      "family_names": [
+        "Noto Sans Mono",
+        "Noto Mono"
+      ],
+      "postscript_prefixes": [
+        "NotoSansMono",
+        "NotoMono"
+      ],
       "exact_only": false,
-      "scripts": ["latin"],
+      "scripts": [
+        "latin"
+      ],
       "style": "mono",
       "license_category": "open_source",
       "license_spdx": "OFL-1.1",
@@ -2484,16 +3532,232 @@
       "modification_allowed": true,
       "attribution_required": false,
       "reserved_font_name": "Noto",
-      "allowed_vendor_foundries": ["monotype_type"],
+      "allowed_vendor_foundries": [
+        "monotype_type"
+      ],
       "source_url": "https://github.com/notofonts/latin-greek-cyrillic",
       "sync_sources": [
         {
           "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/notosansmono/NotoSansMono%5Bwdth%2Cwght%5D.ttf",
           "archive": "none",
-          "include_globs": ["NotoSansMono*.ttf"]
+          "include_globs": [
+            "NotoSansMono*.ttf"
+          ]
         }
       ],
       "notes": "SIL OFL 1.1；Google Noto 等宽字体，可免费商用"
+    },
+    {
+      "font_id": "cactus-classical-serif",
+      "display_name": "仙人掌古典明体 (Cactus Classical Serif)",
+      "family_names": [
+        "Cactus Classical Serif",
+        "仙人掌古典明體",
+        "仙人掌古典明体"
+      ],
+      "postscript_prefixes": [
+        "CactusClassicalSerif"
+      ],
+      "exact_only": false,
+      "scripts": [
+        "zh-Hant",
+        "zh-Hans",
+        "latin"
+      ],
+      "style": "serif",
+      "license_category": "open_source",
+      "license_spdx": "OFL-1.1",
+      "commercial_use": true,
+      "redistribution_allowed": true,
+      "embedding_allowed": true,
+      "modification_allowed": true,
+      "attribution_required": false,
+      "reserved_font_name": null,
+      "source_url": "https://github.com/google/fonts/tree/main/ofl/cactusclassicalserif",
+      "sync_sources": [
+        {
+          "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/cactusclassicalserif/CactusClassicalSerif-Regular.ttf",
+          "archive": "none",
+          "include_globs": [
+            "CactusClassicalSerif-Regular.ttf"
+          ]
+        }
+      ],
+      "notes": "SIL OFL 1.1；Google Fonts 收录的古典明体中文开源字库，可免费商用"
+    },
+    {
+      "font_id": "chocolate-classical-sans",
+      "display_name": "朱古力黑体 (Chocolate Classical Sans)",
+      "family_names": [
+        "Chocolate Classical Sans",
+        "朱古力黑體",
+        "朱古力黑体"
+      ],
+      "postscript_prefixes": [
+        "ChocolateClassicalSans"
+      ],
+      "exact_only": false,
+      "scripts": [
+        "zh-Hant",
+        "zh-Hans",
+        "latin"
+      ],
+      "style": "sans",
+      "license_category": "open_source",
+      "license_spdx": "OFL-1.1",
+      "commercial_use": true,
+      "redistribution_allowed": true,
+      "embedding_allowed": true,
+      "modification_allowed": true,
+      "attribution_required": false,
+      "reserved_font_name": null,
+      "source_url": "https://github.com/google/fonts/tree/main/ofl/chocolateclassicalsans",
+      "sync_sources": [
+        {
+          "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/chocolateclassicalsans/ChocolateClassicalSans-Regular.ttf",
+          "archive": "none",
+          "include_globs": [
+            "ChocolateClassicalSans-Regular.ttf"
+          ]
+        }
+      ],
+      "notes": "SIL OFL 1.1；Google Fonts 收录的古典黑体中文开源字库，可免费商用"
+    },
+    {
+      "font_id": "figtree",
+      "display_name": "Figtree",
+      "family_names": [
+        "Figtree"
+      ],
+      "postscript_prefixes": [
+        "Figtree"
+      ],
+      "exact_only": false,
+      "scripts": [
+        "latin"
+      ],
+      "style": "sans",
+      "license_category": "open_source",
+      "license_spdx": "OFL-1.1",
+      "commercial_use": true,
+      "redistribution_allowed": true,
+      "embedding_allowed": true,
+      "modification_allowed": true,
+      "attribution_required": false,
+      "reserved_font_name": "Figtree",
+      "source_url": "https://github.com/erikdkennedy/figtree",
+      "sync_sources": [
+        {
+          "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/figtree/Figtree%5Bwght%5D.ttf",
+          "archive": "none",
+          "include_globs": [
+            "Figtree*.ttf"
+          ]
+        }
+      ],
+      "notes": "SIL OFL 1.1；现代几何无衬线 UI 开源字体，可免费商用"
+    },
+    {
+      "font_id": "dm-mono",
+      "display_name": "DM Mono",
+      "family_names": [
+        "DM Mono"
+      ],
+      "postscript_prefixes": [
+        "DMMono"
+      ],
+      "exact_only": false,
+      "scripts": [
+        "latin"
+      ],
+      "style": "mono",
+      "license_category": "open_source",
+      "license_spdx": "OFL-1.1",
+      "commercial_use": true,
+      "redistribution_allowed": true,
+      "embedding_allowed": true,
+      "modification_allowed": true,
+      "attribution_required": false,
+      "reserved_font_name": "DM Mono",
+      "source_url": "https://github.com/googlefonts/dm-mono",
+      "sync_sources": [
+        {
+          "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/dmmono/DMMono-Regular.ttf",
+          "archive": "none",
+          "include_globs": [
+            "DMMono-Regular.ttf"
+          ]
+        }
+      ],
+      "notes": "SIL OFL 1.1；Google Fonts 开源等宽字体，可免费商用"
+    },
+    {
+      "font_id": "sora",
+      "display_name": "Sora",
+      "family_names": [
+        "Sora"
+      ],
+      "postscript_prefixes": [
+        "Sora"
+      ],
+      "exact_only": false,
+      "scripts": [
+        "latin"
+      ],
+      "style": "sans",
+      "license_category": "open_source",
+      "license_spdx": "OFL-1.1",
+      "commercial_use": true,
+      "redistribution_allowed": true,
+      "embedding_allowed": true,
+      "modification_allowed": true,
+      "attribution_required": false,
+      "reserved_font_name": "Sora",
+      "source_url": "https://github.com/sora-xor/sora-font",
+      "sync_sources": [
+        {
+          "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/sora/Sora%5Bwght%5D.ttf",
+          "archive": "none",
+          "include_globs": [
+            "Sora*.ttf"
+          ]
+        }
+      ],
+      "notes": "SIL OFL 1.1；现代展示/界面无衬线开源字体，可免费商用"
+    },
+    {
+      "font_id": "kanit",
+      "display_name": "Kanit",
+      "family_names": [
+        "Kanit"
+      ],
+      "postscript_prefixes": [
+        "Kanit"
+      ],
+      "exact_only": false,
+      "scripts": [
+        "latin"
+      ],
+      "style": "sans",
+      "license_category": "open_source",
+      "license_spdx": "OFL-1.1",
+      "commercial_use": true,
+      "redistribution_allowed": true,
+      "embedding_allowed": true,
+      "modification_allowed": true,
+      "attribution_required": false,
+      "reserved_font_name": "Kanit",
+      "source_url": "https://github.com/cadsondemak/kanit",
+      "sync_sources": [
+        {
+          "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/kanit/Kanit-Regular.ttf",
+          "archive": "none",
+          "include_globs": [
+            "Kanit-Regular.ttf"
+          ]
+        }
+      ],
+      "notes": "SIL OFL 1.1；几何展示无衬线开源字体，可免费商用"
     }
   ],
   "commercial_risk_foundries": [

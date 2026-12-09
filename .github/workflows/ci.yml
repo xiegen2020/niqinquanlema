@@ -27,17 +27,19 @@ jobs:
       - name: Install package and test runner
         run: |
           python -m pip install --upgrade pip
-          pip install -e ".[dev]"
+          pip install -e ".[dev,full]"
 
       - name: Check documentation and links
         run: python scripts/check_docs.py
 
-      - name: Check packaged skill bundle sync
-        run: python scripts/package_skill.py --check
+      - name: Dogfood scan repository with built-in detectors
+        run: |
+          python scripts/rights_precheck.py scan . --output .ci-dogfood-out --detectors builtin_code_declarations,icon_inspect --export-all
+
+      - name: Build and verify the packaged skill bundle
+        run: |
+          python scripts/package_skill.py
+          python scripts/package_skill.py --check
 
       - name: Run unit and regression test suite
         run: pytest -q
-
-      - name: Dogfood scan repository itself
-        run: |
-          python scripts/rights_precheck.py scan . --output .ci-dogfood-out --detectors code,icons --export-all

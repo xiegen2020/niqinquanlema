@@ -22,6 +22,7 @@ When optional Python packages, external CLI tools, models, datasets, or font cat
 | Package | Role | License | Notes |
 |---|---|---|---|
 | **Pillow** | Image decoding, EXIF, glyph rendering | MIT-CMU | Permissive. |
+| **psd-tools** | Offline Photoshop PSD/PSB layer metadata and saved composite extraction | MIT | Optional package. |
 | **fontTools** (`fonttools`, `brotli`) | SFNT/WOFF/WOFF2/TTC font inspection | MIT | Tool is MIT; inspected font files must be cleared individually by SHA-256. |
 | **RapidFuzz** | Sentence alignment & fuzzy similarity | MIT | Permissive. |
 | **datasketch** | MinHash LSH near-duplicate indexing | MIT | Permissive. |
@@ -38,5 +39,9 @@ When optional Python packages, external CLI tools, models, datasets, or font cat
 
 ## 3. Built-in Catalogs & Excluded Non-Commercial Models
 
-- **Built-in Free-Commercial Font Catalog (`src/rights_precheck/data/free_commercial_fonts.json`)**: Metadata directory only (no commercial font binaries are redistributed in this repository). Downloaded fonts via `font-db sync` remain governed by their upstream font licenses (SIL OFL-1.1, Apache-2.0, MIT, or vendor free-commercial terms).
-- **Strictly Excluded from Default Distribution**: Non-commercial ML weights (`Mixfont Lens`, `Fontina`, `FontCLIP`), unreviewed `Demucs` weights (opt-in only), and AGPL/patent-sensitive audio fingerprint engines (`Panako`, `Essentia`) are excluded from default installation.
+- **Commercial Font Reference Catalog (`src/rights_precheck/data/commercial_fonts.json`)**: Selected family, variation and PostScript name metadata from the [Adobe Typekit API](https://fonts.adobe.com/docs/api/font_library). This catalog contains metadata and source links. The font software and its usage terms are supplied by the respective providers.
+
+- **Built-in Free-Commercial Font Catalog (`src/rights_precheck/data/free_commercial_fonts.json`)**: Metadata directory only (112 cataloged free-commercial fonts, 63 with verified official HTTPS sync sources; no commercial font binaries are redistributed in this repository). Downloaded fonts via `font-db sync` remain governed by their upstream font licenses (SIL OFL-1.1, Apache-2.0, MIT, or vendor free-commercial terms).
+- **Optional Read-Only Local OS Commercial System-Font Anchors (`--check-system-commercial-fonts`)**: Inspects locally installed Windows/macOS commercial system fonts (`.ttf`/`.ttc`) read-only in place solely as negative comparison anchors to suppress false free-font matches and flag likely commercial system fonts. No OS font binaries are copied, bundled, cached, redistributed, or whitelisted.
+- **Optional Offline FontDNA-V2 Tie-Break Reranker (`--enable-fontdna`, `ClosedBrain/FontDNA-V2`)**: Opt-in strictly offline ONNX reranker (`glyphdna.onnx`, never auto-downloaded, not bundled in this repository). Model card specifies MIT license, but the underlying training font dataset is not fully disclosed; therefore registered in `detectors_manifest` with `commercial_status = "review_required"` and strictly restricted to tie-breaking without inflating geometric scores or loosening low-risk thresholds.
+- **Strictly Excluded from Default Distribution**: Non-commercial ML weights (`Mixfont Lens`, `Fontina`, `FontCLIP`), unreviewed `Demucs` weights (opt-in only), unbundled `FontDNA-V2` weights (opt-in offline only), and AGPL/patent-sensitive audio fingerprint engines (`Panako`, `Essentia`) are excluded from default installation.

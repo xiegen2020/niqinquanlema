@@ -222,6 +222,54 @@ def _without_local_manifest_reference(
     return detected, matches
 
 
+_GPL1_EXPLICIT_VERSION_RE = re.compile(r"\b(?:version\s+1|gpl[\s-]*1\.0|gplv1)\b", re.IGNORECASE)
+_HIGHER_GPL_EXPRS = frozenset({"gpl-2.0-only", "gpl-2.0-or-later", "gpl-3.0-only", "gpl-3.0-or-later"})
+
+
+def _prune_redundant_bare_gpl1_in_license_file(
+    detected: str,
+    matches: list[dict[str, Any]],
+) -> tuple[str, list[dict[str, Any]], bool]:
+    """When a LICENSE/COPYING file matches full GPL-2.0/3.0 plus an appendix mentioning bare 'GNU GPL',
+    ScanCode emits redundant GPL-1.0-or-later alongside real exceptions (e.g. htop PLPA exception).
+    Strip only the unversioned GPL-1.0-or-later artifact while preserving higher GPL and real exceptions."""
+    if "gpl-1.0-or-later" not in detected.lower():
+        return detected, matches, False
+    has_authoritative_higher_gpl = any(
+        m.get("provenance") == "same_file"
+        and isinstance(m.get("score"), (int, float))
+        and float(m["score"]) >= 95.0
+        and any(atom in _HIGHER_GPL_EXPRS for atom in _extract_expr_atoms(str(m.get("license_expression_spdx") or ""))[0])
+        for m in matches
+    )
+    if not has_authoritative_higher_gpl:
+        return detected, matches, False
+    gpl1_matches = [
+        m for m in matches
+        if str(m.get("license_expression_spdx") or "").strip().lower() == "gpl-1.0-or-later"
+    ]
+    if not gpl1_matches:
+        return detected, matches, False
+    # Never prune if any match explicitly mentions GPL version 1
+    for m in gpl1_matches:
+        m_txt = str(m.get("matched_text") or "")
+        if _GPL1_EXPLICIT_VERSION_RE.search(m_txt):
+            return detected, matches, False
+        rule_id = str(m.get("rule_identifier") or "").lower()
+        if not any(tok in rule_id for tok in ("bare", "gpl-1.0-plus", "gpl_")):
+            return detected, matches, False
+
+    # Cleanly remove GPL-1.0-or-later conjuncts from detected expression while keeping all other terms/exceptions
+    cleaned = re.sub(r"\s+AND\s+GPL-1\.0-or-later\b", "", detected, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\bGPL-1\.0-or-later\s+AND\s+", "", cleaned, flags=re.IGNORECASE)
+    # Collapse single-atom redundant parens e.g. "(LicenseRef-scancode-generic-exception)" -> "LicenseRef-scancode-generic-exception"
+    cleaned = re.sub(r"\(\s*([A-Za-z0-9._-]+)\s*\)", r"\1", cleaned).strip()
+    if not cleaned or cleaned == detected:
+        return detected, matches, False
+    remaining = [m for m in matches if m not in gpl1_matches]
+    return cleaned, remaining, True
+
+
 class ScanCodeDetector(Detector):
     """External CLI adapter for AboutCode ScanCode Toolkit (workspace scope)."""
 
@@ -244,7 +292,7 @@ class ScanCodeDetector(Detector):
             requires_network=False,
             context_sensitive=False,
             config={"processes": self.processes, "license_text": True, "policy_matches_schema": 3},
-            rules_version="scancode-builtin-rules-v8",
+            rules_version="scancode-builtin-rules-v9",
         )
 
     def _resolve_binary(self) -> str | None:
@@ -600,6 +648,7 @@ class ScanCodeDetector(Detector):
             _pure_lockfiles = {
                 "go.sum", "cargo.lock", "poetry.lock", "uv.lock",
                 "yarn.lock", "pnpm-lock.yaml", "gemfile.lock",
+                "gradle.lockfile", "packages.lock.json", "package.resolved", "podfile.lock",
             }
             if Path(normalized).name.lower() in _pure_lockfiles and not any(
                 m.get("provenance") == "same_file" for m in authoritative_matches
@@ -609,10 +658,20 @@ class ScanCodeDetector(Detector):
                 pkg_summaries = []
 
             policy_matches = authoritative_matches
+            raw_detected_before_prune: str | None = None
             if isinstance(detected, str) and (pkg_summaries or Path(normalized).name.lower() in {"pyproject.toml", "cargo.toml"}):
                 detected, policy_matches = _without_local_manifest_reference(detected, authoritative_matches, normalized, items_by_path)
                 if policy_matches is not authoritative_matches:
                     min_score = min(float(m["score"]) for m in policy_matches if isinstance(m.get("score"), (int, float)))
+            if isinstance(detected, str) and is_license_artifact(item.absolute_path):
+                pruned_det, pruned_pm, was_pruned = _prune_redundant_bare_gpl1_in_license_file(detected, policy_matches)
+                if was_pruned:
+                    raw_detected_before_prune = detected
+                    detected = pruned_det
+                    policy_matches = pruned_pm
+                    rem_scores = [float(m["score"]) for m in policy_matches if isinstance(m.get("score"), (int, float))]
+                    if rem_scores:
+                        min_score = min(rem_scores)
 
             evidence_matches = sorted(matches, key=lambda m: float(m.get("score") or 0.0), reverse=True)[:20]
             if policy_matches is not matches:
@@ -672,6 +731,8 @@ class ScanCodeDetector(Detector):
                 "packages": pkg_summaries[:10],
                 "license_conflict": has_conflict,
             }
+            if raw_detected_before_prune:
+                sc_ev["raw_detected_license_expression"] = raw_detected_before_prune
             if is_lockfile_asset:
                 sc_ev["lockfile_structured_authoritative"] = True
             findings_by_asset.setdefault(asset_id, []).append({

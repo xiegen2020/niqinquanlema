@@ -392,7 +392,9 @@ def test_unindexed_open_source_metadata_stays_candidate_medium(tmp_path: Path) -
     assert finding["risk"] == "medium"
     assert finding["license"]["concluded"] is None
     assert finding["license"]["detected"] is None
-    assert finding["license"]["declared"] == "SIL Open Font License 1.1"
+    assert finding["license"]["declared"] == "OFL-1.1"
+    assert finding["evidence"]["name_table_license_spdx"] == "OFL-1.1"
+    assert finding["evidence"]["name_table_summary"]["license_description"] == "SIL Open Font License 1.1"
     assert finding["evidence"]["candidate_reference_license"] == "OFL-1.1"
     assert finding["coverage"]["database"] == "builtin-font-catalog+name-table"
     assert any("font-db sync" in rec for rec in finding["recommendations"])

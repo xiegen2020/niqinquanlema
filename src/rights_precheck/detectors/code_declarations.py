@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import tomllib
 from typing import TYPE_CHECKING, Any
+import xml.etree.ElementTree as ET
 
 from .. import __version__
 from ..inventory import SPECIAL_CODE_FILENAMES
@@ -15,7 +16,6 @@ from .base import AvailabilityResult, Detector, RunContext, WorkspaceDetectorRes
 from .lockfile_deps import LOCKFILE_FILENAMES, evaluate_lockfile_finding, inspect_lockfile
 from .policy import (
     _extract_expr_atoms,
-    classify_license_expression,
     expressions_compatible_for_conflict,
     normalize_license_fields,
 )
@@ -404,6 +404,66 @@ def _parse_composer_json(path: Path) -> dict[str, Any]:
     }
 
 
+def _parse_pom_xml(path: Path) -> dict[str, Any]:
+    raw_text = _read_text_limited(path)
+    if raw_text is None:
+        return {}
+    try:
+        root = ET.fromstring(raw_text)
+    except ET.ParseError as exc:
+        return {"parse_error": str(exc)}
+    if root.tag.rsplit("}", 1)[-1] != "project":
+        return {}
+    from .lockfile_deps import _normalize_pom_or_nuspec_license
+
+    def _child_text(parent: ET.Element, tag_name: str) -> str | None:
+        for ch in parent:
+            if ch.tag.rsplit("}", 1)[-1] == tag_name and (ch.text or "").strip():
+                return ch.text.strip()
+        return None
+
+    group_id = _child_text(root, "groupId")
+    artifact_id = _child_text(root, "artifactId")
+    version = _child_text(root, "version")
+    parent_el = next((ch for ch in root if ch.tag.rsplit("}", 1)[-1] == "parent"), None)
+    if not group_id and parent_el is not None:
+        group_id = _child_text(parent_el, "groupId")
+    if not version and parent_el is not None:
+        version = _child_text(parent_el, "version")
+
+    licenses: list[str] = []
+    lic_container = next((ch for ch in root if ch.tag.rsplit("}", 1)[-1] == "licenses"), None)
+    if lic_container is not None:
+        for lic_el in lic_container:
+            if lic_el.tag.rsplit("}", 1)[-1] == "license":
+                raw_lic = _child_text(lic_el, "name") or _child_text(lic_el, "url")
+                norm = _normalize_pom_or_nuspec_license(raw_lic)
+                if norm and norm not in licenses:
+                    licenses.append(norm)
+
+    deps: list[str] = []
+    deps_container = next((ch for ch in root if ch.tag.rsplit("}", 1)[-1] == "dependencies"), None)
+    if deps_container is not None:
+        for dep_el in deps_container:
+            if dep_el.tag.rsplit("}", 1)[-1] != "dependency":
+                continue
+            dg = _child_text(dep_el, "groupId") or ""
+            da = _child_text(dep_el, "artifactId") or ""
+            dv = _child_text(dep_el, "version") or ""
+            if dg and da:
+                deps.append(f"{dg}:{da}" + (f":{dv}" if dv else ""))
+
+    full_name = f"{group_id}:{artifact_id}" if (group_id and artifact_id) else artifact_id
+    return {
+        "ecosystem": "maven",
+        "name": full_name,
+        "version": version,
+        "declared": " OR ".join(licenses) if licenses else None,
+        "dependency_count": len(deps),
+        "dependencies": deps[:50],
+    }
+
+
 def _parse_go_mod(path: Path) -> dict[str, Any]:
     raw_text = _read_text_limited(path)
     if raw_text is None:
@@ -481,7 +541,7 @@ class BuiltinCodeDeclarationDetector(Detector):
             scope="workspace",
             requires_network=False,
             context_sensitive=False,
-            rules_version="builtin-2026-12-v9",
+            rules_version="builtin-2026-12-v10",
         )
 
     def check_available(self) -> AvailabilityResult:
@@ -613,18 +673,23 @@ class BuiltinCodeDeclarationDetector(Detector):
                         "recommendations": ["运行 ScanCode Toolkit 进行全文规则匹配并人工复核 LICENSE 内容"],
                     })
 
-            # 2. Parse package manifests
+            # 2. Parse package manifests (per-file isolated so one malformed manifest never aborts workspace scan)
             manifest_info: dict[str, Any] = {}
-            if lower_name == "pyproject.toml":
-                manifest_info = _parse_pyproject(item.absolute_path)
-            elif lower_name == "package.json":
-                manifest_info = _parse_package_json(item.absolute_path)
-            elif lower_name == "cargo.toml":
-                manifest_info = _parse_cargo_toml(item.absolute_path, run_ctx.input_root)
-            elif lower_name == "composer.json":
-                manifest_info = _parse_composer_json(item.absolute_path)
-            elif lower_name == "go.mod":
-                manifest_info = _parse_go_mod(item.absolute_path)
+            try:
+                if lower_name == "pyproject.toml":
+                    manifest_info = _parse_pyproject(item.absolute_path)
+                elif lower_name == "package.json":
+                    manifest_info = _parse_package_json(item.absolute_path)
+                elif lower_name == "cargo.toml":
+                    manifest_info = _parse_cargo_toml(item.absolute_path, run_ctx.input_root)
+                elif lower_name == "composer.json":
+                    manifest_info = _parse_composer_json(item.absolute_path)
+                elif lower_name == "pom.xml":
+                    manifest_info = _parse_pom_xml(item.absolute_path)
+                elif lower_name == "go.mod":
+                    manifest_info = _parse_go_mod(item.absolute_path)
+            except Exception as exc:
+                manifest_info = {"parse_error": f"{type(exc).__name__}: {exc}"}
 
             if manifest_info:
                 manifest_entry = {"path": rel_path, **manifest_info}
@@ -694,9 +759,12 @@ class BuiltinCodeDeclarationDetector(Detector):
                         "recommendations": recs,
                     })
 
-            # 2b. Parse lockfiles offline for transitive dependencies (package-lock, pnpm, Cargo.lock, go.sum, uv/poetry, composer.lock)
+            # 2b. Parse lockfiles offline for transitive dependencies (per-file isolated)
             if lower_name in LOCKFILE_FILENAMES:
-                lock_info = inspect_lockfile(item.absolute_path, run_ctx.input_root)
+                try:
+                    lock_info = inspect_lockfile(item.absolute_path, run_ctx.input_root)
+                except Exception as exc:
+                    lock_info = {"ecosystem": "unknown", "parse_error": f"{type(exc).__name__}: {exc}"}
                 if lock_info:
                     raw_manifests.append({"path": rel_path, "kind": "lockfile", **lock_info})
                     if "parse_error" in lock_info:

@@ -128,7 +128,7 @@ def test_scancode_local_manifest_ref_same_file_override_and_text_prose_noise(tmp
 
     items = scan_inventory(repo, tmp_path / "out").items
     det = ScanCodeDetector()
-    assert det.rules_version == "scancode-builtin-rules-v8"
+    assert det.rules_version == "scancode-builtin-rules-v9"
 
     payload = {
         "headers": [{"tool_version": "32.5.0"}],

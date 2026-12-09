@@ -4,13 +4,18 @@ import json
 from pathlib import Path
 import shutil
 import sys
+import tempfile
 from typing import Any
+import uuid
+import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 DESTINATION = ROOT / "dist" / "rights-precheck"
 SHIPPED_REFERENCES: tuple[str, ...] = (
+    "input-contracts.md",
     "search-providers.template.json",
     "audio-recognition-providers.template.json",
+    "github-actions-pr-workflow.yml",
 )
 
 # Canonical public blank template: exact validation guarantees ZERO secrets or private endpoints
@@ -233,7 +238,7 @@ def _expected_package_map() -> dict[str, Path]:
         "pyproject.toml": ROOT / "pyproject.toml",
         "scripts/rights_precheck.py": ROOT / "scripts" / "rights_precheck.py",
     }
-    for optional_root_doc in ("LICENSE", "THIRD_PARTY_NOTICES.md"):
+    for optional_root_doc in ("LICENSE", "THIRD_PARTY_NOTICES.md", "README.md"):
         doc_path = ROOT / optional_root_doc
         if doc_path.is_file():
             mapping[optional_root_doc] = doc_path
@@ -287,24 +292,123 @@ def check_package(target: Path = DESTINATION) -> list[str]:
     return drifts
 
 
+_MANAGED_TOP_LEVEL_ENTRIES = frozenset({
+    "SKILL.md",
+    "README.md",
+    "pyproject.toml",
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md",
+    "scripts",
+    "references",
+    "src",
+    "__pycache__",
+})
+
+
+def _assert_safe_target(target: Path) -> None:
+    """Refuse to overwrite symlinks, the source repo, or non-empty directories not managed by package_skill."""
+    if target.is_symlink():
+        raise ValueError(f"refusing to replace symlink target: {target}")
+    resolved_root = ROOT.resolve()
+    try:
+        resolved_target = target.resolve()
+    except OSError as exc:
+        raise ValueError(f"unable to resolve target path {target}: {exc}") from exc
+    if resolved_target == resolved_root or resolved_target in resolved_root.parents:
+        raise ValueError(f"refusing to overwrite source repository or ancestor directory: {target}")
+    if not target.exists():
+        return
+    if not target.is_dir():
+        raise ValueError(f"target exists and is not a directory: {target}")
+    children = list(target.iterdir())
+    if not children:
+        return
+    skill_md = target / "SKILL.md"
+    entry_script = target / "scripts" / "rights_precheck.py"
+    if not skill_md.is_file() or not entry_script.is_file():
+        raise ValueError(
+            f"refusing to overwrite non-empty unmanaged directory (missing rights-precheck skill markers): {target}"
+        )
+    try:
+        header = skill_md.read_text(encoding="utf-8", errors="replace")[:2048]
+    except OSError as exc:
+        raise ValueError(f"unable to inspect existing SKILL.md in {target}: {exc}") from exc
+    if "rights-precheck" not in header:
+        raise ValueError(f"refusing to overwrite directory belonging to another skill: {target}")
+    unexpected = sorted(p.name for p in children if p.name not in _MANAGED_TOP_LEVEL_ENTRIES)
+    if unexpected:
+        raise ValueError(
+            f"refusing to overwrite directory containing unmanaged files/folders ({', '.join(unexpected[:5])}): {target}"
+        )
+
+
 def build_package(target: Path = DESTINATION) -> Path:
     _validate_shipped_templates()
     expected = _expected_package_map()
+    target = Path(target)
+    _assert_safe_target(target)
+    target.parent.mkdir(parents=True, exist_ok=True)
 
-    if target.exists():
-        shutil.rmtree(target)
-    target.mkdir(parents=True)
-
+    staging = Path(tempfile.mkdtemp(prefix=f".{target.name}.staging-", dir=target.parent))
+    backup: Path | None = None
     try:
         for rel, src_path in sorted(expected.items()):
-            dst_path = target / rel
+            dst_path = staging / rel
             dst_path.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src_path, dst_path)
-    except Exception:
+
+        drifts = check_package(staging)
+        if drifts:
+            raise RuntimeError(f"staged package verification failed: {'; '.join(drifts[:5])}")
+
         if target.exists():
-            shutil.rmtree(target)
-        raise
+            backup = target.parent / f".{target.name}.backup-{uuid.uuid4().hex[:8]}"
+            target.rename(backup)
+            try:
+                staging.rename(target)
+            except Exception:
+                if backup.exists() and not target.exists():
+                    backup.rename(target)
+                raise
+            shutil.rmtree(backup, ignore_errors=True)
+            backup = None
+        else:
+            staging.rename(target)
+    finally:
+        if staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
     return target
+
+
+def build_zip_package(zip_path: Path) -> Path:
+    """Build a flat UTF-8 .zip archive with SKILL.md at the archive root and zero binary/cache artifacts."""
+    _validate_shipped_templates()
+    expected = _expected_package_map()
+    zip_path = Path(zip_path)
+    if zip_path.is_symlink():
+        raise ValueError(f"refusing to overwrite symlink zip target: {zip_path}")
+    zip_path.parent.mkdir(parents=True, exist_ok=True)
+
+    staging_zip = zip_path.parent / f".{zip_path.name}.staging-{uuid.uuid4().hex[:8]}"
+    try:
+        with zipfile.ZipFile(staging_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+            for rel, src_path in sorted(expected.items()):
+                zf.write(src_path, arcname=rel)
+
+        with zipfile.ZipFile(staging_zip, "r") as zf:
+            names = set(zf.namelist())
+            if "SKILL.md" not in names:
+                raise RuntimeError("flat zip verification failed: SKILL.md missing at archive root")
+            if names != set(expected):
+                raise RuntimeError("flat zip verification failed: archive entry set mismatch")
+            if any("__pycache__" in n or n.endswith(".pyc") for n in names):
+                raise RuntimeError("flat zip verification failed: cache/bytecode file leaked into archive")
+
+        staging_zip.replace(zip_path)
+    finally:
+        if staging_zip.exists():
+            staging_zip.unlink(missing_ok=True)
+    return zip_path
 
 
 if __name__ == "__main__":
@@ -314,6 +418,7 @@ if __name__ == "__main__":
     parser.add_argument("--check", action="store_true", help="Verify target matches source without modifying files.")
     parser.add_argument("--target", type=Path, default=DESTINATION, help="Output package directory (default: dist/rights-precheck).")
     parser.add_argument("--install-dir", type=Path, help="Optional secondary directory to sync the built bundle into.")
+    parser.add_argument("--zip", type=Path, help="Optional flat ZIP archive path with SKILL.md directly at archive root.")
     cli_args = parser.parse_args()
     try:
         if cli_args.check:
@@ -330,6 +435,9 @@ if __name__ == "__main__":
         if cli_args.install_dir:
             synced = build_package(cli_args.install_dir)
             print(f"synced: {synced}")
+        if cli_args.zip:
+            zipped = build_zip_package(cli_args.zip)
+            print(f"zipped: {zipped}")
     except SystemExit:
         raise
     except Exception as exc:

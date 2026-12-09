@@ -42,6 +42,11 @@ from rights_precheck.detectors.base import (
     WorkspaceDetectorResult,
 )
 from rights_precheck.detectors.font_inspect import SAFE_OPEN_FONT_RECOMMENDATIONS
+from rights_precheck.detectors.screen_font_enhancers import (
+    FontDNAReranker,
+    SystemCommercialNegativeAnchorChecker,
+    find_local_fontdna_model,
+)
 from rights_precheck.detectors.video_pipeline import (
     _find_local_rapidocr_models,
     _rapidocr_capability_fingerprint,
@@ -686,8 +691,8 @@ def _region_dedup_priority(region: DetectedTextRegion) -> tuple[Any, ...]:
     recognized = (not region.rec_failed) and (clean_len > 0)
     if not recognized:
         return (0, 0.0, area, 0)
-    completeness = min(clean_len, 8) / 8.0
-    quality = region.ocr_conf * (0.70 + 0.30 * completeness)
+    completeness = min(clean_len, 16) / 16.0
+    quality = region.ocr_conf * (0.65 + 0.35 * completeness)
     scale_tie = 2 if region.scale == "normal" else (1 if region.scale == "precomputed" else 0)
     return (1, quality, area, scale_tie)
 
@@ -696,14 +701,36 @@ def _deduplicate_regions(
     regions: list[DetectedTextRegion],
     *,
     iou_thresh: float = 0.55,
+    contain_thresh: float = 0.72,
 ) -> list[DetectedTextRegion]:
     if len(regions) <= 1:
         return list(regions)
     ranked = sorted(regions, key=_region_dedup_priority, reverse=True)
     kept: list[DetectedTextRegion] = []
     for cand in ranked:
-        if any(_bbox_iou(cand.bbox, existing.bbox) >= iou_thresh for existing in kept):
+        duplicate = False
+        for existing in kept:
+            if _bbox_iou(cand.bbox, existing.bbox) >= iou_thresh:
+                duplicate = True
+                break
+            # Drop sub-word/sub-line fragments already covered by a higher-priority enclosing line box.
+            if (not existing.rec_failed) and _bbox_contained_in(cand.bbox, existing.bbox) >= contain_thresh:
+                duplicate = True
+                break
+        if duplicate:
             continue
+        # If a full recognized line arrives after smaller contained fragments, replace those fragments.
+        if (not cand.rec_failed) and cand.ocr_conf >= 0.85:
+            cand_len = len("".join(ch for ch in cand.text if not ch.isspace()))
+            if cand_len >= 6:
+                kept = [
+                    existing
+                    for existing in kept
+                    if not (
+                        _bbox_contained_in(existing.bbox, cand.bbox) >= contain_thresh
+                        and len("".join(ch for ch in existing.text if not ch.isspace())) < cand_len
+                    )
+                ]
         kept.append(cand)
     kept.sort(key=lambda r: (round(r.bbox[1], 1), round(r.bbox[0], 1)))
     return kept
@@ -1429,12 +1456,15 @@ def _passes_char_quality_gate(
     line_ink_h: int,
     is_first: bool,
     is_last: bool,
+    char: str = "",
 ) -> bool:
     ch_h, ch_w = tight_mask.shape[:2]
     if ch_h < 16:
         return False
     ink_ratio = float(np.count_nonzero(tight_mask)) / float(max(1, ch_h * ch_w))
     if not (0.05 <= ink_ratio <= 0.75):
+        return False
+    if char and _is_cjk_char(char) and (float(ch_w) / float(max(1, ch_h))) > 1.60:
         return False
     if _is_severely_clipped(
         orig_mask,
@@ -1598,6 +1628,189 @@ def _dp_segment_columns(
     return boundaries
 
 
+def _strip_edge_intrusion_fragments(orig_mask: np.ndarray, num_chars: int) -> np.ndarray:
+    """Remove clipped fragments of neighboring words intruding on the extreme left/right crop border."""
+    orig_h, orig_w = orig_mask.shape[:2]
+    if num_chars < 2 or orig_w < 16 or orig_h < 8:
+        return orig_mask
+    n_cc, labels, stats, _ = cv2.connectedComponentsWithStats(orig_mask, connectivity=8)
+    if n_cc <= 3:
+        return orig_mask
+
+    interior_x1: list[int] = []
+    interior_x2: list[int] = []
+    edge_cids: list[int] = []
+    for cid in range(1, n_cc):
+        x1 = int(stats[cid, cv2.CC_STAT_LEFT])
+        w = int(stats[cid, cv2.CC_STAT_WIDTH])
+        x2 = x1 + w
+        if x1 == 0 or x2 == orig_w:
+            edge_cids.append(cid)
+        else:
+            interior_x1.append(x1)
+            interior_x2.append(x2)
+    if not edge_cids or len(interior_x1) < 2:
+        return orig_mask
+
+    body_x1 = min(interior_x1)
+    body_x2 = max(interior_x2)
+    body_w = max(1, body_x2 - body_x1)
+    est_ch_w = float(body_w) / float(max(1, num_chars))
+    cleaned = orig_mask.copy()
+    removed = False
+
+    for cid in edge_cids:
+        x1 = int(stats[cid, cv2.CC_STAT_LEFT])
+        y1 = int(stats[cid, cv2.CC_STAT_TOP])
+        w = int(stats[cid, cv2.CC_STAT_WIDTH])
+        h = int(stats[cid, cv2.CC_STAT_HEIGHT])
+        x2 = x1 + w
+        if w >= max(12, int(0.95 * est_ch_w)):
+            continue
+        if x1 == 0 and x2 <= body_x1:
+            gap = body_x1 - x2
+            touch_ratio = float(np.mean(orig_mask[y1 : y1 + h, 0] > 0)) if h > 0 else 0.0
+            if gap >= max(3, int(0.18 * orig_h)) or (w <= max(10, int(0.38 * est_ch_w)) and touch_ratio >= 0.30 and gap >= 2):
+                cleaned[labels == cid] = 0
+                removed = True
+        elif x2 == orig_w and x1 >= body_x2:
+            gap = x1 - body_x2
+            touch_ratio = float(np.mean(orig_mask[y1 : y1 + h, orig_w - 1] > 0)) if h > 0 else 0.0
+            if gap >= max(3, int(0.18 * orig_h)) or (w <= max(10, int(0.38 * est_ch_w)) and touch_ratio >= 0.30 and gap >= 2):
+                cleaned[labels == cid] = 0
+                removed = True
+
+    if removed and cv2.countNonZero(cleaned) > 0:
+        return cleaned
+    return orig_mask
+
+
+def _split_mask_into_words(
+    sub_mask: np.ndarray,
+    tokens: list[str],
+) -> list[tuple[int, int, list[str]]] | None:
+    """Split a multi-word line mask at its K widest/best-proportioned zero-ink word gaps."""
+    k_gaps = len(tokens) - 1
+    h, w = sub_mask.shape[:2]
+    if k_gaps < 1 or len(tokens) > 12 or w < sum(len(t) for t in tokens) * 2:
+        return None
+
+    col_ink = (sub_mask > 0).sum(axis=0)
+    gaps: list[tuple[int, int, int]] = []  # (start, end, width)
+    in_gap = False
+    g_start = 0
+    for x in range(w):
+        if col_ink[x] == 0:
+            if not in_gap:
+                in_gap = True
+                g_start = x
+        elif in_gap:
+            in_gap = False
+            if g_start > 0:
+                gaps.append((g_start, x, x - g_start))
+    if len(gaps) < k_gaps:
+        return None
+
+    tok_weights = np.array(
+        [sum(_char_width_weight(ch) for ch in tok) for tok in tokens],
+        dtype=np.float64,
+    )
+    total_tok_w = float(np.sum(tok_weights))
+    if total_tok_w <= 1e-6:
+        return None
+
+    sorted_gw = sorted((g[2] for g in gaps), reverse=True)
+    max_gw = float(max(1, sorted_gw[0]))
+    est_gap_sum = float(sum(sorted_gw[:k_gaps]))
+    net_ink_w = max(float(len(tokens) * 4), float(w) - est_gap_sum)
+    exp_tok_ws = (tok_weights / total_tok_w) * net_ink_w
+
+    # DP over choosing k_gaps gaps out of `gaps`
+    g_cnt = len(gaps)
+    inf = 1e18
+    dp = np.full((k_gaps, g_cnt), inf, dtype=np.float64)
+    parent = np.full((k_gaps, g_cnt), -1, dtype=np.int32)
+
+    for gi in range(g_cnt):
+        seg_w = float(gaps[gi][0])
+        min_seg = max(2.0, float(len(tokens[0])) * 2.0)
+        if seg_w < min_seg:
+            continue
+        rel = (seg_w - float(exp_tok_ws[0])) / max(8.0, float(exp_tok_ws[0]))
+        dp[0, gi] = 4.0 * (rel ** 2) - 2.5 * (float(gaps[gi][2]) / max_gw)
+
+    for ki in range(1, k_gaps):
+        exp_w = float(exp_tok_ws[ki])
+        min_seg = max(2.0, float(len(tokens[ki])) * 2.0)
+        for gi in range(ki, g_cnt):
+            g_start_cur = gaps[gi][0]
+            gap_bonus = -2.5 * (float(gaps[gi][2]) / max_gw)
+            best_val = inf
+            best_prev = -1
+            for prev_i in range(ki - 1, gi):
+                prev_cost = float(dp[ki - 1, prev_i])
+                if prev_cost >= inf * 0.5:
+                    continue
+                seg_w = float(g_start_cur - gaps[prev_i][1])
+                if seg_w < min_seg:
+                    continue
+                rel = (seg_w - exp_w) / max(8.0, exp_w)
+                cost = prev_cost + 4.0 * (rel ** 2) + gap_bonus
+                if cost < best_val:
+                    best_val = cost
+                    best_prev = prev_i
+            dp[ki, gi] = best_val
+            parent[ki, gi] = best_prev
+
+    last_exp = float(exp_tok_ws[-1])
+    last_min = max(2.0, float(len(tokens[-1])) * 2.0)
+    best_total = inf
+    best_last_gi = -1
+    for gi in range(k_gaps - 1, g_cnt):
+        prev_cost = float(dp[k_gaps - 1, gi])
+        if prev_cost >= inf * 0.5:
+            continue
+        seg_w = float(w - gaps[gi][1])
+        if seg_w < last_min:
+            continue
+        rel = (seg_w - last_exp) / max(8.0, last_exp)
+        total = prev_cost + 4.0 * (rel ** 2)
+        if total < best_total:
+            best_total = total
+            best_last_gi = gi
+
+    if best_last_gi < 0 or best_total >= inf * 0.5:
+        return None
+
+    chosen_idx: list[int] = [best_last_gi]
+    cur = best_last_gi
+    for ki in range(k_gaps - 1, 0, -1):
+        cur = int(parent[ki, cur])
+        if cur < 0:
+            return None
+        chosen_idx.append(cur)
+    chosen_idx.reverse()
+
+    chosen_set = set(chosen_idx)
+    other_gws = [gaps[i][2] for i in range(g_cnt) if i not in chosen_set]
+    med_other = float(np.median(other_gws)) if other_gws else 0.0
+    for gi in chosen_idx:
+        gw = gaps[gi][2]
+        if gw < max(2, int(0.12 * h)) and (med_other <= 0.0 or float(gw) < 1.35 * med_other):
+            return None
+
+    segments: list[tuple[int, int, list[str]]] = []
+    seg_x0 = 0
+    for ti, tok in enumerate(tokens):
+        seg_x1 = gaps[chosen_idx[ti]][0] if ti < k_gaps else w
+        if seg_x1 - seg_x0 < len(tok) * 2:
+            return None
+        segments.append((seg_x0, seg_x1, list(tok)))
+        if ti < k_gaps:
+            seg_x0 = gaps[chosen_idx[ti]][1]
+    return segments
+
+
 def segment_line_into_chars(
     line_bgr: np.ndarray,
     text: str,
@@ -1611,6 +1824,8 @@ def segment_line_into_chars(
         return []
 
     orig_mask, _fg_rgb = extract_dual_polarity_mask(line_bgr)
+    if len(chars) >= 2:
+        orig_mask = _strip_edge_intrusion_fragments(orig_mask, len(chars))
     ys, xs = np.where(orig_mask > 0)
     if ys.size == 0:
         return []
@@ -1633,6 +1848,7 @@ def segment_line_into_chars(
             line_ink_h=line_ink_h,
             is_first=True,
             is_last=True,
+            char=chars[0],
         ):
             return []
         ch_h, ch_w = sub.shape[:2]
@@ -1651,12 +1867,35 @@ def segment_line_into_chars(
     if line_ink_w < len(chars) * 2 or line_ink_h < 8:
         return []
 
-    boundaries = _dp_segment_columns(sub, chars, word_boxes=word_boxes)
+    tokens = [tok for tok in text.split() if tok]
+    word_segments = _split_mask_into_words(sub, tokens) if len(tokens) >= 2 else None
+
+    char_slices: list[tuple[str, int, int, int]] = []  # (ch, abs_sx1, abs_sx2, global_idx)
+    if word_segments is not None:
+        g_idx = 0
+        for wx0, wx1, tok_chars in word_segments:
+            w_sub = sub[:, wx0:wx1]
+            if len(tok_chars) == 1:
+                char_slices.append((tok_chars[0], wx0, wx1, g_idx))
+                g_idx += 1
+            else:
+                w_bounds = _dp_segment_columns(w_sub, tok_chars, word_boxes=None)
+                for local_i, ch in enumerate(tok_chars):
+                    sx1 = wx0 + max(0, min(wx1 - wx0, int(w_bounds[local_i])))
+                    sx2 = wx0 + max(0, min(wx1 - wx0, int(w_bounds[local_i + 1])))
+                    char_slices.append((ch, sx1, sx2, g_idx))
+                    g_idx += 1
+    else:
+        boundaries = _dp_segment_columns(sub, chars, word_boxes=word_boxes)
+        for idx, ch in enumerate(chars):
+            sx1 = max(0, min(line_ink_w, int(boundaries[idx])))
+            sx2 = max(sx1, min(line_ink_w, int(boundaries[idx + 1])))
+            char_slices.append((ch, sx1, sx2, idx))
+
+    total_chars = len(char_slices)
     results: list[ExtractedCharCrop] = []
 
-    for idx, ch in enumerate(chars):
-        sx1 = max(0, min(line_ink_w, int(boundaries[idx])))
-        sx2 = max(sx1, min(line_ink_w, int(boundaries[idx + 1])))
+    for ch, sx1, sx2, idx in char_slices:
         if sx2 <= sx1:
             continue
         raw_slice = sub[:, sx1:sx2]
@@ -1677,7 +1916,8 @@ def segment_line_into_chars(
             x_abs_end=x0 + sx1 + cx1,
             line_ink_h=line_ink_h,
             is_first=(idx == 0),
-            is_last=(idx == len(chars) - 1),
+            is_last=(idx == total_chars - 1),
+            char=ch,
         ):
             continue
         ch_h, ch_w = tight.shape[:2]
@@ -1707,58 +1947,80 @@ def _rgb_to_cie_lab(rgb: tuple[float, float, float]) -> np.ndarray:
     )
 
 
+def _regions_same_horizontal_line(a: DetectedTextRegion, b: DetectedTextRegion) -> bool:
+    """True when two boxes share the same horizontal text line with compatible height."""
+    ay1, ay2 = float(a.bbox[1]), float(a.bbox[3])
+    by1, by2 = float(b.bbox[1]), float(b.bbox[3])
+    ah = max(1.0, ay2 - ay1)
+    bh = max(1.0, by2 - by1)
+    ratio = min(ah, bh) / max(ah, bh)
+    if ratio < 0.55:
+        return False
+    y_overlap = max(0.0, min(ay2, by2) - max(ay1, by1))
+    return (y_overlap / min(ah, bh)) >= 0.55
+
+
 def cluster_regions_by_style(
     regions: list[DetectedTextRegion],
 ) -> dict[str, list[DetectedTextRegion]]:
-    """Group detected text regions by quantized log2(char_height) and CIE LAB foreground color."""
+    """Group detected text regions by continuous log2(char_height), same-line continuity, and CIE LAB color."""
     if not regions:
         return {}
 
-    size_bin_width = 0.45
+    log2_h_thresh = 0.48
     lab_dist_thresh = 35.0
 
-    # Each cluster holds: [size_bin, lab_sum, lab_count, members]
+    # Each cluster holds: [log2_h_sum, log2_h_cnt, lab_sum, lab_count, members]
     clusters: list[list[Any]] = []
     for region in regions:
         h_px = region.char_height_px
         if h_px <= 0.0:
             h_px = max(1.0, float(region.bbox[3] - region.bbox[1]))
-        size_bin = int(round(math.log2(max(8.0, h_px)) / size_bin_width))
+        r_log2_h = math.log2(max(8.0, h_px))
         r_lab = _rgb_to_cie_lab(region.fg_color_rgb) if region.fg_color_rgb is not None else None
 
         best_idx = -1
-        best_dist = float("inf")
+        best_cost = float("inf")
         for idx, cl in enumerate(clusters):
-            if cl[0] != size_bin:
+            mean_log2_h = cl[0] / float(cl[1])
+            size_delta = abs(r_log2_h - mean_log2_h)
+            same_line = any(_regions_same_horizontal_line(region, m) for m in cl[4])
+            if size_delta > log2_h_thresh and not same_line:
                 continue
-            cl_lab_sum, cl_lab_cnt = cl[1], cl[2]
+            cl_lab_sum, cl_lab_cnt = cl[2], cl[3]
             if r_lab is not None and cl_lab_cnt > 0:
                 mean_lab = cl_lab_sum / float(cl_lab_cnt)
                 dist = float(np.linalg.norm(r_lab - mean_lab))
-                if dist <= lab_dist_thresh and dist < best_dist:
-                    best_dist = dist
-                    best_idx = idx
+                if dist <= lab_dist_thresh:
+                    cost = dist + size_delta * 20.0
+                    if cost < best_cost:
+                        best_cost = cost
+                        best_idx = idx
             elif r_lab is None and cl_lab_cnt == 0:
-                best_idx = idx
-                best_dist = 0.0
-                break
-            elif r_lab is None or cl_lab_cnt == 0:
-                if best_idx < 0:
+                cost = size_delta * 20.0
+                if cost < best_cost:
+                    best_cost = cost
                     best_idx = idx
-                    best_dist = lab_dist_thresh
+            elif r_lab is None or cl_lab_cnt == 0:
+                cost = lab_dist_thresh + size_delta * 20.0
+                if cost < best_cost:
+                    best_cost = cost
+                    best_idx = idx
 
         if best_idx >= 0:
             cl = clusters[best_idx]
+            cl[0] = cl[0] + r_log2_h
+            cl[1] = cl[1] + 1
             if r_lab is not None:
-                cl[1] = cl[1] + r_lab
-                cl[2] = cl[2] + 1
-            cl[3].append(region)
+                cl[2] = cl[2] + r_lab
+                cl[3] = cl[3] + 1
+            cl[4].append(region)
         else:
             lab_sum = r_lab.copy() if r_lab is not None else np.zeros(3, dtype=np.float64)
             lab_cnt = 1 if r_lab is not None else 0
-            clusters.append([size_bin, lab_sum, lab_cnt, [region]])
+            clusters.append([r_log2_h, 1, lab_sum, lab_cnt, [region]])
 
-    return {f"style_{idx}": cl[3] for idx, cl in enumerate(clusters)}
+    return {f"style_{idx}": cl[4] for idx, cl in enumerate(clusters)}
 
 
 def select_discriminative_chars(
@@ -1793,15 +2055,42 @@ def select_discriminative_chars(
 # Part 2: Coarse-to-Fine Glyph Matcher, Multi-Char Voter & Detector
 # ---------------------------------------------------------------------------
 
-SCREEN_FONT_RULES_VERSION = "screen-font-2026-12-v6"
-_FONT_HANDLE_CACHE_MAX = 64
+SCREEN_FONT_RULES_VERSION = "screen-font-2026-12-v8"
+_FREE_COMPATIBLE_CATEGORIES = frozenset({"open_source", "free_commercial_proprietary"})
+# Sister open-source fonts sharing identical CJK glyph outlines (prevents zero-margin self-cancellation).
+_CJK_EQUIVALENCE_GROUPS: dict[str, str] = {
+    "source-han-sans-sc": "equiv:cjk:source-han-sans",
+    "noto-sans-cjk-sc": "equiv:cjk:source-han-sans",
+    "source-han-mono": "equiv:cjk:source-han-sans",
+    "source-han-serif-sc": "equiv:cjk:source-han-serif",
+    "noto-serif-cjk-sc": "equiv:cjk:source-han-serif",
+    "lxgw-wenkai": "equiv:cjk:lxgw-wenkai",
+    "lxgw-wenkai-mono": "equiv:cjk:lxgw-wenkai",
+}
+
+
+def _glyph_equiv_group(
+    font_id: str,
+    *,
+    license_category: str,
+    has_cjk: bool,
+    explicit_group: str | None = None,
+) -> str:
+    if license_category in _FREE_COMPATIBLE_CATEGORIES:
+        if explicit_group:
+            return str(explicit_group)
+        if has_cjk and font_id in _CJK_EQUIVALENCE_GROUPS:
+            return _CJK_EQUIVALENCE_GROUPS[font_id]
+    return font_id
+_FONT_HANDLE_CACHE_MAX = 128
 _GLYPH_FEATURE_CACHE_MAX = 4096
 _NOTDEF_PROBE_CHAR = "\U0010fffe"
 _PTS_MS_RE = re.compile(r"pts_(\d+)ms", re.IGNORECASE)
 
 _FONT_HANDLE_CACHE: OrderedDict[
-    tuple[str, int, int, int], tuple[ImageFont.FreeTypeFont, np.ndarray | None]
+    tuple[str, int, int, int, int], tuple[ImageFont.FreeTypeFont, np.ndarray | None]
 ] = OrderedDict()
+_FONT_VF_WEIGHTS_CACHE: dict[tuple[str, int, int], tuple[int | None, ...]] = {}
 _FONT_HANDLE_LOCK = threading.RLock()
 
 
@@ -1861,11 +2150,81 @@ def _render_single_char_tight(
     return bin_mask[y0:y1, x0:x1].copy()
 
 
+def _apply_variable_font_weight(
+    font_obj: ImageFont.FreeTypeFont,
+    weight: int | None,
+) -> tuple[int | None, ...]:
+    """Normalize variable-font wght axes so Thin(100)/ExtraLight(200) defaults render as Regular(400),
+    and return candidate fine-stage weights for this font."""
+    try:
+        axes = font_obj.get_variation_axes()
+    except Exception:
+        return (None,)
+    if not axes:
+        return (None,)
+
+    weight_idx = -1
+    w_min = 400.0
+    w_max = 400.0
+    w_def = 400.0
+    for idx, axis in enumerate(axes):
+        name = axis.get("name")
+        if name in (b"Weight", "Weight"):
+            weight_idx = idx
+            w_min = float(axis.get("minimum", 400.0))
+            w_max = float(axis.get("maximum", 400.0))
+            w_def = float(axis.get("default", 400.0))
+            break
+    if weight_idx < 0:
+        return (None,)
+
+    if weight is not None:
+        target_w = max(w_min, min(w_max, float(weight)))
+        try:
+            coords = [
+                target_w if i == weight_idx else float(a.get("default", 0.0))
+                for i, a in enumerate(axes)
+            ]
+            font_obj.set_variation_by_axes(coords)
+        except Exception:
+            return (None,)
+
+    # Always preserve the font's native default axis (None) alongside standard Regular(400) and Bold(700)
+    # so both Light/default renders and Regular/Bold designs match cleanly without losing default weight.
+    fine_weights: list[int | None] = [None]
+    default_int = int(round(w_def))
+    if w_min <= 400.0 <= w_max and abs(default_int - 400) >= 50:
+        fine_weights.append(400)
+    if w_max >= 650.0:
+        bold_w = 700 if w_max >= 700.0 else int(round(w_max))
+        if abs(default_int - bold_w) >= 50 and bold_w not in fine_weights:
+            fine_weights.append(bold_w)
+    return tuple(fine_weights)
+
+
+def _get_font_variation_weights(font_path: str) -> tuple[int | None, ...]:
+    path = Path(font_path)
+    try:
+        st = path.stat()
+    except OSError:
+        return (None,)
+    meta_key = (str(path.resolve()), int(st.st_size), int(st.st_mtime_ns))
+    with _FONT_HANDLE_LOCK:
+        cached = _FONT_VF_WEIGHTS_CACHE.get(meta_key)
+        if cached is not None:
+            return cached
+    _get_cached_freetype_font(font_path, 96, weight=None)
+    with _FONT_HANDLE_LOCK:
+        return _FONT_VF_WEIGHTS_CACHE.get(meta_key, (None,))
+
+
 def _get_cached_freetype_font(
     font_path: str,
     size: int,
+    *,
+    weight: int | None = None,
 ) -> tuple[ImageFont.FreeTypeFont, np.ndarray | None] | None:
-    """Load FreeTypeFont from memory bytes inside a bounded 64-entry LRU (zero Windows FD leaks)."""
+    """Load FreeTypeFont from memory bytes inside a bounded LRU (zero Windows FD leaks)."""
     path = Path(font_path)
     try:
         st = path.stat()
@@ -1874,7 +2233,9 @@ def _get_cached_freetype_font(
     if st.st_size <= 0 or st.st_size > MAX_FONT_BYTES:
         return None
 
-    key = (str(path.resolve()), int(st.st_size), int(st.st_mtime_ns), int(size))
+    resolved = str(path.resolve())
+    meta_key = (resolved, int(st.st_size), int(st.st_mtime_ns))
+    key = (resolved, int(st.st_size), int(st.st_mtime_ns), int(size), int(weight or 0))
     with _FONT_HANDLE_LOCK:
         cached = _FONT_HANDLE_CACHE.get(key)
         if cached is not None:
@@ -1884,11 +2245,13 @@ def _get_cached_freetype_font(
     try:
         raw_bytes = path.read_bytes()
         font_obj = ImageFont.truetype(io.BytesIO(raw_bytes), int(size))
+        vf_weights = _apply_variable_font_weight(font_obj, weight)
         notdef_mask = _render_single_char_tight(font_obj, _NOTDEF_PROBE_CHAR, int(size))
     except Exception:
         return None
 
     with _FONT_HANDLE_LOCK:
+        _FONT_VF_WEIGHTS_CACHE[meta_key] = vf_weights
         _FONT_HANDLE_CACHE[key] = (font_obj, notdef_mask)
         _FONT_HANDLE_CACHE.move_to_end(key)
         while len(_FONT_HANDLE_CACHE) > _FONT_HANDLE_CACHE_MAX:
@@ -1901,11 +2264,12 @@ def render_char_glyph_mask(
     char: str,
     *,
     size: int = 96,
+    weight: int | None = None,
 ) -> tuple[np.ndarray, float] | None:
     """Render a single character with FreeType/Pillow into a tight uint8 binary mask and aspect ratio."""
     if not char or len(char) != 1 or char.isspace():
         return None
-    loaded = _get_cached_freetype_font(font_path, int(size))
+    loaded = _get_cached_freetype_font(font_path, int(size), weight=weight)
     if loaded is None:
         return None
     font_obj, notdef_mask = loaded
@@ -2089,9 +2453,9 @@ class LocalFreeFontGlyphMatcher:
             local_index.renderable_fonts() if renderable_fonts is None else renderable_fonts
         )
         self.coarse_top_n = max(1, int(coarse_top_n))
-        self._coarse_cache: OrderedDict[tuple[str, str], tuple[np.ndarray, np.ndarray, float] | None] = OrderedDict()
+        self._coarse_cache: OrderedDict[tuple[str, str, int], tuple[np.ndarray, np.ndarray, float] | None] = OrderedDict()
         self._fine_cache: OrderedDict[
-            tuple[str, str], tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float] | None
+            tuple[str, str, int], tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float] | None
         ] = OrderedDict()
         self._cache_lock = threading.RLock()
 
@@ -2099,13 +2463,15 @@ class LocalFreeFontGlyphMatcher:
         self,
         font_path: str,
         char: str,
+        *,
+        weight: int | None = None,
     ) -> tuple[np.ndarray, np.ndarray, float] | None:
-        key = (font_path, char)
+        key = (font_path, char, int(weight or 0))
         with self._cache_lock:
             if key in self._coarse_cache:
                 self._coarse_cache.move_to_end(key)
                 return self._coarse_cache[key]
-        rendered = render_char_glyph_mask(font_path, char, size=96)
+        rendered = render_char_glyph_mask(font_path, char, size=96, weight=weight)
         feat = _build_coarse_features(rendered[0], rendered[1]) if rendered is not None else None
         with self._cache_lock:
             self._coarse_cache[key] = feat
@@ -2118,13 +2484,15 @@ class LocalFreeFontGlyphMatcher:
         self,
         font_path: str,
         char: str,
+        *,
+        weight: int | None = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float] | None:
-        key = (font_path, char)
+        key = (font_path, char, int(weight or 0))
         with self._cache_lock:
             if key in self._fine_cache:
                 self._fine_cache.move_to_end(key)
                 return self._fine_cache[key]
-        rendered = render_char_glyph_mask(font_path, char, size=96)
+        rendered = render_char_glyph_mask(font_path, char, size=96, weight=weight)
         feat = _build_fine_features(rendered[0], rendered[1]) if rendered is not None else None
         with self._cache_lock:
             self._fine_cache[key] = feat
@@ -2201,6 +2569,10 @@ class LocalFreeFontGlyphMatcher:
                 compared_font_ids.add(fid)
                 eligible_set.add(entry_idx)
                 c_score = _coarse_similarity(crop_coarse[crop_idx], ref_c)
+                if 400 in _get_font_variation_weights(font_path):
+                    ref_c400 = self._get_ref_coarse(font_path, crop.char, weight=400)
+                    if ref_c400 is not None:
+                        c_score = max(c_score, _coarse_similarity(crop_coarse[crop_idx], ref_c400))
                 char_scores.append((c_score, entry_idx, fid))
 
             eligible_entries_per_char[crop_idx] = eligible_set
@@ -2242,25 +2614,37 @@ class LocalFreeFontGlyphMatcher:
                 finalist_set.add(e_idx)
 
         # Stage 2: 64x64 fine scoring on all Stage-1 finalists across every char they support
+        # Expand variable fonts across their common wght axes (e.g. 400 Regular / 700 Bold) so bold/regular posters match accurately.
         crop_fine = [_build_fine_features(c.glyph_mask, c.aspect_ratio) for c in valid_crops]
-        per_file_char_scores: dict[int, dict[int, float]] = {}
+        per_variant_char_scores: dict[tuple[int, int | None], dict[int, float]] = {}
         per_char_fontid_best: dict[int, dict[str, float]] = {}
+
+        finalist_variants: list[tuple[int, int | None]] = []
+        for e_idx in finalist_indices:
+            font_path = str(renderable[e_idx].get("path", ""))
+            weights = _get_font_variation_weights(font_path) if font_path else (None,)
+            for w_val in weights:
+                finalist_variants.append((e_idx, w_val))
 
         for crop_idx, crop in enumerate(valid_crops):
             eligible_set = eligible_entries_per_char.get(crop_idx, set())
             if not eligible_set:
                 continue
             fid_scores: dict[str, float] = {}
-            for e_idx in finalist_indices:
+            for e_idx, w_val in finalist_variants:
                 if e_idx not in eligible_set:
                     continue
                 entry = renderable[e_idx]
                 font_path = str(entry.get("path", ""))
-                ref_f = self._get_ref_fine(font_path, crop.char)
+                ref_f = (
+                    self._get_ref_fine(font_path, crop.char)
+                    if w_val is None
+                    else self._get_ref_fine(font_path, crop.char, weight=w_val)
+                )
                 if ref_f is None:
                     continue
                 f_score = _fine_similarity(crop_fine[crop_idx], ref_f, ssim_fn)
-                per_file_char_scores.setdefault(e_idx, {})[crop_idx] = f_score
+                per_variant_char_scores.setdefault((e_idx, w_val), {})[crop_idx] = f_score
                 fid = _entry_font_id(entry)
                 prev = fid_scores.get(fid)
                 if prev is None or f_score > prev:
@@ -2268,13 +2652,13 @@ class LocalFreeFontGlyphMatcher:
             if fid_scores:
                 per_char_fontid_best[crop_idx] = fid_scores
 
-        if not per_file_char_scores:
+        if not per_variant_char_scores:
             empty_res["distinct_fonts_compared"] = len(compared_font_ids)
             return empty_res
 
-        # Multi-char voter: aggregate per file, then deduplicate by catalog_font_id (best weight wins)
+        # Multi-char voter: aggregate per (file, weight), then deduplicate by catalog_font_id (best weight wins)
         best_by_font_id: dict[str, tuple[float, int, int, dict[int, float]]] = {}
-        for e_idx, char_score_map in per_file_char_scores.items():
+        for (e_idx, _w_val), char_score_map in per_variant_char_scores.items():
             scores = list(char_score_map.values())
             if not scores:
                 continue
@@ -2290,7 +2674,12 @@ class LocalFreeFontGlyphMatcher:
 
         ordered_fids = sorted(
             best_by_font_id.items(),
-            key=lambda kv: (kv[1][0], kv[1][1], kv[0]),
+            key=lambda kv: (
+                round(kv[1][0], 4),
+                kv[1][1],
+                0 if kv[0].endswith("-mono") else 1,
+                kv[0],
+            ),
             reverse=True,
         )
 
@@ -2317,38 +2706,70 @@ class LocalFreeFontGlyphMatcher:
                 }
             )
 
+        has_cjk_cluster = len(cjk_indices) > 0
+        fid_equiv_group: dict[str, str] = {}
+        for fid, (_agg, _cnt, e_idx, _scores) in ordered_fids:
+            entry = renderable[e_idx]
+            fid_equiv_group[fid] = _glyph_equiv_group(
+                fid,
+                license_category=str(entry.get("license_category") or ""),
+                has_cjk=has_cjk_cluster,
+                explicit_group=entry.get("glyph_equivalence_group"),
+            )
+
         top1_fid, (top1_raw, top1_matches, _top1_eidx, top1_char_map) = ordered_fids[0]
-        if len(compared_font_ids) >= 2 and len(ordered_fids) >= 2:
-            top2_raw = ordered_fids[1][1][0]
-            top2_score = round(float(top2_raw), 4)
-            margin = round(max(0.0, float(top1_raw - top2_raw)), 4)
+        top1_group = fid_equiv_group[top1_fid]
+        equivalent_siblings: list[str] = []
+        effective_top2_raw: float | None = None
+        for other_fid, (other_raw, _o_cnt, _o_eidx, _o_map) in ordered_fids[1:]:
+            if fid_equiv_group[other_fid] == top1_group:
+                equivalent_siblings.append(other_fid)
+                continue
+            if effective_top2_raw is None:
+                effective_top2_raw = other_raw
+                break
+
+        distinct_groups_compared = {
+            fid_equiv_group.get(fid, fid) for fid in compared_font_ids
+        }
+        if len(distinct_groups_compared) >= 2 and effective_top2_raw is not None:
+            top2_score = round(float(effective_top2_raw), 4)
+            margin = round(max(0.0, float(top1_raw - effective_top2_raw)), 4)
         else:
             top2_score = None
             margin = None
 
-        # Consensus ratio: fraction of matched_chars where top-1 font_id ranked in Top-2
+        # Consensus ratio: fraction of matched_chars where top-1's glyph equivalence group ranked in Top-2
         top2_hits = 0
         for crop_idx in top1_char_map:
             fid_scores = per_char_fontid_best.get(crop_idx, {})
-            top1_ch_score = fid_scores.get(top1_fid, -1.0)
+            group_best: dict[str, float] = {}
+            for fid, sc in fid_scores.items():
+                grp = fid_equiv_group.get(fid, fid)
+                prev_g = group_best.get(grp)
+                if prev_g is None or sc > prev_g:
+                    group_best[grp] = sc
+            top1_grp_score = group_best.get(top1_group, -1.0)
             strictly_higher = sum(
-                1 for other_fid, other_sc in fid_scores.items()
-                if other_fid != top1_fid and other_sc > top1_ch_score
+                1 for other_grp, other_sc in group_best.items()
+                if other_grp != top1_group and other_sc > top1_grp_score
             )
             if strictly_higher < 2:
                 top2_hits += 1
         consensus_ratio = round(float(top2_hits) / float(max(1, top1_matches)), 4)
 
-        same_script_fids: set[str] = set()
+        same_script_groups: set[str] = set()
         for c in candidates_out:
+            cfid = str(c["font_id"])
+            cgrp = fid_equiv_group.get(cfid, cfid)
             if len(cjk_indices) > 0:
                 if int(c.get("cjk_matched") or 0) > 0:
-                    same_script_fids.add(str(c["font_id"]))
+                    same_script_groups.add(cgrp)
             elif len(latin_indices) > 0:
                 if int(c.get("latin_matched") or 0) > 0:
-                    same_script_fids.add(str(c["font_id"]))
+                    same_script_groups.add(cgrp)
             else:
-                same_script_fids.add(str(c["font_id"]))
+                same_script_groups.add(cgrp)
 
         return {
             "matched_chars": int(top1_matches),
@@ -2357,7 +2778,8 @@ class LocalFreeFontGlyphMatcher:
             "latin_total": len(latin_indices),
             "total_chars_attempted": int(total_attempted),
             "distinct_fonts_compared": int(len(compared_font_ids)),
-            "same_script_fonts_compared": int(len(same_script_fids)),
+            "same_script_fonts_compared": int(len(same_script_groups)),
+            "equivalent_siblings": equivalent_siblings,
             "top1_score": round(float(top1_raw), 4),
             "top2_score": top2_score,
             "margin": margin,
@@ -2373,9 +2795,9 @@ def evaluate_screen_font_cluster(
     rec_failed: bool,
     has_local_corpus: bool,
     usage: UsageContext,
+    commercial_negative_anchor: dict[str, Any] | None = None,
 ) -> tuple[str, str, list[str], list[str], list[str]]:
     """Fail-closed tiered verdict evaluator for a visual style cluster (B-line rendered graphics)."""
-    _ = usage  # B-line evaluates rendered graphics/video output, never .ttf binary redistribution
     candidates = list(match_result.get("top_candidates") or [])
     top1 = candidates[0] if candidates else None
     matched_chars = int(match_result.get("matched_chars") or 0)
@@ -2431,6 +2853,40 @@ def evaluate_screen_font_cluster(
             SAFE_OPEN_FONT_RECOMMENDATIONS,
         ]
         return "needs_information", "medium", conds, missing, recs
+
+    # 2b. Optional read-only local OS commercial system-font negative anchor override
+    if isinstance(commercial_negative_anchor, dict):
+        anchor_kind = str(commercial_negative_anchor.get("verdict_kind") or "")
+        anchor_name = str(commercial_negative_anchor.get("display_name") or "系统商业字库")
+        anchor_foundry = str(commercial_negative_anchor.get("foundry") or "商业字库厂商")
+        anchor_score = float(commercial_negative_anchor.get("score") or 0.0)
+        free_ref = commercial_negative_anchor.get("free_top1_score")
+        free_desc = f"，高于免费候选 {float(free_ref):.3f}" if isinstance(free_ref, (int, float)) else ""
+        if anchor_kind == "commercial_strong_hit":
+            conds = ["commercial_system_font_visual_match"]
+            if artistic_text_detected:
+                conds.append("artistic_effect_hint")
+            risk_lvl = "high" if usage.commercial_use == "yes" else "medium"
+            missing = [
+                f"画面字形与本机系统商业字库 {anchor_name}（{anchor_foundry}）高度接近（字形相似度 {anchor_score:.3f}{free_desc}），存在商业字库侵权风险；请核对原始排版工程并确认商业授权"
+            ]
+            recs = [
+                f"请立即核实该画面文字是否使用了受限系统/商业字库 {anchor_name}（{anchor_foundry}）；若无对应商业授权，请使用已核验免费商用字体重新排版",
+                SAFE_OPEN_FONT_RECOMMENDATIONS,
+            ]
+            return "candidate_match", risk_lvl, conds, missing, recs
+        if anchor_kind == "commercial_suppresses_free":
+            conds = ["commercial_system_font_candidate_suppressed"]
+            if artistic_text_detected:
+                conds.append("artistic_effect_hint")
+            missing = [
+                f"画面字形与本机系统商业字库 {anchor_name}（{anchor_foundry}）更接近（{anchor_score:.3f}{free_desc}），已抑制免费字体具名候选以避免商业字库误判；请结合截图与源文件核验"
+            ]
+            recs = [
+                f"请核查原始设计文件是否使用了 {anchor_name}（{anchor_foundry}）或其他商业字库，并在商用前替换为已核验免费商用字体",
+                SAFE_OPEN_FONT_RECOMMENDATIONS,
+            ]
+            return "needs_information", "medium", conds, missing, recs
 
     # 3. Unmatched, zero comparable chars, or low score (< 0.72)
     if matched_chars == 0 or top1 is None or top1_score is None:
@@ -2534,8 +2990,16 @@ def evaluate_screen_font_cluster(
         ]
         if artistic_text_detected:
             missing.append("检测到轻度特效/描边修饰（artistic_effect_hint），建议抽检确认无混合商业字库")
+        equivalent_siblings = [
+            str(s) for s in (match_result.get("equivalent_siblings") or []) if str(s).strip()
+        ]
+        sibling_note = (
+            f"（同源等形字库：{', '.join(equivalent_siblings)}）"
+            if equivalent_siblings
+            else ""
+        )
         recs = [
-            f"高概率免费商用候选：高度疑似 {display_name}（{license_spdx}，综合分 {top1_score:.3f}，分差 {margin:.3f}，投票一致性 {consensus_ratio:.0%}）；用于图文/视频成品发布大概率可免费商用，建议留存排版源文件与官方许可说明"
+            f"高概率免费商用候选：高度疑似 {display_name}{sibling_note}（{license_spdx}，综合分 {top1_score:.3f}，分差 {margin:.3f}，投票一致性 {consensus_ratio:.0%}）；用于图文/视频成品发布大概率可免费商用，建议留存排版源文件与官方许可说明"
         ]
         if attribution_required:
             recs.append(
@@ -2680,15 +3144,20 @@ def _pad_quad_for_rectification(
         return poly
     ux = top_vec / w_len
     uy = left_vec / h_len
-    char_h = min(w_len, h_len) if h_len > 1.8 * w_len else h_len
-    pad = max(4.0, min(14.0, char_h * 0.12))
+    is_vertical = h_len > 1.8 * w_len
+    char_h = min(w_len, h_len) if is_vertical else h_len
+    pad_cross = max(4.0, min(14.0, char_h * 0.12))
+    # Keep horizontal/along-line padding tight so adjacent words on the same line are not sliced into the crop.
+    pad_along = max(2.0, min(5.0, char_h * 0.04))
+    pad_x = pad_cross if is_vertical else pad_along
+    pad_y = pad_along if is_vertical else pad_cross
 
     expanded = np.array(
         [
-            tl - ux * pad - uy * pad,
-            tr + ux * pad - uy * pad,
-            br + ux * pad + uy * pad,
-            bl - ux * pad + uy * pad,
+            tl - ux * pad_x - uy * pad_y,
+            tr + ux * pad_x - uy * pad_y,
+            br + ux * pad_x + uy * pad_y,
+            bl - ux * pad_x + uy * pad_y,
         ],
         dtype=np.float32,
     )
@@ -2765,11 +3234,11 @@ def _extract_ocr_events_from_payload(
 
     def _with_dimensions(ev: dict[str, Any], frame: dict[str, Any]) -> dict[str, Any]:
         result = deepcopy(ev)
-        for field in ("frame_width", "frame_height"):
-            if field not in result:
-                dimension = frame.get(field) or payload.get(field)
+        for dim_key in ("frame_width", "frame_height"):
+            if dim_key not in result:
+                dimension = frame.get(dim_key) or payload.get(dim_key)
                 if dimension:
-                    result[field] = dimension
+                    result[dim_key] = dimension
         return result
 
     def _entry_matches_frame(ev: dict[str, Any]) -> bool:
@@ -2981,6 +3450,10 @@ class ScreenFontInspectionDetector(Detector):
         local_font_index: LocalFontIndex | None = None,
         matcher: ScreenFontMatcher | None = None,
         ocr_engine_factory: Callable[..., Any] | None = None,
+        use_system_commercial_anchors: bool = False,
+        system_anchor_checker: SystemCommercialNegativeAnchorChecker | None = None,
+        enable_fontdna: bool = False,
+        fontdna_model_path: Path | None = None,
     ) -> None:
         self.catalog = catalog or FontCatalog.load_builtin()
         self.local_index = local_font_index or LocalFontIndex.load(
@@ -2990,6 +3463,10 @@ class ScreenFontInspectionDetector(Detector):
         )
         self._custom_matcher = matcher
         self._renderable_fonts = self.local_index.renderable_fonts()
+        self._renderable_by_fid: dict[str, list[dict[str, Any]]] = {}
+        for ent in self._renderable_fonts:
+            fid_k = _entry_font_id(ent)
+            self._renderable_by_fid.setdefault(fid_k, []).append(ent)
         self.matcher: ScreenFontMatcher = (
             matcher if matcher is not None else LocalFreeFontGlyphMatcher(
                 self.local_index, renderable_fonts=self._renderable_fonts,
@@ -2997,7 +3474,38 @@ class ScreenFontInspectionDetector(Detector):
         )
         self._ocr_engine_factory = ocr_engine_factory
 
+        self.use_system_commercial_anchors = bool(use_system_commercial_anchors or system_anchor_checker is not None)
+        if system_anchor_checker is not None:
+            self._system_anchor_checker: SystemCommercialNegativeAnchorChecker | None = system_anchor_checker
+        elif self.use_system_commercial_anchors:
+            excluded_shas = frozenset(
+                str(e.get("sha256") or "").lower()
+                for e in self._renderable_fonts
+                if e.get("sha256")
+            )
+            self._system_anchor_checker = SystemCommercialNegativeAnchorChecker(
+                excluded_sha256s=excluded_shas,
+            )
+        else:
+            self._system_anchor_checker = None
+
+        self.enable_fontdna = bool(enable_fontdna)
+        resolved_dna_path = find_local_fontdna_model(fontdna_model_path) if self.enable_fontdna else None
+        self._fontdna_reranker: FontDNAReranker | None = (
+            FontDNAReranker(resolved_dna_path) if resolved_dna_path is not None else None
+        )
+
         ocr_fp = _rapidocr_capability_fingerprint()
+        cfg: dict[str, Any] = {
+            "catalog_version": self.catalog.catalog_version,
+            "local_index_fingerprint": self.local_index.fingerprint(),
+            "rapidocr_models_digest": ocr_fp.get("models_digest"),
+            "rules_version": SCREEN_FONT_RULES_VERSION,
+        }
+        if self._system_anchor_checker is not None:
+            cfg["system_commercial_anchors_fingerprint"] = self._system_anchor_checker.fingerprint()
+        if self._fontdna_reranker is not None:
+            cfg["fontdna_model_digest"] = self._fontdna_reranker.model_digest()
         super().__init__(
             detector_id="screen_font_inspect",
             version=__version__,
@@ -3005,12 +3513,7 @@ class ScreenFontInspectionDetector(Detector):
             scope="workspace",
             requires_network=False,
             context_sensitive=False,
-            config={
-                "catalog_version": self.catalog.catalog_version,
-                "local_index_fingerprint": self.local_index.fingerprint(),
-                "rapidocr_models_digest": ocr_fp.get("models_digest"),
-                "rules_version": SCREEN_FONT_RULES_VERSION,
-            },
+            config=cfg,
             rules_version=SCREEN_FONT_RULES_VERSION,
         )
 
@@ -3110,6 +3613,18 @@ class ScreenFontInspectionDetector(Detector):
             )
         except importlib_metadata.PackageNotFoundError:
             pass
+        if self._fontdna_reranker is not None:
+            records.append(
+                ComponentRecord(
+                    name="ClosedBrain/FontDNA-V2",
+                    version=f"onnx-{self._fontdna_reranker.model_digest()}",
+                    role="model",
+                    code_license="MIT",
+                    source_url="https://huggingface.co/ClosedBrain/FontDNA-V2",
+                    commercial_status="review_required",
+                    notes="显式可选离线 ONNX 近分重排模型（MIT 模型卡，训练字体集未完整披露）；仅作近分排序辅助，不抬高几何分数或放宽低风险门槛",
+                )
+            )
         return records
 
     @staticmethod
@@ -3225,6 +3740,7 @@ class ScreenFontInspectionDetector(Detector):
         asset_short = re.sub(r"[^A-Za-z0-9_-]", "_", asset_stem)[:16] or "img"
 
         region_crops_map: dict[int, list[ExtractedCharCrop]] = {}
+        region_line_grays: dict[int, tuple[np.ndarray, str]] = {}
         raw_region_records: list[dict[str, Any]] = []
         full_bboxes: list[list[float]] = []
 
@@ -3279,6 +3795,20 @@ class ScreenFontInspectionDetector(Detector):
                     word_boxes=region.word_boxes,
                     region_index=r_idx,
                 )
+                if self._fontdna_reranker is not None and region.text.strip():
+                    l_mask, _ = extract_dual_polarity_mask(line_bgr)
+                    l_gray = cv2.cvtColor(line_bgr, cv2.COLOR_BGR2GRAY)
+                    ly, lx = np.where(l_mask > 0)
+                    if ly.size > 0:
+                        gy0, gy1 = max(0, int(ly.min()) - 4), min(l_gray.shape[0], int(ly.max()) + 5)
+                        gx0, gx1 = max(0, int(lx.min()) - 6), min(l_gray.shape[1], int(lx.max()) + 7)
+                        sg = l_gray[gy0:gy1, gx0:gx1]
+                        sm = l_mask[gy0:gy1, gx0:gx1] > 0
+                        fg_m = float(np.mean(sg[sm])) if np.any(sm) else 0.0
+                        bg_m = float(np.mean(sg[~sm])) if np.any(~sm) else 255.0
+                        if fg_m > bg_m:
+                            sg = 255 - sg
+                        region_line_grays[r_idx] = (sg, region.text.strip()[:24])
             region_crops_map[r_idx] = extracted_chars
             raw_region_records.append(
                 {
@@ -3355,6 +3885,48 @@ class ScreenFontInspectionDetector(Detector):
                     "consensus_ratio": 0.0,
                     "top_candidates": [],
                 }
+
+            fontdna_rerank_info: dict[str, Any] | None = None
+            if (
+                self._fontdna_reranker is not None
+                and has_local_corpus
+                and not cluster_rec_failed
+                and match_result.get("top_candidates")
+            ):
+                cl_grays = [
+                    region_line_grays[region_to_idx[id(reg)]]
+                    for reg in members
+                    if region_to_idx[id(reg)] in region_line_grays
+                ]
+                if cl_grays:
+                    fontdna_rerank_info = self._fontdna_reranker.tie_break_rerank(
+                        match_result,
+                        query_line_grays=cl_grays,
+                        renderable_by_fid=self._renderable_by_fid,
+                        get_font_fn=_get_cached_freetype_font,
+                        get_weights_fn=_get_font_variation_weights,
+                    )
+
+            commercial_anchor_hit: dict[str, Any] | None = None
+            if (
+                self._system_anchor_checker is not None
+                and has_local_corpus
+                and selected_crops
+                and not cluster_rec_failed
+            ):
+                is_cjk_cluster = any(_is_cjk_char(c.char) for c in selected_crops)
+                commercial_anchor_hit = self._system_anchor_checker.check_crops(
+                    selected_crops,
+                    free_top1_score=match_result.get("top1_score"),
+                    is_cjk=is_cjk_cluster,
+                    render_char_fn=render_char_glyph_mask,
+                    build_coarse_fn=_build_coarse_features,
+                    build_fine_fn=_build_fine_features,
+                    coarse_sim_fn=_coarse_similarity,
+                    fine_sim_fn=_fine_similarity,
+                    aggregate_fn=_aggregate_char_scores,
+                    ssim_fn=_get_ssim_func(),
+                )
 
             method = (
                 "screen_artistic_text_detected"
@@ -3435,6 +4007,7 @@ class ScreenFontInspectionDetector(Detector):
                 "top1_score": match_result.get("top1_score"),
                 "top2_score": match_result.get("top2_score"),
                 "margin": match_result.get("margin"),
+                "equivalent_siblings": list(match_result.get("equivalent_siblings") or []),
                 "consensus_ratio": match_result.get("consensus_ratio", 0.0),
                 "top_candidates": top_candidates,
                 "artistic_text_detected": cluster_artistic,
@@ -3444,6 +4017,10 @@ class ScreenFontInspectionDetector(Detector):
                 "crop_paths": crop_paths,
                 "reused_video_timeline": bool(precomputed_ocr),
             }
+            if fontdna_rerank_info is not None:
+                evidence["fontdna_rerank"] = fontdna_rerank_info
+            if commercial_anchor_hit is not None:
+                evidence["commercial_negative_anchor"] = commercial_anchor_hit
             if cluster_pts_ms is not None:
                 evidence["video_pts_ms"] = cluster_pts_ms
 
@@ -3606,6 +4183,11 @@ class ScreenFontInspectionDetector(Detector):
                     "consensus_ratio": ev.get("consensus_ratio", 0.0),
                     "top_candidates": ev.get("top_candidates") or [],
                 }
+                commercial_anchor = (
+                    ev.get("commercial_negative_anchor")
+                    if isinstance(ev.get("commercial_negative_anchor"), dict)
+                    else None
+                )
                 status, risk, conditions, missing_evidence, recommendations = (
                     evaluate_screen_font_cluster(
                         match_result,
@@ -3613,6 +4195,7 @@ class ScreenFontInspectionDetector(Detector):
                         rec_failed=bool(ev.get("rec_failed")),
                         has_local_corpus=bool(ev.get("has_local_corpus")),
                         usage=usage,
+                        commercial_negative_anchor=commercial_anchor,
                     )
                 )
                 template["status"] = status
@@ -3628,7 +4211,23 @@ class ScreenFontInspectionDetector(Detector):
                         "scope_checked": False,
                     },
                 )
-                if status != "candidate_match":
+                if (
+                    commercial_anchor is not None
+                    and commercial_anchor.get("verdict_kind") == "commercial_strong_hit"
+                ):
+                    template["candidate"] = {
+                        "title": commercial_anchor.get("display_name"),
+                        "author": commercial_anchor.get("foundry"),
+                        "font_id": commercial_anchor.get("anchor_id"),
+                        "license_category": "commercial_system_reference",
+                        "source_url": None,
+                        "landing_page": None,
+                    }
+                    ev["candidate_reference_name"] = commercial_anchor.get("display_name")
+                    ev["candidate_reference_license"] = None
+                    lic["detected"] = None
+                    lic["license_url"] = None
+                elif status != "candidate_match":
                     template["candidate"] = {
                         "title": None,
                         "author": None,

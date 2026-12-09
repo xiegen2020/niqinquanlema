@@ -1200,7 +1200,7 @@ def test_screen_font_detector_saves_crops_and_reuses_video_timeline(tmp_path: Pa
     )
     detector = ScreenFontInspectionDetector(font_db_dir=empty_db)
     assert detector.detector_id == "screen_font_inspect"
-    assert detector.rules_version == "screen-font-2026-12-v6"
+    assert detector.rules_version == "screen-font-2026-12-v8"
     for required_cfg in ("catalog_version", "local_index_fingerprint", "rapidocr_models_digest", "rules_version"):
         assert required_cfg in detector.config
     comp_names = {c.name for c in detector.components()}
@@ -2089,3 +2089,151 @@ def test_malformed_timeline_pts_ms_never_aborts_workspace_cache_inputs(tmp_path:
     assert isinstance(cache_digest, str) and len(cache_digest) == 64
     result = detector.detect_workspace(items, ctx)
     assert not result.errors
+
+
+def test_equivalent_cjk_siblings_do_not_collapse_margin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Sister CJK fonts with identical outlines (e.g. LXGW WenKai & Mono, Source Han & Noto CJK) must not self-cancel margin."""
+    from rights_precheck.detectors import screen_font_inspect as sfi
+    from rights_precheck.font_catalog import LocalFontIndex
+    from rights_precheck.models import UsageContext
+
+    font_specs = [
+        ("lxgw-wenkai", "霞鹜文楷", 0.92),
+        ("lxgw-wenkai-mono", "霞鹜文楷等宽", 0.92),
+        ("zhuque-fangsong", "朱雀仿宋", 0.68),
+        ("douyin-sans", "抖音美好体", 0.64),
+    ]
+    entries = []
+    score_by_stem: dict[str, float] = {}
+    for fid, label, score in font_specs:
+        fp = tmp_path / f"{fid}.ttf"
+        fp.write_bytes(fid.encode("utf-8"))
+        score_by_stem[fid] = score
+        entries.append(
+            _make_mock_index_entry(
+                font_path=fp,
+                font_id=fid,
+                display_name=label,
+                scripts=["zh-Hans", "latin"],
+            )
+        )
+    local_index = LocalFontIndex(entries)
+    matcher = sfi.LocalFreeFontGlyphMatcher(local_index)
+    mask = np.zeros((32, 32), dtype=np.uint8)
+    mask[4:28, 4:28] = 255
+    chars = list("霞文楷开源字体")
+    crops = [ExtractedCharCrop(ch, mask, 1.0, 32, 10.0, 0) for ch in chars]
+    coarse = sfi._build_coarse_features(mask, 1.0)
+
+    monkeypatch.setattr(local_index, "codepoints_for", lambda _p: frozenset(ord(c) for c in chars))
+    monkeypatch.setattr(matcher, "_get_ref_coarse", lambda _p, _c: coarse)
+    monkeypatch.setattr(matcher, "_get_ref_fine", lambda p, _c: score_by_stem[Path(p).stem])
+    monkeypatch.setattr(sfi, "_fine_similarity", lambda _crop, ref, _ssim: ref)
+
+    result = matcher.match_crops(crops, top_k=5)
+    # Regular proportional variant wins tie-breaker over -mono sibling.
+    assert result["top_candidates"][0]["font_id"] == "lxgw-wenkai"
+    assert result["equivalent_siblings"] == ["lxgw-wenkai-mono"]
+    # Margin is measured against the strongest independent outside family (0.92 - 0.68 = 0.24), not 0.0.
+    assert result["margin"] == pytest.approx(0.24, abs=0.001)
+    assert result["consensus_ratio"] == pytest.approx(1.0)
+    # Independent equivalence group count is 3 (lxgw group + zhuque + douyin), not inflated to 4.
+    assert result["same_script_fonts_compared"] == 3
+
+    status, risk, _conds, _missing, recs = sfi.evaluate_screen_font_cluster(
+        result,
+        artistic_text_detected=False,
+        rec_failed=False,
+        has_local_corpus=True,
+        usage=UsageContext(commercial_use="yes"),
+    )
+    assert (status, risk) == ("candidate_match", "low")
+    assert any("lxgw-wenkai-mono" in r for r in recs)
+
+
+def test_segment_line_into_chars_handles_spaces_and_edge_intrusion() -> None:
+    """Multi-word Latin line with a clipped neighbor stroke on the right border must segment cleanly without shifting."""
+    from rights_precheck.detectors.screen_font_inspect import segment_line_into_chars
+
+    font_path = next(
+        (
+            p
+            for p in (
+                Path(r"C:\Windows\Fonts\arial.ttf"),
+                Path(r"C:\Windows\Fonts\calibri.ttf"),
+                Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+                _find_local_cjk_font(),
+            )
+            if p is not None and p.is_file()
+        ),
+        None,
+    )
+    if font_path is None:
+        pytest.skip("No local TrueType font available")
+
+    pil_font = ImageFont.truetype(str(font_path), 48)
+    canvas = Image.new("RGB", (460, 96), (255, 255, 255))
+    draw = ImageDraw.Draw(canvas)
+    draw.text((16, 18), "Modern Type", font=pil_font, fill=(15, 15, 15))
+    # Simulate an adjacent word's clipped vertical stroke intruding on the extreme right border.
+    draw.rectangle([454, 22, 459, 68], fill=(15, 15, 15))
+
+    bgr = cv2.cvtColor(np.array(canvas), cv2.COLOR_RGB2BGR)
+    crops = segment_line_into_chars(bgr, "Modern Type")
+    assert [c.char for c in crops] == list("ModernType")
+    by_idx = {i: c for i, c in enumerate(crops)}
+    assert by_idx[4].aspect_ratio < 1.1  # 'r' must not merge with 'n'
+    assert by_idx[9].aspect_ratio > 0.45  # final 'e' must not be replaced by the 6px border bar
+
+
+def test_dedup_and_cluster_merge_same_line_fragments() -> None:
+    """Contained multi-scale sub-fragments are dropped, and same-line words with ascender/descender height delta cluster together."""
+    from rights_precheck.detectors.screen_font_inspect import (
+        _deduplicate_regions,
+        cluster_regions_by_style,
+    )
+
+    full_line = DetectedTextRegion(
+        poly=[[170.0, 64.0], [950.0, 64.0], [950.0, 164.0], [170.0, 164.0]],
+        bbox=[170.0, 64.0, 950.0, 164.0],
+        text="Modern Type Design 2026",
+        ocr_conf=0.995,
+        scale="downscaled",
+        fg_color_rgb=(20.0, 20.0, 20.0),
+        char_height_px=98.0,
+    )
+    sub_word = DetectedTextRegion(
+        poly=[[185.0, 80.0], [415.0, 80.0], [415.0, 143.0], [185.0, 143.0]],
+        bbox=[185.0, 80.0, 415.0, 143.0],
+        text="Modern",
+        ocr_conf=1.0,
+        scale="normal",
+        fg_color_rgb=(20.0, 20.0, 20.0),
+        char_height_px=59.5,
+    )
+    deduped = _deduplicate_regions([full_line, sub_word])
+    assert len(deduped) == 1
+    assert deduped[0].text == "Modern Type Design 2026"
+
+    left_word = DetectedTextRegion(
+        poly=[[167.0, 83.0], [416.0, 83.0], [416.0, 144.0], [167.0, 144.0]],
+        bbox=[167.0, 83.0, 416.0, 144.0],
+        text="Modern",
+        ocr_conf=0.999,
+        scale="normal",
+        fg_color_rgb=(20.0, 20.0, 20.0),
+        char_height_px=59.0,
+    )
+    right_word = DetectedTextRegion(
+        poly=[[425.0, 78.0], [585.0, 78.0], [585.0, 164.0], [425.0, 164.0]],
+        bbox=[425.0, 78.0, 585.0, 164.0],
+        text="Type",
+        ocr_conf=0.999,
+        scale="normal",
+        fg_color_rgb=(20.0, 20.0, 20.0),
+        char_height_px=75.2,
+    )
+    clusters = cluster_regions_by_style([left_word, right_word])
+    assert len(clusters) == 1

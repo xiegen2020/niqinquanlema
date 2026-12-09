@@ -182,6 +182,17 @@ def _looks_like_spoken_prose(transcript_segments: list[dict[str, Any]]) -> bool:
         and (mean_lp is None or mean_lp >= -0.38)
     ):
         return True
+    # Paced poetry / audiobook / narration recitations with line-end pauses
+    # (shorter 5-7 word verse lines, >=90% unique lines, strong punctuation, speech-grade logprob vs singing <= -0.48)
+    if (
+        n_segs >= 6
+        and total_words >= 60
+        and avg_words >= 5.0
+        and unique_ratio >= 0.90
+        and punct_ratio >= 0.70
+        and (mean_lp is None or mean_lp >= -0.44)
+    ):
+        return True
     return False
 
 
@@ -963,7 +974,7 @@ class AudioInspectionDetector(Detector):
                 ),
                 "whisper_fingerprint": whisper_fp,
             },
-            rules_version="audio-rules-2026-12-v20",
+            rules_version="audio-rules-2026-12-v21",
         )
 
     def _get_build_info(self) -> dict[str, Any]:
@@ -1062,6 +1073,8 @@ class AudioInspectionDetector(Detector):
                 asset.metadata.get("derived_from_video") is True
                 or audio_role in {"video_mixed_audio", "music_bgm", "narration_speech"}
                 or (asset.container_path or "").startswith("stream:audio:")
+                # Audio placed on an editing-project timeline will be synced with picture in the exported video.
+                or asset.metadata.get("used_on_video_timeline") is True
             )
 
             meta = _extract_audio_metadata(item.absolute_path, build_info)
@@ -1434,7 +1447,16 @@ class AudioInspectionDetector(Detector):
                     effective_ledger = song_ledger_entry
                     track_ledger_match_basis = "song_candidate_only"
 
-            likely_spoken_prose = (not matched_songs) and _looks_like_spoken_prose(transcript_list)
+            asr_status_str = str(asr_result.get("status") or "")
+            asr_unavailable_or_error = (
+                not transcript_list
+                and asr_status_str not in {"ok", "ok_truncated", "empty_speech", "pre_extracted_from_video"}
+            )
+            likely_spoken_prose: bool | None = (
+                None
+                if (not matched_songs and asr_unavailable_or_error)
+                else ((not matched_songs) and _looks_like_spoken_prose(transcript_list))
+            )
             pure_speech_like = bool(asset.metadata.get("pure_speech_like"))
 
             entry_record = {
@@ -1727,12 +1749,12 @@ class AudioInspectionDetector(Detector):
                         )
                     ),
                     "limitations": [
-                        "默认已排除联网搜索（优先免费离线）；仅检索本地 --lyrics-corpus 与 --rights-ledger 曲库"
+                        "默认已排除联网搜索（优先免费离线）；仅检索本地 --lyrics-corpus 歌词库"
                         if network_lyrics_status == "excluded_by_default"
                         else f"歌词联网检索状态：{network_lyrics_status}",
                         "未识别／曲库未命中，版权状态未知"
                         if (not matched_songs and not acoustid_hit and not domestic_rec_matches)
-                        else "已发现歌曲候选，商业授权仍以两层台账核验为准",
+                        else "已发现歌曲候选，录音与词曲两层的商业授权仍未核验",
                         "音频标签元数据（title/artist/copyright）不等于有效商业或视频同步授权",
                     ],
                 },
@@ -2119,7 +2141,7 @@ class AudioInspectionDetector(Detector):
                         template["license"]["conditions"] = conflict_conds
                         template["license"]["scope_checked"] = bool(all_usage_dims_known and not explicit_denials)
                         template["missing_evidence"] = [
-                            f"{cand_kind_label} {song_label} 的音频元数据/精确台账声明限制非商业或禁止演绎使用，与当前场景冲突",
+                            f"{cand_kind_label} {song_label} 的音频元数据或授权记录声明限制非商业或禁止演绎使用，与当前场景冲突",
                             *explicit_denials,
                         ]
                         template["recommendations"] = [
@@ -2172,7 +2194,7 @@ class AudioInspectionDetector(Detector):
                         template["risk"] = "high"
                         template["license"]["conditions"] = ["commercial_music_license_required"]
                         template["missing_evidence"] = [
-                            f"{source_prefix}命中受商业版权保护候选歌曲 {song_label}{release_note}，但授权台账未查到有效商业授权",
+                            f"{source_prefix}命中受商业版权保护候选歌曲 {song_label}{release_note}，但没有查到有效的商业授权凭证",
                             *all_gaps,
                         ]
                         template["recommendations"] = [
@@ -2189,7 +2211,7 @@ class AudioInspectionDetector(Detector):
                             *all_gaps,
                         ]
                         template["recommendations"] = [
-                            f"候选词曲《{title}》在本地词库标注为公有领域，但当前具体录音版本、编曲与表演者权（邻接权）仍可能受版权保护；请核实该录音制品权授权并写入 --rights-ledger，或替换为已清权录音"
+                            f"候选词曲《{title}》在本地词库标注为公有领域，但当前具体录音版本、编曲与表演者权（邻接权）仍可能受版权保护；请核实该录音制品权授权并留存凭证，或替换为已清权录音"
                         ]
                     else:
                         template["status"] = "candidate_match"
@@ -2200,7 +2222,7 @@ class AudioInspectionDetector(Detector):
                             *all_gaps,
                         ]
                         template["recommendations"] = [
-                            f"核实歌曲 {song_label} 的词曲著作权与录音制品权授权并写入 --rights-ledger，或替换已清权配乐"
+                            f"核实歌曲 {song_label} 的词曲著作权与录音制品权授权并留存凭证，或替换已清权配乐"
                         ]
                     out_list.append(template)
                     continue
@@ -2245,7 +2267,7 @@ class AudioInspectionDetector(Detector):
                     template["license"]["conditions"] = sorted(set(expr_reasons))
                     template["license"]["scope_checked"] = bool(all_usage_dims_known and not extra_invalid)
                     template["missing_evidence"] = [
-                        f"音频元数据/精确台账声明包含{conflict_desc}，与当前使用场景冲突",
+                        f"音频元数据或授权记录声明包含{conflict_desc}，与当前使用场景冲突",
                         *extra_invalid,
                     ]
                     template["recommendations"] = [
@@ -2297,7 +2319,7 @@ class AudioInspectionDetector(Detector):
                     template["license"]["conditions"] = sorted(set(expr_reasons))
                     template["license"]["scope_checked"] = False
                     template["missing_evidence"] = [
-                        "音频元数据/精确台账包含非商业或禁止演绎（NoDerivatives）条款，尚未明确商业/修改/分发场景，无法确认清权",
+                        "音频元数据或授权记录包含非商业或禁止演绎（NoDerivatives）条款，尚未明确商业/修改/分发场景，无法确认清权",
                         *extra_invalid,
                     ]
                     template["recommendations"] = [
@@ -2429,11 +2451,11 @@ class AudioInspectionDetector(Detector):
                         and (evidence.get("likely_spoken_prose") or evidence.get("pure_speech_like"))
                     ):
                         template["recommendations"] = [
-                            "请核查演讲人/受访者口述内容著作权与原始录音授权凭证并写入 --rights-ledger；若确认含背景配乐请另行核验音乐同步授权"
+                            "请核查演讲人/受访者口述内容著作权与原始录音授权凭证；若确认含背景配乐请另行核验音乐同步授权"
                         ]
                     else:
                         template["recommendations"] = [
-                            "在 --rights-ledger 授权台账中补充来源、录音制品权与词曲作品权（视频配乐另需 sync_ok）两层授权凭证，或替换为已清权配乐",
+                            "补充来源、录音制品权与词曲作品权（视频配乐另需 sync_ok）两层授权凭证，或替换为已清权配乐",
                             "如需扩大离线歌词匹配范围，可通过 --lyrics-corpus 指定本地免费 .json/.lrc 歌词库",
                         ]
                 out_list.append(template)

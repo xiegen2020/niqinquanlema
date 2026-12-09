@@ -610,7 +610,8 @@ def test_registry_aliases_rights_taxonomy_and_report_evidence_summary() -> None:
     assert TOPOLOGICAL_ORDER[TOPOLOGICAL_ORDER.index("font_inspect") + 1] == "screen_font_inspect"
     assert GROUP_ALIASES["fonts"] == ("font_inspect", "screen_font_inspect")
     assert GROUP_ALIASES["screen_font"] == ("screen_font_inspect",)
-    assert GROUP_ALIASES["images"] == ("image_inspect", "screen_font_inspect")
+    assert GROUP_ALIASES["images"] == ("photoshop_inspect", "image_inspect", "screen_font_inspect")
+    assert GROUP_ALIASES["photoshop"] == GROUP_ALIASES["images"]
     assert "screen_font_inspect" in GROUP_ALIASES["video"]
     assert CANONICAL_NAMES["screen_font"] == "screen_font_inspect"
     assert CANONICAL_NAMES["screen_font_inspect"] == "screen_font_inspect"

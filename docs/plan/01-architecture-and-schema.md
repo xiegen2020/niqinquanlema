@@ -47,7 +47,7 @@
 ```json
 {
   "asset_id": "sha256:...",
-  "kind": "image|font|audio|video|text|code|subtitle|unknown",
+  "kind": "image|font|audio|video|text|code|subtitle|editing_project|unknown",
   "path": "relative/path.png",
   "container_path": null,
   "mime": "image/png",

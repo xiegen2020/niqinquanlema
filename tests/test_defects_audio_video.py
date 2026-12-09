@@ -256,7 +256,7 @@ def _run_mocked_video_pipeline(
 
 
 def test_video_pipeline_tightens_side_bgm_threshold_to_minus_42db(tmp_path: Path) -> None:
-    assert VideoPipelineDetector().rules_version == "video-pipeline-2026-12-v13"
+    assert VideoPipelineDetector().rules_version == "video-pipeline-2026-12-v14"
 
     # 1. Wikimania interview case: stereo Opus quantization noise Side max=-50.4 dB -> MUST NOT emit music_bgm
     _, derived_interview, iso_interview = _run_mocked_video_pipeline(
@@ -535,7 +535,7 @@ def test_search_providers_routes_spoken_prose_and_pure_speech_to_article_plagiar
 
 
 def test_audio_inspect_public_domain_two_layer_recommendation_and_rules_version(tmp_path: Path) -> None:
-    assert AudioInspectionDetector().rules_version == "audio-rules-2026-12-v20"
+    assert AudioInspectionDetector().rules_version == "audio-rules-2026-12-v21"
 
     wav_path = _write_test_wav(tmp_path / "vocal_en_star_spangled_banner.wav")
     item = _make_audio_item(wav_path)
@@ -584,7 +584,7 @@ def test_audio_inspect_public_domain_two_layer_recommendation_and_rules_version(
     assert match_f["risk"] == "high"
     assert match_f["recommendations"][0] == (
         "候选词曲《The Star-Spangled Banner》在本地词库标注为公有领域，但当前具体录音版本、编曲与表演者权（邻接权）仍可能受版权保护；"
-        "请核实该录音制品权授权并写入 --rights-ledger，或替换为已清权录音"
+        "请核实该录音制品权授权并留存凭证，或替换为已清权录音"
     )
 
     # With SHA-256 verified ledger clearing both recording & composition rights -> verified_license / low

@@ -70,6 +70,17 @@ _RESTRICTIVE_SOURCE_AVAILABLE_EXCEPTIONS = frozenset({
 })
 CC_SHARE_ALIKE_RE = re.compile(r"cc-by(?:-nc)?-sa(?:-\d+\.\d+)?", re.IGNORECASE)
 CC_NO_DERIVATIVES_RE = re.compile(r"cc-by(?:-nc)?-nd(?:-\d+\.\d+)?", re.IGNORECASE)
+_VERSIONLESS_CC_RE = re.compile(
+    r"(?<![A-Za-z0-9-])(?:CC-BY(?:-NC)?(?:-SA|-ND)?|CC0)(?![A-Za-z0-9-])",
+    re.IGNORECASE,
+)
+
+
+def is_versionless_cc_expression(expression: str | None) -> bool:
+    """Return True when an expression declares a Creative Commons license without an explicit version (e.g. CC-BY, CC-BY-SA)."""
+    if not expression or not isinstance(expression, str):
+        return False
+    return bool(_VERSIONLESS_CC_RE.search(expression.strip()))
 
 NON_COMMERCIAL_PATTERN = re.compile(
     r"(cc-by-nc|by-nc|non-?commercial|personal[-_\s]+use[-_\s]+only|academic[-_\s]+only)",
@@ -1016,6 +1027,15 @@ def normalize_license_fields(template: dict[str, Any], usage: UsageContext, sour
     for item in recs:
         if item not in existing_recs:
             existing_recs.append(item)
+
+    if is_versionless_cc_expression(expression):
+        evidence["license_version_unspecified"] = True
+        ver_msg = "文件内许可声明未标明具体版本号（如 CC-BY / CC-BY-SA），需回源确认具体协议版本（如 3.0 / 4.0）"
+        ver_rec = "回溯原始发布页确认该 CC 协议的具体版本号及署名/共享要求，请勿默认假定为 4.0"
+        if ver_msg not in existing_missing:
+            existing_missing.append(ver_msg)
+        if ver_rec not in existing_recs:
+            existing_recs.append(ver_rec)
 
     updated["status"] = status
     updated["risk"] = risk

@@ -10,6 +10,7 @@ import http.client
 import importlib
 from importlib import metadata as importlib_metadata
 import importlib.resources
+import io
 import json
 import ntpath
 import os
@@ -477,8 +478,228 @@ def _extract_fonttools_name_records(font: Any) -> tuple[dict[str, str], dict[str
     return summary, records_by_id
 
 
+_PDF_SUBSET_PREFIX_RE = re.compile(r"^[A-Z]{6}\+")
+_TYPE1_FONTNAME_RE = re.compile(rb"/FontName\s+/([^\s/\[\]()<>]+)")
+_TYPE1_LITERAL_FIELD_RE = re.compile(
+    rb"/(FullName|FamilyName|Notice|Copyright|Weight|version)\s*\(([^()\\]*(?:\\.[^()\\]*)*)\)",
+)
+
+
+def _unescape_ps_literal(raw: bytes) -> str:
+    cleaned = re.sub(rb"\\([()\\])", rb"\1", raw)
+    return cleaned.decode("latin-1", errors="replace").strip()
+
+
+def _parse_eot_metadata(data: bytes) -> dict[str, Any] | None:
+    """Parse Microsoft EOT (.eot/.fntdata) UTF-16LE header fields and optional embedded SFNT payload."""
+    if len(data) < 82 or data[34:36] != b"LP":
+        return None
+    _eot_size, font_data_size, _version, flags = struct.unpack("<IIII", data[:16])
+    if font_data_size == 0 or font_data_size > len(data) - 82:
+        return None
+    pos = 82
+    names: list[str] = []
+    for _ in range(4):
+        if pos + 2 > len(data):
+            break
+        byte_len = struct.unpack("<H", data[pos : pos + 2])[0]
+        pos += 2
+        if pos + byte_len > len(data):
+            break
+        names.append(data[pos : pos + byte_len].decode("utf-16-le", errors="replace").rstrip("\x00").strip())
+        pos += byte_len + 2
+    summary: dict[str, str] = {}
+    if len(names) > 0 and names[0]:
+        summary["family"] = names[0][:1000]
+    if len(names) > 1 and names[1]:
+        summary["subfamily"] = names[1][:1000]
+    if len(names) > 2 and names[2]:
+        summary["version"] = names[2][:1000]
+    if len(names) > 3 and names[3]:
+        summary["full_name"] = names[3][:1000]
+
+    # If the embedded EOT payload is uncompressed SFNT, enrich summary from its SFNT name table
+    payload = data[-font_data_size:]
+    if flags & 0x10000000:
+        payload = bytes(b ^ 0x50 for b in payload)
+    if len(payload) >= 12 and payload[:4] in {b"\x00\x01\x00\x00", b"OTTO", b"true"}:
+        parsed_sfnt = _parse_single_sfnt_offset(payload, 0)
+        if not isinstance(parsed_sfnt, str):
+            sfnt_summary, sfnt_records = parsed_sfnt
+            merged = {**summary, **sfnt_summary}
+            return {
+                "tool": "stdlib-eot-sfnt-parser",
+                "version": __version__,
+                "failed": False,
+                "failure_reason": None,
+                "summary": merged,
+                "raw_records": sfnt_records,
+                "font_format": "eot",
+                "subset_embedded": bool(flags & 0x01),
+            }
+
+    if not summary:
+        return None
+    return {
+        "tool": "stdlib-eot-parser",
+        "version": __version__,
+        "failed": False,
+        "failure_reason": None,
+        "summary": summary,
+        "raw_records": {},
+        "font_format": "eot",
+        "subset_embedded": bool(flags & 0x05),
+    }
+
+
+def _parse_type1_metadata(data: bytes) -> dict[str, Any] | None:
+    """Parse PostScript Type 1 (PFA/PFB) ASCII FontInfo & FontName headers."""
+    head = data[:32768]
+    if not (
+        head.startswith((b"%!PS-AdobeFont", b"%!FontType1", b"\x80\x01"))
+        or b"%!PS-AdobeFont" in head[:512]
+        or b"%!FontType1" in head[:512]
+    ):
+        return None
+    eexec_pos = head.find(b"eexec")
+    ascii_part = head[:eexec_pos] if eexec_pos > 0 else head
+    summary: dict[str, str] = {}
+    subset_embedded = False
+
+    m_fn = _TYPE1_FONTNAME_RE.search(ascii_part)
+    if m_fn:
+        raw_ps = m_fn.group(1).decode("latin-1", errors="replace").strip()
+        if raw_ps:
+            if _PDF_SUBSET_PREFIX_RE.match(raw_ps):
+                subset_embedded = True
+                raw_ps = _PDF_SUBSET_PREFIX_RE.sub("", raw_ps)
+            summary["postscript_name"] = raw_ps[:1000]
+
+    field_map = {
+        "FullName": "full_name",
+        "FamilyName": "family",
+        "Notice": "copyright",
+        "Copyright": "copyright",
+        "Weight": "subfamily",
+        "version": "version",
+    }
+    for m in _TYPE1_LITERAL_FIELD_RE.finditer(ascii_part):
+        key = m.group(1).decode("ascii", errors="ignore")
+        val = _unescape_ps_literal(m.group(2))
+        if not val:
+            continue
+        dst_key = field_map.get(key)
+        if dst_key and (dst_key not in summary or key == "Copyright"):
+            summary[dst_key] = val[:1000]
+
+    if "full_name" not in summary and "postscript_name" in summary:
+        summary["full_name"] = summary["postscript_name"]
+    if "family" not in summary and "postscript_name" in summary:
+        summary["family"] = summary["postscript_name"].split("-", 1)[0]
+    if not summary:
+        return None
+    return {
+        "tool": "stdlib-type1-parser",
+        "version": __version__,
+        "failed": False,
+        "failure_reason": None,
+        "summary": summary,
+        "raw_records": {},
+        "font_format": "type1",
+        "subset_embedded": subset_embedded,
+    }
+
+
+def _parse_cff_name_index_stdlib(data: bytes) -> str | None:
+    """Extract first font name from a CFF v1 Name INDEX without external dependencies."""
+    if len(data) < 8 or data[0] != 1 or data[1] != 0:
+        return None
+    hdr_size = data[2]
+    if hdr_size < 4 or hdr_size + 3 > len(data):
+        return None
+    count = struct.unpack(">H", data[hdr_size : hdr_size + 2])[0]
+    if count == 0:
+        return None
+    off_size = data[hdr_size + 2]
+    if off_size not in (1, 2, 3, 4):
+        return None
+    offsets_start = hdr_size + 3
+    offsets_end = offsets_start + (count + 1) * off_size
+    if offsets_end > len(data):
+        return None
+    off0 = int.from_bytes(data[offsets_start : offsets_start + off_size], "big")
+    off1 = int.from_bytes(data[offsets_start + off_size : offsets_start + 2 * off_size], "big")
+    data_base = offsets_end - 1
+    if off0 < 1 or off1 <= off0 or data_base + off1 > len(data):
+        return None
+    return data[data_base + off0 : data_base + off1].decode("latin-1", errors="replace").strip() or None
+
+
+def _parse_cff_metadata(data: bytes) -> dict[str, Any] | None:
+    """Parse raw CFF (PDF /FontFile3 Type1C / CIDFontType0C) font metadata via fontTools.cffLib or stdlib."""
+    if len(data) < 8 or data[0] not in (1, 2) or data[1] != 0 or data[2] < 4 or not (1 <= data[3] <= 4):
+        return None
+    summary: dict[str, str] = {}
+    subset_embedded = False
+    tool = "stdlib-cff-parser"
+    version = __version__
+
+    try:
+        cff_lib = importlib.import_module("fontTools.cffLib")
+        ft_ver = importlib_metadata.version("fonttools")
+        cff = cff_lib.CFFFontSet()
+        cff.decompile(io.BytesIO(data), otFont=None)
+        if cff.fontNames:
+            raw_ps = str(cff.fontNames[0]).strip()
+            if _PDF_SUBSET_PREFIX_RE.match(raw_ps):
+                subset_embedded = True
+                raw_ps = _PDF_SUBSET_PREFIX_RE.sub("", raw_ps)
+            if raw_ps:
+                summary["postscript_name"] = raw_ps[:1000]
+            top_dict = cff[cff.fontNames[0]]
+            raw_dict = getattr(top_dict, "rawDict", {}) or {}
+            for src_k, dst_k in (
+                ("FullName", "full_name"),
+                ("FamilyName", "family"),
+                ("Copyright", "copyright"),
+                ("Notice", "copyright"),
+                ("version", "version"),
+                ("Weight", "subfamily"),
+            ):
+                val = raw_dict.get(src_k)
+                if isinstance(val, str) and val.strip() and (dst_k not in summary or src_k == "Copyright"):
+                    summary[dst_k] = val.strip()[:1000]
+            tool = "fonttools-cff"
+            version = ft_ver
+    except Exception:
+        raw_ps = _parse_cff_name_index_stdlib(data)
+        if raw_ps:
+            if _PDF_SUBSET_PREFIX_RE.match(raw_ps):
+                subset_embedded = True
+                raw_ps = _PDF_SUBSET_PREFIX_RE.sub("", raw_ps)
+            if raw_ps:
+                summary["postscript_name"] = raw_ps[:1000]
+
+    if "full_name" not in summary and "postscript_name" in summary:
+        summary["full_name"] = summary["postscript_name"]
+    if "family" not in summary and "postscript_name" in summary:
+        summary["family"] = summary["postscript_name"].split("-", 1)[0]
+    if not summary:
+        return None
+    return {
+        "tool": tool,
+        "version": version,
+        "failed": False,
+        "failure_reason": None,
+        "summary": summary,
+        "raw_records": {},
+        "font_format": "cff",
+        "subset_embedded": subset_embedded,
+    }
+
+
 def read_font_name_summary(path: Path) -> dict[str, Any]:
-    """Bounded SFNT metadata parser preferring fontTools (lazy) with pure-stdlib fallback (supports TTF/OTF/WOFF/WOFF2/TTC/OTC)."""
+    """Bounded SFNT/EOT/Type1/CFF metadata parser preferring fontTools (lazy) with pure-stdlib fallback."""
     font_path = Path(path)
     try:
         file_size = font_path.stat().st_size
@@ -492,13 +713,34 @@ def read_font_name_summary(path: Path) -> dict[str, Any]:
             f"font file exceeded {MAX_FONT_BYTES} byte safety bound ({file_size} bytes)",
         )
 
-    is_ttc = font_path.suffix.lower() in {".ttc", ".otc"}
-    if not is_ttc:
+    head_bytes = b""
+    try:
+        with font_path.open("rb") as fh:
+            head_bytes = fh.read(64)
+    except OSError as exc:
+        return _failed_meta("none", __version__, f"font read failed: {exc}")
+
+    suffix = font_path.suffix.lower()
+    is_sfnt_or_woff = head_bytes[:4] in {b"\x00\x01\x00\x00", b"OTTO", b"true", b"ttcf", b"wOFF", b"wOF2"}
+    if not is_sfnt_or_woff:
         try:
-            with font_path.open("rb") as fh:
-                is_ttc = fh.read(4) == b"ttcf"
-        except OSError:
-            is_ttc = False
+            full_bytes = font_path.read_bytes()
+        except OSError as exc:
+            return _failed_meta("none", __version__, f"font read failed: {exc}")
+        if (len(full_bytes) >= 82 and full_bytes[34:36] == b"LP") or suffix in {".eot", ".fntdata"}:
+            eot_parsed = _parse_eot_metadata(full_bytes)
+            if eot_parsed is not None:
+                return eot_parsed
+        if suffix in {".pfa", ".pfb"} or head_bytes.startswith((b"%!PS-AdobeFont", b"%!FontType1", b"\x80\x01")):
+            t1_parsed = _parse_type1_metadata(full_bytes)
+            if t1_parsed is not None:
+                return t1_parsed
+        if suffix == ".cff" or (len(head_bytes) >= 8 and head_bytes[0] in (1, 2) and head_bytes[1] == 0 and head_bytes[2] >= 4 and 1 <= head_bytes[3] <= 4):
+            cff_parsed = _parse_cff_metadata(full_bytes)
+            if cff_parsed is not None:
+                return cff_parsed
+
+    is_ttc = suffix in {".ttc", ".otc"} or head_bytes[:4] == b"ttcf"
 
     try:
         ttlib = importlib.import_module("fontTools.ttLib")
@@ -561,15 +803,18 @@ def read_font_name_summary(path: Path) -> dict[str, Any]:
         return _failed_meta("fonttools", "installed", str(exc))
 
 
-def _read_cmap_codepoints(path: Path) -> frozenset[int]:
+def _read_cmap_codepoints(path: Path, *, max_bytes: int = MAX_FONT_BYTES) -> frozenset[int]:
     font_path = Path(path)
     try:
         if is_symlink_or_reparse(font_path) or not font_path.is_file():
             return frozenset()
-        if font_path.stat().st_size > MAX_FONT_BYTES:
+        if font_path.stat().st_size > max_bytes:
             return frozenset()
         ttlib = importlib.import_module("fontTools.ttLib")
-        with ttlib.TTFont(str(font_path), lazy=True) as font:
+        tt_kwargs: dict[str, Any] = {"lazy": True}
+        if font_path.suffix.lower() in {".ttc", ".otc"}:
+            tt_kwargs["fontNumber"] = 0
+        with ttlib.TTFont(str(font_path), **tt_kwargs) as font:
             cmap = font.getBestCmap()
             if not cmap:
                 return frozenset()

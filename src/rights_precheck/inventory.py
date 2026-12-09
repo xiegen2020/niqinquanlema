@@ -6,7 +6,7 @@ import mimetypes
 import os
 from pathlib import Path
 import stat
-from typing import Any
+from typing import Any, Iterable
 
 from .models import Asset, ErrorRecord, make_asset_id
 
@@ -33,6 +33,7 @@ IMAGE_EXTENSIONS = {
     ".avif", ".bmp", ".gif", ".heic", ".heif", ".ico", ".jpeg", ".jpg",
     ".png", ".svg", ".tif", ".tiff", ".webp",
 }
+PHOTOSHOP_EXTENSIONS = frozenset({".psd", ".psb"})
 AUDIO_EXTENSIONS = {
     ".aac", ".aif", ".aiff", ".flac", ".m4a", ".mp3", ".ogg", ".opus",
     ".wav", ".wma",
@@ -41,6 +42,13 @@ VIDEO_EXTENSIONS = {
     ".avi", ".flv", ".m4v", ".mkv", ".mov", ".mp4", ".mpeg", ".mpg",
     ".webm", ".wmv",
 }
+# Non-linear editing project files. Only some are parsed (see detectors/editing_project_inspect.py);
+# the rest are recognised so they surface as an explicit not_detectable instead of an ignored unknown.
+EDITING_PROJECT_EXTENSIONS = {
+    ".aegraphic", ".aep", ".aepx", ".drt", ".drp", ".fcpxml", ".kdenlive", ".mlt", ".mogrt", ".prproj",
+    ".veg",
+}
+EDITING_PROJECT_FILENAMES = {"draft_content.json", "draft_info.json"}
 LICENSE_FILENAMES = {
     "authors", "bsdl", "copying", "copying.lesser", "copying.md", "copying.txt",
     "license", "license.md", "license.rst", "license.txt",
@@ -49,24 +57,37 @@ LICENSE_FILENAMES = {
 }
 SPECIAL_CODE_FILENAMES = {
     "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts",
+    "gradle.lockfile", "verification-metadata.xml",
     "cmakelists.txt", "dockerfile", "gemfile", "justfile", "makefile",
     "procfile", "go.mod", "go.sum", "go.work", "cargo.toml", "cargo.lock",
-    "podfile", "podfile.lock", "pipfile", "pipfile.lock", "composer.json",
+    "podfile", "podfile.lock", "package.resolved", "packages.lock.json",
+    "pipfile", "pipfile.lock", "composer.json",
     "composer.lock", "pom.xml", "pubspec.yaml", "oh-package.json5",
 }
 FALLBACK_MIME_BY_EXTENSION = {
     ".adoc": "text/asciidoc",
+    ".aegraphic": "application/zip",
     ".asciidoc": "text/asciidoc",
     ".avif": "image/avif",
+    ".cff": "font/cff",
+    ".eot": "application/vnd.ms-fontobject",
+    ".fcpxml": "application/xml",
     ".flac": "audio/flac",
     ".htm": "text/html",
     ".html": "text/html",
     ".license": "text/plain",
     ".m4a": "audio/mp4",
     ".md": "text/markdown",
+    ".kdenlive": "application/xml",
+    ".mogrt": "application/zip",
     ".mkv": "video/x-matroska",
+    ".mlt": "application/xml",
     ".otc": "font/collection",
     ".opus": "audio/opus",
+    ".pfa": "font/type1",
+    ".pfb": "font/type1",
+    ".psb": "image/vnd.adobe.photoshop",
+    ".psd": "image/vnd.adobe.photoshop",
     ".rst": "text/x-rst",
     ".toml": "application/toml",
     ".ttc": "font/collection",
@@ -99,6 +120,7 @@ class InventoryResult:
 
 _NON_LICENSE_BINARY_EXTENSIONS = (
     IMAGE_EXTENSIONS
+    | PHOTOSHOP_EXTENSIONS
     | AUDIO_EXTENSIONS
     | VIDEO_EXTENSIONS
     | FONT_EXTENSIONS
@@ -168,8 +190,12 @@ def kind_for(path: Path, mime: str) -> str:
         return "document"
     if extension in TEXT_EXTENSIONS or (extension == ".asc" and _is_asciidoc_asc_file(path)):
         return "text"
+    if extension in EDITING_PROJECT_EXTENSIONS or lower_name in EDITING_PROJECT_FILENAMES:
+        return "editing_project"
     if extension in CODE_EXTENSIONS:
         return "code"
+    if extension in PHOTOSHOP_EXTENSIONS:
+        return "photoshop"
     if extension in IMAGE_EXTENSIONS:
         return "image"
     if extension in AUDIO_EXTENSIONS:
@@ -262,34 +288,68 @@ def _read_item(path: Path, relative: str, *, source_url: str | None = None) -> I
     return InventoryItem(asset=asset, absolute_path=path)
 
 
+def _normalize_include_path(raw: str) -> str:
+    """Normalize a relative POSIX path while preserving leading dots on dotfiles."""
+    normalized = raw.replace("\\", "/")
+    while normalized.startswith("./"):
+        normalized = normalized[2:]
+    return normalized
+
+
 def resolve_git_changed_paths(repo_root: Path, git_ref: str | None = None) -> set[str]:
     """Return POSIX paths relative to repo_root changed vs git_ref (or working tree changes if git_ref is None)."""
     import subprocess
 
     root = repo_root.resolve()
-    changed: set[str] = set()
-    cmds: list[list[str]] = []
-    if git_ref:
-        cmds.append(["git", "-C", str(root), "diff", "--name-only", "--diff-filter=ACMR", git_ref])
-    else:
-        cmds.append(["git", "-C", str(root), "diff", "--name-only", "--diff-filter=ACMR", "HEAD"])
-    cmds.append(["git", "-C", str(root), "diff", "--cached", "--name-only", "--diff-filter=ACMR"])
-    cmds.append(["git", "-C", str(root), "ls-files", "--others", "--exclude-standard"])
+    probe = subprocess.run(
+        ["git", "-C", str(root), "rev-parse", "--is-inside-work-tree"],
+        capture_output=True,
+    )
+    if probe.returncode != 0 or probe.stdout.strip() != b"true":
+        err = (probe.stderr or probe.stdout).decode("utf-8", errors="replace").strip()[:200]
+        raise ValueError(f"git incremental scan failed in {root}: {err or 'not a git repository'}")
 
-    any_ok = False
-    last_err = ""
-    for cmd in cmds:
-        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
-        if proc.returncode == 0:
-            any_ok = True
-            for line in proc.stdout.splitlines():
-                cleaned = line.strip().strip('"').replace("\\", "/")
-                if cleaned:
-                    changed.add(cleaned)
-        else:
-            last_err = (proc.stderr or proc.stdout).strip()[:200]
-    if not any_ok:
-        raise ValueError(f"git incremental scan failed in {root}: {last_err or 'not a git repository'}")
+    cmds: list[tuple[list[str], str]] = []
+    if git_ref:
+        ref = git_ref.strip()
+        if not ref or ref.startswith("-"):
+            raise ValueError(f"invalid git ref '{git_ref}' in {root}")
+        cmds.append((
+            ["git", "-C", str(root), "-c", "core.quotepath=false", "diff", "-z", "--name-only", "--diff-filter=ACMR", "--relative", ref, "--"],
+            f"invalid git ref '{ref}'",
+        ))
+    else:
+        head_probe = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "--verify", "--quiet", "HEAD"],
+            capture_output=True,
+        )
+        if head_probe.returncode == 0:
+            cmds.append((
+                ["git", "-C", str(root), "-c", "core.quotepath=false", "diff", "-z", "--name-only", "--diff-filter=ACMR", "--relative", "HEAD", "--"],
+                "git diff HEAD failed",
+            ))
+    cmds.append((
+        ["git", "-C", str(root), "-c", "core.quotepath=false", "diff", "-z", "--cached", "--name-only", "--diff-filter=ACMR", "--relative", "--"],
+        "git diff --cached failed",
+    ))
+    cmds.append((
+        ["git", "-C", str(root), "-c", "core.quotepath=false", "ls-files", "-z", "--others", "--exclude-standard"],
+        "git ls-files failed",
+    ))
+
+    changed: set[str] = set()
+    for cmd, err_label in cmds:
+        proc = subprocess.run(cmd, capture_output=True)
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout).decode("utf-8", errors="replace").strip()[:200]
+            raise ValueError(f"git incremental scan failed in {root}: {err_label}: {detail or f'exit {proc.returncode}'}")
+        for raw_entry in proc.stdout.split(b"\x00"):
+            if not raw_entry:
+                continue
+            decoded = raw_entry.decode("utf-8", errors="replace")
+            cleaned = _normalize_include_path(decoded)
+            if cleaned:
+                changed.add(cleaned)
     return changed
 
 
@@ -298,13 +358,19 @@ def scan_inventory(
     output_root: Path,
     *,
     excluded_dirs: frozenset[str] = DEFAULT_EXCLUDED_DIRS,
+    excluded_paths: Iterable[Path] = (),
     source_url: str | None = None,
     include_paths: set[str] | None = None,
 ) -> InventoryResult:
     result = InventoryResult()
-    output_root = output_root.resolve()
+    excluded_roots: list[Path] = [output_root.resolve()]
+    for extra_path in excluded_paths:
+        try:
+            excluded_roots.append(Path(extra_path).resolve())
+        except OSError:
+            excluded_roots.append(Path(extra_path).absolute())
     normalized_include = (
-        {p.strip().replace("\\", "/").lstrip("./") for p in include_paths}
+        {_normalize_include_path(p) for p in include_paths if p}
         if include_paths is not None
         else None
     )
@@ -352,7 +418,7 @@ def scan_inventory(
             if not _is_within(resolved_cand, resolved_input_root):
                 result.warnings.append(_warning("outside_root_skipped", "Directory resolved outside scan root", candidate))
                 continue
-            if _is_within(resolved_cand, output_root):
+            if any(_is_within(resolved_cand, ex_root) for ex_root in excluded_roots):
                 continue
             kept_directories.append(name)
         directory_names[:] = kept_directories
@@ -370,7 +436,7 @@ def scan_inventory(
             if not _is_within(resolved_cand, resolved_input_root):
                 result.warnings.append(_warning("outside_root_skipped", "File resolved outside scan root", candidate))
                 continue
-            if _is_within(resolved_cand, output_root):
+            if any(_is_within(resolved_cand, ex_root) for ex_root in excluded_roots):
                 continue
             relative = candidate.relative_to(input_path).as_posix()
             is_context_only = False

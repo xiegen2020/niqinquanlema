@@ -10,13 +10,14 @@ import re
 import struct
 from typing import TYPE_CHECKING, Any
 import uuid
+import wave
 
 from .. import __version__
 from ..inventory import sha256_file
 from ..models import ComponentRecord, make_asset_id
 from .audio_inspect import transcribe_audio_offline, whisper_capability_fingerprint
 from .base import AvailabilityResult, Detector, RunContext, WorkspaceDetectorResult
-from .cli_tool import ToolExecutionError, ToolMissingError, find_executable, run_cli
+from .cli_tool import ToolMissingError, find_executable, run_cli
 from .ffmpeg_utils import ffmpeg_component_record, ffprobe_media, inspect_ffmpeg_build
 
 if TYPE_CHECKING:
@@ -407,6 +408,15 @@ _VOLUME_MEAN_RE = re.compile(r"mean_volume:\s*(-?[0-9]+(?:\.[0-9]+)?)\s*dB", re.
 _VOLUME_MAX_RE = re.compile(r"max_volume:\s*(-?[0-9]+(?:\.[0-9]+)?)\s*dB", re.IGNORECASE)
 
 
+def _wav_has_zero_samples(audio_path: Path) -> bool:
+    """Return True when an extracted WAV file contains 0 audio sample frames (empty container audio track)."""
+    try:
+        with wave.open(str(audio_path), "rb") as wf:
+            return wf.getnframes() <= 0
+    except Exception:
+        return False
+
+
 def _probe_audio_volume_db(ffmpeg_bin: str, audio_path: Path) -> tuple[float | None, float | None]:
     """Measure mean/max volume (dB) via FFmpeg volumedetect (strictly file,pipe)."""
     res = run_cli(
@@ -608,7 +618,7 @@ class VideoPipelineDetector(Detector):
                 "demucs_fingerprint": _demucs_capability_fingerprint(self.enable_stem_separation),
                 "max_video_audio_streams": MAX_VIDEO_AUDIO_STREAMS,
             },
-            rules_version="video-pipeline-2026-12-v13",
+            rules_version="video-pipeline-2026-12-v14",
         )
 
     def _get_build_info(self) -> dict[str, Any]:
@@ -908,7 +918,37 @@ class VideoPipelineDetector(Detector):
                 side_bgm_skipped_low_energy = False
                 pure_speech_like = False
                 orig_mean_db, orig_max_db = _probe_audio_volume_db(ffmpeg_bin, audio_out)
-                is_silent_audio = orig_max_db is not None and orig_max_db <= SILENT_AUDIO_MAX_DB
+                is_empty_audio = _wav_has_zero_samples(audio_out) or (orig_max_db is None and orig_mean_db is None)
+                is_silent_audio = (not is_empty_audio) and orig_max_db is not None and orig_max_db <= SILENT_AUDIO_MAX_DB
+
+                if is_empty_audio:
+                    separation_method = "empty_audio_track"
+                    isolation_notes.append(
+                        f"[stream:{a_idx}] 音轨无有效解码采样（0 samples / 空音轨），跳过派生音频与商业音乐清权派发"
+                    )
+                    audio_isolations.append({
+                        "stream_index": a_idx,
+                        "stream_language": a_lang,
+                        "stream_title": a_title,
+                        "original_channels": orig_channels,
+                        "separation_method": separation_method,
+                        "audio_empty": True,
+                        "audio_silent": True,
+                        "silent_skipped": True,
+                        "side_bgm_skipped_low_energy": False,
+                        "orig_mean_db": None,
+                        "orig_max_db": None,
+                        "mid_mean_db": None,
+                        "side_mean_db": None,
+                        "side_max_db": None,
+                        "narration_asr_status": "empty_audio",
+                        "narration_asr_truncated": False,
+                        "narration_asr_covered_end_ms": None,
+                        "narration_transcript_dispatched": False,
+                        "notes": isolation_notes,
+                        "original_mixed_path": str(audio_out),
+                    })
+                    continue
 
                 if is_silent_audio:
                     separation_method = "silent_audio_track"
@@ -922,9 +962,13 @@ class VideoPipelineDetector(Detector):
                     narration_transcript_dispatched = False
                     audio_isolations.append({
                         "stream_index": a_idx,
+                        "stream_language": a_lang,
+                        "stream_title": a_title,
                         "original_channels": orig_channels,
                         "separation_method": separation_method,
+                        "audio_empty": False,
                         "audio_silent": True,
+                        "silent_skipped": True,
                         "side_bgm_skipped_low_energy": False,
                         "orig_mean_db": orig_mean_db,
                         "orig_max_db": orig_max_db,
@@ -1242,7 +1286,12 @@ class VideoPipelineDetector(Detector):
                     "stream_title": a_title,
                     "original_channels": orig_channels,
                     "separation_method": separation_method,
+                    "audio_empty": False,
+                    "audio_silent": False,
+                    "silent_skipped": False,
                     "side_bgm_skipped_low_energy": side_bgm_skipped_low_energy,
+                    "orig_mean_db": orig_mean_db,
+                    "orig_max_db": orig_max_db,
                     "mid_mean_db": mid_mean_db,
                     "side_mean_db": side_mean_db,
                     "side_max_db": side_max_db,
@@ -1695,6 +1744,9 @@ class VideoPipelineDetector(Detector):
                     "calibrated_confidence": None,
                     "duration_ms": duration_ms,
                     "vfr_suspected": vfr_suspected,
+                    "container_audio_stream_count": len(audio_streams),
+                    "empty_audio_stream_count": sum(1 for iso in audio_isolations if iso.get("audio_empty")),
+                    "silent_skipped_audio_stream_count": sum(1 for iso in audio_isolations if iso.get("silent_skipped")),
                     "derived_audio_count": len(extracted_audio_refs),
                     "derived_subtitle_count": len(extracted_subtitle_refs),
                     "derived_frame_count": len(extracted_frame_refs),

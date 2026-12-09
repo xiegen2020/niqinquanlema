@@ -39,6 +39,12 @@ NETWORK_CAPABILITY_MATRIX: dict[str, Any] = {
             "summary": "图片 EXIF/XMP 元数据、离线 C2PA、ImageHash 近重复、YuNet 本地人脸存在提醒与台账核验",
         },
         {
+            "capability": "photoshop_project_inspection",
+            "cost": "free",
+            "network_required": False,
+            "summary": "PSD/PSB 格式与画布识别，使用可选 psd-tools 读取文字图层字体、智能对象清单和合成预览",
+        },
+        {
             "capability": "font_metadata_foundry_dict_whitelist",
             "cost": "free",
             "network_required": False,
@@ -49,6 +55,12 @@ NETWORK_CAPABILITY_MATRIX: dict[str, Any] = {
             "cost": "free",
             "network_required": False,
             "summary": "视频流拆包、字幕导出、FFmpeg 免费降噪与解说人声/歌曲 BGM 声道频段隔离、场景+周期原分辨率抽帧与本地 RapidOCR",
+        },
+        {
+            "capability": "editing_project_reference_unpack",
+            "cost": "free",
+            "network_required": False,
+            "summary": "剪辑工程离线拆包（Premiere .prproj、剪映/CapCut 明文草稿、FCPXML、MLT）：引用素材回流下游检测器，并盘点缺失/未读取媒体、素材库资源与字体引用；不解密加密草稿",
         },
     ],
     "excluded_network_search": [
@@ -336,6 +348,71 @@ def infer_rights_implicated(
                     "背景音乐/歌曲词曲同步权与录音母带权",
                     "解说词与字幕文字著作权",
                     "画面美术/摄影/字体著作权及人物肖像权",
+                ],
+                legal_or_license_basis="《中华人民共和国著作权法》第10条、第17条及《民法典》第1018-1019条",
+            )
+        )
+        return rights
+
+    if detector == "photoshop_inspect":
+        if method == "photoshop_font_reference":
+            return [_right_entry(
+                right_category="美术作品著作权与字体许可合同义务",
+                right_holder_role="字库厂商或字体权利人",
+                specific_rights=["设计稿字形使用许可", "发布成图时的字体授权范围"],
+                legal_or_license_basis="对应字体的许可条款及授权凭证",
+            )]
+        if method != "photoshop_smart_object_reference":
+            return []
+
+    # 8. Editing projects (unexported timelines): the rights are those of what the project pulls into the video
+    if detector == "editing_project_inspect":
+        if method == "editing_project_font_reference":
+            rights.append(
+                _right_entry(
+                    right_category="美术作品著作权与字体许可合同义务",
+                    right_holder_role="商业字库厂商（如方正/汉仪/华康/蒙纳/微软/苹果）或开放/免费商用字体版权方",
+                    specific_rights=["商业宣传/视频字幕/品牌标识美术字形使用权", "字库在剪辑软件中的使用许可核验义务"],
+                    legal_or_license_basis="《中华人民共和国著作权法》第10条（具有独创性的商业美术字形）及对应字体许可条款；工程内的字体引用不替代字库文件与授权凭证核验",
+                )
+            )
+            return rights
+        if method == "editing_project_timeline_audio":
+            rights.append(
+                _right_entry(
+                    right_category="音乐作品著作权（词曲）及音画同步权",
+                    right_holder_role="作词人、作曲人 / 音乐版权代理商或集体管理组织（如音著协）",
+                    specific_rights=["复制权", "信息网络传播权", "摄制权 / 音画同步权（Sync License）"],
+                    legal_or_license_basis="《中华人民共和国著作权法》第10条；将音乐配入视频画面须取得词曲音画同步授权（Sync License）",
+                )
+            )
+            rights.append(
+                _right_entry(
+                    right_category="录音制作者权与表演者权（邻接权）",
+                    right_holder_role="唱片公司/录音制作者及演唱/演奏表演者",
+                    specific_rights=["录音制品复制权", "信息网络传播权", "母带同步使用授权（Master Use License）"],
+                    legal_or_license_basis="《中华人民共和国著作权法》第39条、第44条、第45条",
+                )
+            )
+            return rights
+        if method == "editing_project_library_assets":
+            rights.append(
+                _right_entry(
+                    right_category="素材库著作权与素材使用许可合同义务",
+                    right_holder_role="素材库运营方（如剪映/CapCut）及各素材原作者、音乐版权方",
+                    specific_rights=["复制权", "信息网络传播权", "商用/非商用与发布平台范围许可核验义务"],
+                    legal_or_license_basis="《中华人民共和国著作权法》第10条；对应素材库的用户协议与素材使用许可协议（商用范围、可发布平台、授权期限）",
+                )
+            )
+            return rights
+        rights.append(
+            _right_entry(
+                right_category="视听作品著作权及跨媒介复合权利（待核验素材）",
+                right_holder_role="视听作品制作者 + 工程引用素材（画面/字幕/解说/音乐/人物）各自权利人",
+                specific_rights=[
+                    "视听作品复制权与信息网络传播权",
+                    "引用素材的摄影/美术/文字著作权与音乐词曲、录音权利",
+                    "人物肖像权",
                 ],
                 legal_or_license_basis="《中华人民共和国著作权法》第10条、第17条及《民法典》第1018-1019条",
             )

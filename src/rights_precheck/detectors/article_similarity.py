@@ -19,7 +19,7 @@ from urllib import request as urllib_request
 
 from .. import __version__
 from ..inventory import scan_inventory
-from ..models import ComponentRecord, UsageContext
+from ..models import ComponentRecord
 from ..search_providers import is_valid_http_url
 from ..snapshot import DEFAULT_USER_AGENT, SnapshotError, fetch_url_snapshot, redact_url_for_report
 from .article_extract import ExtractedArticle, extract_article_document, extract_salient_sentences
@@ -73,6 +73,12 @@ def _shingles(text: str, *, char_k: int = 5) -> set[str]:
     if len(words) >= 3:
         for i in range(0, len(words) - 2):
             result.add("w:" + " ".join(words[i : i + 3]))
+    # Compact alphanumeric 12-grams make similarity resilient to OCR outputs (e.g. PP-OCRv4) that drop inter-word spaces
+    latin_compact = re.sub(r"[^a-z0-9]+", "", text.lower())[:24000]
+    if len(latin_compact) >= 36:
+        step = 2 if len(latin_compact) > 6000 else 1
+        for i in range(0, len(latin_compact) - 11, step):
+            result.add("a:" + latin_compact[i : i + 12])
     if not result:
         compact = re.sub(r"[\s\W_]+", "", text.lower())
         fallback_k = max(char_k, 8)
@@ -421,7 +427,7 @@ class ArticleSimilarityDetector(Detector):
                 ),
                 "network_enabled": bool(network_enabled and self.searxng_url),
             },
-            rules_version="article-sim-2026-12-v7",
+            rules_version="article-sim-2026-12-v8",
         )
 
     def _compute_reference_fingerprint(self) -> str | None:

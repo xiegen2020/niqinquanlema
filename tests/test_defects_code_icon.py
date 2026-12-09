@@ -202,13 +202,13 @@ def test_icon_cdn_recommendations_tailored_for_noun_project_flaticon_and_fontawe
     assert "Noun Project" in noun_recs
     assert "CC-BY-3.0" in noun_recs
     assert "NounPro" in noun_recs
-    assert "--rights-ledger" in noun_recs
+    assert "购买凭证" in noun_recs
 
     flaticon_recs = " ".join(by_source["flaticon-cdn"]["recommendations"])
     assert "Font Awesome" not in flaticon_recs
     assert "Flaticon" in flaticon_recs
     assert "Flaticon Premium" in flaticon_recs
-    assert "--rights-ledger" in flaticon_recs
+    assert "商业订阅授权凭证" in flaticon_recs
 
     fa_recs = " ".join(by_source["fontawesome-free-css"]["recommendations"])
     assert "Font Awesome Free" in fa_recs

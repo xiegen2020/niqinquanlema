@@ -18,6 +18,7 @@ import xml.etree.ElementTree as ET
 import zipfile
 
 from .. import __version__
+from ..commercial_fonts import commercial_catalog_fingerprint, lookup_commercial_font
 from ..inventory import guess_mime, is_safe_child_path, kind_for, sha256_file
 from ..models import ComponentRecord, UsageContext, make_asset_id
 from .base import AvailabilityResult, Detector, RunContext, WorkspaceDetectorResult
@@ -27,9 +28,9 @@ from .office_pdf_extract import (
     extract_pdf_document,
     extract_pptx_document,
     extract_xlsx_document,
+    extract_zip_embedded_fonts,
 )
 from .policy import (
-    classify_license_expression,
     evaluate_expression_usage_restrictions,
     expressions_compatible_for_conflict,
     normalize_license_fields,
@@ -59,7 +60,7 @@ def _read_zip_member_bounded(archive: zipfile.ZipFile, member: str, limit: int) 
 CC_OR_LICENSE_INLINE_RE = re.compile(
     r"(?:\b(CC[- ]BY(?:[- ]NC)?(?:[- ]SA|[- ]ND)?(?:[- ]\d\.\d)?|CC0[- ]1\.0|"
     r"MIT|Apache[- ]2\.0|GPL[- ]\d\.\d(?:-(?:only|or-later))?|AGPL[- ]\d\.\d|"
-    r"BSD-[23]-Clause|All Rights Reserved|Do Not Redistribute)\b|"
+    r"BSD-[23]-Clause|All\s*Rights\s*Reserved|Do\s*Not\s*Redistribute)\b|"
     r"(禁止商业转载|非商业性使用|未经授权禁止商用))",
     re.IGNORECASE,
 )
@@ -96,7 +97,7 @@ def _find_inline_license_expressions(text: str) -> list[str]:
             local_ctx = sanitized[max(0, match.start() - 100) : min(len(sanitized), match.end() + 100)]
             if tok_low == "mit" and not _MIT_LICENSE_CONTEXT_RE.search(local_ctx):
                 continue
-            if tok_low == "all rights reserved":
+            if re.sub(r"\s+", "", tok_low) == "allrightsreserved":
                 before = sanitized[: match.start()].rstrip()
                 after = sanitized[match.end() :].lstrip()
                 is_conceptual_mention = (
@@ -135,12 +136,14 @@ class ExtractedArticle:
     extractor_version: str = __version__
     metadata_tool: str = "builtin"
     authors: list[str] = field(default_factory=list)
+    author_source: str | None = None
     declared_licenses: list[dict[str, Any]] = field(default_factory=list)
     canonical_url: str | None = None
     same_as: list[str] = field(default_factory=list)
     links: list[dict[str, str]] = field(default_factory=list)
     blockquotes: list[dict[str, Any]] = field(default_factory=list)
     embedded_media: list[dict[str, Any]] = field(default_factory=list)
+    embedded_fonts: list[dict[str, Any]] = field(default_factory=list)
     referenced_fonts: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     failed: bool = False
@@ -172,7 +175,9 @@ def _normalize_license_label(raw: str) -> str:
         return "CC0-1.0"
     if lowered.startswith("cc "):
         return cleaned.replace(" ", "-").upper()
-    if lowered == "do not redistribute":
+    if re.sub(r"\s+", "", lowered) == "donotredistribute":
+        return "All Rights Reserved"
+    if re.sub(r"\s+", "", lowered) == "allrightsreserved" and lowered != "all rights reserved":
         return "All Rights Reserved"
     if cleaned == "未经授权禁止商用":
         return "NonCommercial"
@@ -425,7 +430,16 @@ class _HtmlDomInspector(HTMLParser):
             name = (attr_map.get("name") or attr_map.get("property") or "").lower()
             content = attr_map.get("content", "").strip()
             if content:
-                if name in {"author", "article:author", "dc.creator", "dcterms.creator"}:
+                if name in {
+                    "author",
+                    "article:author",
+                    "dc.creator",
+                    "dcterms.creator",
+                    "citation_author",
+                    "bepress_citation_author",
+                    "parsely-author",
+                    "sailthru.author",
+                }:
                     _add_unique(self.authors, content)
                 elif name in {"copyright", "dc.rights", "dcterms.rights", "license", "dcterms.license"}:
                     self.licenses.append({
@@ -922,15 +936,42 @@ def _extract_docx(path: Path, work_dir: Path | None) -> ExtractedArticle:
                             if local_a in {"ascii", "hAnsi", "eastAsia", "cs"} and av and not av.startswith("+"):
                                 _add_unique(result.referenced_fonts, av.strip())
 
+            docx_font_keys_by_rid: dict[str, str] = {}
             if "word/fontTable.xml" in names:
                 ft_bytes = _read_zip_member_bounded(archive, "word/fontTable.xml", 1024 * 1024)
                 total_extracted += len(ft_bytes)
                 ft_root = ET.fromstring(ft_bytes)
                 for elem in ft_root.iter():
-                    if elem.tag.rsplit("}", 1)[-1] == "font":
+                    local_el = elem.tag.rsplit("}", 1)[-1]
+                    if local_el == "font":
                         for ak, av in elem.attrib.items():
                             if ak.rsplit("}", 1)[-1] == "name" and av and not av.startswith("+"):
                                 _add_unique(result.referenced_fonts, av.strip())
+                    elif local_el in {"embedRegular", "embedBold", "embedItalic", "embedBoldItalic"}:
+                        rid_val = ""
+                        fkey_val = ""
+                        for ak, av in elem.attrib.items():
+                            al = ak.rsplit("}", 1)[-1].lower()
+                            if al == "id":
+                                rid_val = av.strip()
+                            elif al == "fontkey":
+                                fkey_val = av.strip()
+                        if rid_val and fkey_val:
+                            docx_font_keys_by_rid[rid_val] = fkey_val
+
+            docx_font_keys_by_member: dict[str, str] = {}
+            if docx_font_keys_by_rid and "word/_rels/fontTable.xml.rels" in names:
+                try:
+                    frels_bytes = _read_zip_member_bounded(archive, "word/_rels/fontTable.xml.rels", 512 * 1024)
+                    frels = ET.fromstring(frels_bytes)
+                    for rel in frels:
+                        rid = rel.attrib.get("Id", "").strip()
+                        tgt = rel.attrib.get("Target", "").strip().lstrip("/")
+                        if rid in docx_font_keys_by_rid and tgt:
+                            member_norm = tgt if tgt.startswith("word/") else f"word/{tgt}"
+                            docx_font_keys_by_member[member_norm] = docx_font_keys_by_rid[rid]
+                except (ET.ParseError, ValueError):
+                    pass
 
             if result.text:
                 for expr in _find_inline_license_expressions(result.text[:6000] + "\n" + result.text[-2000:]):
@@ -999,6 +1040,18 @@ def _extract_docx(path: Path, work_dir: Path | None) -> ExtractedArticle:
                     "mime": mime,
                     "local_extracted_path": extracted_file,
                 })
+
+            emb_fonts, total_extracted = extract_zip_embedded_fonts(
+                archive,
+                names,
+                prefix="word/fonts/",
+                doc_path=path,
+                work_dir=work_dir,
+                subdir_name="docx_fonts",
+                total_extracted=total_extracted,
+                font_keys_by_member=docx_font_keys_by_member,
+            )
+            result.embedded_fonts.extend(emb_fonts)
     except (zipfile.BadZipFile, ET.ParseError, OSError, ValueError) as exc:
         result.failed = True
         result.failure_reason = f"failed to parse DOCX archive: {exc}"
@@ -1072,9 +1125,11 @@ def _dict_to_extracted_article(payload: dict[str, Any]) -> ExtractedArticle:
         extractor_version=str(payload.get("extractor_version") or __version__),
         metadata_tool=str(payload.get("metadata_tool") or "builtin"),
         authors=list(payload.get("authors") or []),
+        author_source=payload.get("author_source"),
         declared_licenses=list(payload.get("declared_licenses") or []),
         links=list(payload.get("links") or []),
         embedded_media=list(payload.get("embedded_media") or []),
+        embedded_fonts=list(payload.get("embedded_fonts") or []),
         referenced_fonts=list(payload.get("referenced_fonts") or []),
         warnings=list(payload.get("warnings") or []),
         failed=bool(payload.get("failed")),
@@ -1129,8 +1184,18 @@ def extract_article_document(
                 for lic in pdf_meta.get("declared_licenses") or []:
                     if not any(d["expression"].lower() == lic["expression"].lower() for d in docling_res.declared_licenses):
                         docling_res.declared_licenses.append(lic)
+                if len(docling_res.text.strip()) < 80 and str(pdf_meta.get("text") or "").strip():
+                    docling_res.text = str(pdf_meta["text"])
+                    for w in pdf_meta.get("warnings") or []:
+                        if w not in docling_res.warnings:
+                            docling_res.warnings.append(w)
+                if not docling_res.authors and pdf_meta.get("authors"):
+                    docling_res.authors.extend(pdf_meta["authors"])
+                    docling_res.author_source = pdf_meta.get("author_source")
                 if not docling_res.embedded_media and pdf_meta.get("embedded_media"):
                     docling_res.embedded_media.extend(pdf_meta["embedded_media"])
+                if not docling_res.embedded_fonts and pdf_meta.get("embedded_fonts"):
+                    docling_res.embedded_fonts.extend(pdf_meta["embedded_fonts"])
                 return docling_res
         return _dict_to_extracted_article(
             extract_pdf_document(
@@ -1189,7 +1254,8 @@ class ArticleInspectionDetector(Detector):
             scope="workspace",
             requires_network=False,
             context_sensitive=False,
-            rules_version="article-rules-2026-12-v9",
+            config={"commercial_catalog_fingerprint": commercial_catalog_fingerprint()},
+            rules_version="article-rules-2026-12-v11",
         )
 
     def check_available(self) -> AvailabilityResult:
@@ -1360,6 +1426,50 @@ class ArticleInspectionDetector(Detector):
                     "coverage": "out_of_scope",
                 })
 
+            # 1b. Emit extracted embedded font binaries (PDF /FontFile2|/FontFile3, DOCX word/fonts, PPTX ppt/fonts)
+            # into unified inventory with kind="font" so downstream font_inspect verifies SFNT name tables & SHA-256!
+            for f_idx, emb_font in enumerate(extracted.embedded_fonts):
+                f_local = emb_font.get("local_extracted_path")
+                f_cid = emb_font.get("sha256")
+                if not f_local or not f_cid:
+                    continue
+                f_cpath = emb_font.get("container_path") or f"embedded_font[{f_idx}]"
+                f_child_path = f"{asset.path}#{f_cpath}"
+                f_child_id = make_asset_id(f_child_path, f_cpath, f_cid)
+                derived_assets.append({
+                    "asset_id": f_child_id,
+                    "content_id": f_cid,
+                    "kind": "font",
+                    "path": f_child_path,
+                    "source_path": asset.path,
+                    "source_url": None,
+                    "container_path": f_cpath,
+                    "parent_asset_id": asset.asset_id,
+                    "mime": emb_font.get("mime") or "font/ttf",
+                    "size": int(emb_font.get("size", 0)),
+                    "metadata": {
+                        "local_extracted_path": f_local,
+                        "embedded_in_document": True,
+                        "font_name": emb_font.get("font_name"),
+                        "base_font": emb_font.get("base_font"),
+                        "page_num": emb_font.get("page_num"),
+                        "pdf_object_ref": emb_font.get("pdf_object_ref"),
+                        "pdf_stream_key": emb_font.get("pdf_stream_key"),
+                        "pdf_font_subtype": emb_font.get("pdf_font_subtype"),
+                        "subset_embedded": bool(emb_font.get("subset_embedded")),
+                        "deobfuscated_odttf": bool(emb_font.get("deobfuscated_odttf")),
+                        "eot_unwrapped": bool(emb_font.get("eot_unwrapped")),
+                        "eot_compressed": bool(emb_font.get("eot_compressed")),
+                    },
+                    "extraction": {
+                        "tool": extracted.extractor_tool,
+                        "version": extracted.extractor_version,
+                        "parameters": {"embedded_font_binary": True},
+                        "warnings": [],
+                    },
+                    "coverage": "out_of_scope",
+                })
+
             if extracted.embedded_media:
                 media_licenses = [
                     {
@@ -1387,24 +1497,65 @@ class ArticleInspectionDetector(Detector):
                     "recommendations": ["核实每张配图与音视频的独立来源与授权凭证；后续可交由图片/音频/视频检测器进一步核验"],
                 })
 
-            if extracted.referenced_fonts:
-                comm_fonts, other_fonts = classify_document_fonts(extracted.referenced_fonts)
+            if extracted.referenced_fonts or extracted.embedded_fonts:
+                all_ref_names = list(extracted.referenced_fonts)
+                for ef in extracted.embedded_fonts:
+                    ef_name = str(ef.get("base_font") or ef.get("font_name") or "").strip()
+                    if ef_name and ef_name not in all_ref_names:
+                        all_ref_names.append(ef_name)
+                comm_fonts, other_fonts = classify_document_fonts(all_ref_names)
+                emb_refs = [
+                    {
+                        k: v
+                        for k, v in (
+                            ("font_name", ef.get("font_name")),
+                            ("base_font", ef.get("base_font")),
+                            ("page_num", ef.get("page_num")),
+                            ("pdf_object_ref", ef.get("pdf_object_ref")),
+                            ("pdf_stream_key", ef.get("pdf_stream_key")),
+                            ("container_path", ef.get("container_path")),
+                            ("subset_embedded", ef.get("subset_embedded")),
+                        )
+                        if v is not None
+                    }
+                    for ef in extracted.embedded_fonts[:30]
+                ]
+                font_ev: dict[str, Any] = {
+                    "commercial_risk_fonts": comm_fonts[:30],
+                    "commercial_catalog_matches": [
+                        match for name in comm_fonts[:30] if (match := lookup_commercial_font(name))
+                    ],
+                    "other_fonts": other_fonts[:30],
+                    "total_referenced_fonts": len(comm_fonts) + len(other_fonts),
+                    "embedded_font_binary_count": len(extracted.embedded_fonts),
+                    **({"embedded_font_refs": emb_refs} if emb_refs else {}),
+                }
                 if comm_fonts:
                     findings_by_asset.setdefault(asset.asset_id, []).append({
                         "method": "document_embedded_font_reference",
                         "status": "needs_information",
                         "risk": "medium",
                         "_skip_policy": True,
-                        "evidence": {
-                            "commercial_risk_fonts": comm_fonts[:30],
-                            "other_fonts": other_fonts[:30],
-                            "total_referenced_fonts": len(comm_fonts) + len(other_fonts),
-                        },
+                        "evidence": font_ev,
                         "missing_evidence": [
                             f"文档内引用或嵌入了疑似商业/系统受限字库（{', '.join(comm_fonts[:8])}），对外商用分发须确认对应字库商业授权"
                         ],
                         "recommendations": [
                             "核实文档所引用商业字体的正式商业授权，或将文档正文与母版统一替换为已审核开放字体（如 Noto Sans CJK / 思源黑体 / SIL OFL 1.1 字体）"
+                        ],
+                    })
+                else:
+                    findings_by_asset.setdefault(asset.asset_id, []).append({
+                        "method": "document_embedded_font_reference",
+                        "status": "needs_information",
+                        "risk": "low",
+                        "_skip_policy": True,
+                        "evidence": font_ev,
+                        "missing_evidence": [
+                            f"文档共引用 {len(other_fonts)} 种字体（未命中常见商业字库黑名单，其中提取内嵌字体二进制 {len(extracted.embedded_fonts)} 个），对外商用仍需核实来源许可"
+                        ],
+                        "recommendations": [
+                            "结合下游 font_inspect 对提取的内嵌字体二进制核查实际许可来源，或替换为已核验白名单开放字体"
                         ],
                     })
 
@@ -1459,6 +1610,9 @@ class ArticleInspectionDetector(Detector):
                         "license_conflict": has_conflict,
                         "extractor_tool": extracted.extractor_tool,
                         "metadata_tool": extracted.metadata_tool,
+                        "authors": extracted.authors,
+                        "author_source": extracted.author_source or ("metadata" if extracted.authors else None),
+                        "author_extraction_status": "extracted" if extracted.authors else "not_found",
                         "salient_sentences": salient[:5],
                     },
                     "coverage": {
@@ -1492,6 +1646,8 @@ class ArticleInspectionDetector(Detector):
                         "raw_score": None,
                         "calibrated_confidence": None,
                         "authors": extracted.authors,
+                        "author_source": extracted.author_source or ("metadata" if extracted.authors else None),
+                        "author_extraction_status": "extracted" if extracted.authors else "not_found",
                         "citation_status": "attribution_without_license" if extracted.authors else "no_declaration_found",
                         "salient_sentences": salient[:5],
                     },

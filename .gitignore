@@ -6,3 +6,4 @@ dist/
 *.egg-info/
 rights-precheck-output/
 .rights-precheck-validation/
+.zcode/

@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 import tomllib
 from typing import Any
+import xml.etree.ElementTree as ET
 
 from ..inventory import is_license_artifact, is_safe_child_path
 from ..models import UsageContext
@@ -21,6 +22,11 @@ LOCKFILE_FILENAMES = frozenset({
     "uv.lock",
     "poetry.lock",
     "composer.lock",
+    "gradle.lockfile",
+    "verification-metadata.xml",
+    "packages.lock.json",
+    "package.resolved",
+    "podfile.lock",
 })
 
 _PNPM_PKG_KEY_RE = re.compile(r"^\s{2,4}['\"]?/?(@?[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)?)@([0-9A-Za-z.+_-]+)(?:\([^)]*\))?['\"]?:\s*$")
@@ -265,11 +271,29 @@ def _build_local_cargo_workspace_map(lock_dir: Path, input_root: Path | None) ->
                     workspace_lic = ws_pkg["license"].strip()
                 if isinstance(ws_pkg.get("version"), str) and ws_pkg["version"].strip():
                     workspace_ver = ws_pkg["version"].strip()
+                seen_tomls: set[Path] = {root_toml.resolve()}
                 for member_pat in ((rdata.get("workspace") or {}).get("members") or []):
-                    if isinstance(member_pat, str) and member_pat.strip():
-                        for m_dir in sorted(lock_dir.glob(member_pat.strip()))[:80]:
-                            mtoml = m_dir / "Cargo.toml"
-                            if mtoml.is_file() and (input_root is None or is_safe_child_path(mtoml, input_root)):
+                    if not isinstance(member_pat, str):
+                        continue
+                    pat = member_pat.strip().replace("\\", "/")
+                    while pat.startswith("./"):
+                        pat = pat[2:]
+                    pat = pat.rstrip("/")
+                    if not pat or pat == ".":
+                        matched_dirs = [lock_dir]
+                    elif pat.startswith("/") or ".." in Path(pat).parts or (len(pat) >= 2 and pat[1] == ":"):
+                        continue
+                    else:
+                        try:
+                            matched_dirs = sorted(lock_dir.glob(pat))[:80]
+                        except (IndexError, ValueError, OSError, NotImplementedError):
+                            continue
+                    for m_dir in matched_dirs:
+                        mtoml = m_dir / "Cargo.toml"
+                        if mtoml.is_file() and (input_root is None or is_safe_child_path(mtoml, input_root)):
+                            resolved_m = mtoml.resolve()
+                            if resolved_m not in seen_tomls:
+                                seen_tomls.add(resolved_m)
                                 candidate_tomls.append(mtoml)
             except tomllib.TOMLDecodeError:
                 pass
@@ -624,8 +648,362 @@ def _parse_composer_lock(path: Path) -> dict[str, Any]:
     return {"ecosystem": "composer", "packages": packages}
 
 
+def _normalize_pom_or_nuspec_license(raw: str | None) -> str | None:
+    if not raw or not raw.strip():
+        return None
+    s = raw.strip()
+    low = s.lower()
+    if "apache" in low and ("2.0" in low or "version 2" in low):
+        return "Apache-2.0"
+    if "mit license" in low or low == "mit" or "opensource.org/licenses/mit" in low:
+        return "MIT"
+    if "bsd" in low and ("3-clause" in low or "new bsd" in low or "revised bsd" in low or "bsd-3" in low):
+        return "BSD-3-Clause"
+    if "bsd" in low and ("2-clause" in low or "simplified" in low or "bsd-2" in low):
+        return "BSD-2-Clause"
+    if ("agpl" in low or "affero" in low) and "3" in low:
+        return "AGPL-3.0-only"
+    if ("lgpl" in low or "lesser general public" in low or "library general public" in low) and "2.1" in low:
+        return "LGPL-2.1-only"
+    if ("lgpl" in low or "lesser general public" in low or "library general public" in low) and "3" in low:
+        return "LGPL-3.0-only"
+    if ("lgpl" in low or "lesser general public" in low or "library general public" in low) and "2" in low:
+        return "LGPL-2.0-only"
+    if ("gpl" in low or "general public license" in low) and "3" in low:
+        return "GPL-3.0-only"
+    if ("gpl" in low or "general public license" in low) and "2" in low:
+        return "GPL-2.0-only"
+    if ("epl" in low or "eclipse public license" in low) and ("2.0" in low or "v2" in low):
+        return "EPL-2.0"
+    if ("epl" in low or "eclipse public license" in low) and ("1.0" in low or "v1" in low):
+        return "EPL-1.0"
+    if ("mpl" in low or "mozilla public license" in low) and ("2.0" in low or "v2" in low):
+        return "MPL-2.0"
+    if ("cddl" in low or "common development and distribution" in low) and "1.1" in low:
+        return "CDDL-1.1"
+    if ("cddl" in low or "common development and distribution" in low) and "1.0" in low:
+        return "CDDL-1.0"
+    if "business source license" in low or "busl" in low:
+        return "BUSL-1.1"
+    if "server side public license" in low or "sspl" in low:
+        return "SSPL-1.0"
+    if "isc" in low:
+        return "ISC"
+    if "unlicense" in low:
+        return "Unlicense"
+    return s
+
+
+def _lookup_local_maven_pom_license(
+    lock_dir: Path,
+    group_id: str,
+    artifact_id: str,
+    version: str,
+    input_root: Path | None,
+) -> tuple[str | None, str | None]:
+    """Check strictly workspace-local vendor/maven or .m2/repository POM for license declarations."""
+    rel_group = Path(*group_id.split("."))
+    for base in (lock_dir / "vendor" / "maven", lock_dir / ".m2" / "repository", lock_dir / "maven-repo"):
+        pom = base / rel_group / artifact_id / version / f"{artifact_id}-{version}.pom"
+        if not pom.is_file():
+            continue
+        if input_root is not None and not is_safe_child_path(pom, input_root):
+            continue
+        raw = _read_bounded_text(pom, limit=256 * 1024)
+        if not raw:
+            continue
+        try:
+            root = ET.fromstring(raw)
+        except ET.ParseError:
+            continue
+        lics: list[str] = []
+        for elem in root.iter():
+            if elem.tag.rsplit("}", 1)[-1] == "license":
+                name_el = next((c for c in elem if c.tag.rsplit("}", 1)[-1] == "name"), None)
+                url_el = next((c for c in elem if c.tag.rsplit("}", 1)[-1] == "url"), None)
+                val = _normalize_pom_or_nuspec_license((name_el.text if name_el is not None else None) or (url_el.text if url_el is not None else None))
+                if val and val not in lics:
+                    lics.append(val)
+        if lics:
+            return " OR ".join(lics), f"local_maven_pom:{pom.name}"
+    return None, None
+
+
+def _parse_gradle_lockfile(path: Path, input_root: Path | None) -> dict[str, Any]:
+    raw = _read_bounded_text(path)
+    if raw is None:
+        return {"ecosystem": "gradle", "parse_error": "unable to read gradle.lockfile"}
+    packages: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    truncated = False
+    for line in raw.splitlines():
+        s = line.strip()
+        if not s or s.startswith("#") or s.startswith("empty="):
+            continue
+        coord_part, _sep, cfg_part = s.partition("=")
+        parts = coord_part.strip().split(":")
+        if len(parts) < 3:
+            continue
+        group_id, artifact_id, version = parts[0].strip(), parts[1].strip(), parts[2].strip()
+        if not group_id or not artifact_id or not version:
+            continue
+        name = f"{group_id}:{artifact_id}"
+        if (name, version) in seen:
+            continue
+        if len(packages) >= MAX_LOCKFILE_PACKAGES:
+            truncated = True
+            continue
+        seen.add((name, version))
+        cfgs = [c.strip() for c in cfg_part.split(",") if c.strip()]
+        is_dev = bool(cfgs) and all("test" in c.lower() for c in cfgs)
+        lic, resolved_from = _lookup_local_maven_pom_license(path.parent, group_id, artifact_id, version, input_root)
+        packages.append({
+            "name": name,
+            "version": version,
+            "ecosystem": "gradle",
+            "license": lic,
+            "resolved_from": resolved_from or "unresolved",
+            "dev": is_dev,
+        })
+    return {"ecosystem": "gradle", "packages": packages, "packages_truncated": truncated}
+
+
+def _parse_gradle_verification_metadata(path: Path, input_root: Path | None) -> dict[str, Any]:
+    raw = _read_bounded_text(path)
+    if raw is None:
+        return {"ecosystem": "gradle", "parse_error": "unable to read verification-metadata.xml"}
+    try:
+        root = ET.fromstring(raw)
+    except ET.ParseError as exc:
+        return {"ecosystem": "gradle", "parse_error": f"invalid XML: {exc}"}
+    packages: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    truncated = False
+    for elem in root.iter():
+        if elem.tag.rsplit("}", 1)[-1] != "component":
+            continue
+        group_id = (elem.attrib.get("group") or "").strip()
+        artifact_id = (elem.attrib.get("name") or "").strip()
+        version = (elem.attrib.get("version") or "").strip()
+        if not group_id or not artifact_id or not version:
+            continue
+        name = f"{group_id}:{artifact_id}"
+        if (name, version) in seen:
+            continue
+        if len(packages) >= MAX_LOCKFILE_PACKAGES:
+            truncated = True
+            continue
+        seen.add((name, version))
+        lic, resolved_from = _lookup_local_maven_pom_license(path.parent.parent, group_id, artifact_id, version, input_root)
+        packages.append({
+            "name": name,
+            "version": version,
+            "ecosystem": "gradle",
+            "license": lic,
+            "resolved_from": resolved_from or "unresolved",
+        })
+    return {"ecosystem": "gradle", "packages": packages, "packages_truncated": truncated}
+
+
+def _lookup_local_nuget_license(lock_dir: Path, pkg_name: str, version: str | None, input_root: Path | None) -> tuple[str | None, str | None]:
+    """Inspect strictly workspace-local NuGet packages/ cache (.nuspec + LICENSE) for exact version."""
+    if not version:
+        return None, None
+    low_name = pkg_name.lower()
+    cand_dirs = [
+        lock_dir / "packages" / low_name / version.lower(),
+        lock_dir / "packages" / f"{pkg_name}.{version}",
+        lock_dir / ".nuget" / "packages" / low_name / version.lower(),
+    ]
+    for pdir in cand_dirs:
+        if not pdir.is_dir():
+            continue
+        if input_root is not None and not is_safe_child_path(pdir, input_root):
+            continue
+        for nuspec in sorted(pdir.glob("*.nuspec")):
+            raw = _read_bounded_text(nuspec, limit=256 * 1024)
+            if not raw:
+                continue
+            try:
+                root = ET.fromstring(raw)
+            except ET.ParseError:
+                continue
+            for elem in root.iter():
+                local = elem.tag.rsplit("}", 1)[-1].lower()
+                if local == "license" and elem.attrib.get("type", "").lower() == "expression" and (elem.text or "").strip():
+                    return elem.text.strip(), f"local_nuget:{nuspec.name}"
+                if local == "licenseurl" and (elem.text or "").strip():
+                    norm = _normalize_pom_or_nuspec_license(elem.text)
+                    if norm:
+                        return norm, f"local_nuget:{nuspec.name}"
+        hint, fname = _guess_license_from_dir(pdir, input_root)
+        if hint:
+            return hint, f"local_nuget:{fname}"
+    return None, None
+
+
+def _parse_nuget_packages_lock(path: Path, input_root: Path | None) -> dict[str, Any]:
+    raw = _read_bounded_text(path)
+    if raw is None:
+        return {"ecosystem": "nuget", "parse_error": "unable to read packages.lock.json"}
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        return {"ecosystem": "nuget", "parse_error": str(exc)}
+    if not isinstance(data, dict):
+        return {"ecosystem": "nuget", "parse_error": "root must be JSON object"}
+    deps_by_tfm = data.get("dependencies")
+    if not isinstance(deps_by_tfm, dict):
+        return {"ecosystem": "nuget", "packages": []}
+    packages: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    truncated = False
+    for tfm_deps in deps_by_tfm.values():
+        if not isinstance(tfm_deps, dict):
+            continue
+        for pkg_name, entry in tfm_deps.items():
+            if not isinstance(entry, dict):
+                continue
+            dep_type = str(entry.get("type") or "").strip().lower()
+            if dep_type == "project":
+                continue
+            version = str(entry.get("resolved") or entry.get("requested") or "").strip() or None
+            key = (pkg_name.lower(), version or "")
+            if key in seen:
+                continue
+            if len(packages) >= MAX_LOCKFILE_PACKAGES:
+                truncated = True
+                continue
+            seen.add(key)
+            lic, resolved_from = _lookup_local_nuget_license(path.parent, pkg_name, version, input_root)
+            packages.append({
+                "name": pkg_name,
+                "version": version,
+                "ecosystem": "nuget",
+                "license": lic,
+                "resolved_from": resolved_from or "unresolved",
+            })
+    return {"ecosystem": "nuget", "packages": packages, "packages_truncated": truncated}
+
+
+def _parse_swift_package_resolved(path: Path, input_root: Path | None) -> dict[str, Any]:
+    raw = _read_bounded_text(path)
+    if raw is None:
+        return {"ecosystem": "swift", "parse_error": "unable to read Package.resolved"}
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        return {"ecosystem": "swift", "parse_error": str(exc)}
+    if not isinstance(data, dict):
+        return {"ecosystem": "swift", "parse_error": "root must be JSON object"}
+    pins = data.get("pins")
+    if not isinstance(pins, list) and isinstance(data.get("object"), dict):
+        pins = data["object"].get("pins")
+    if not isinstance(pins, list):
+        return {"ecosystem": "swift", "packages": []}
+    packages: list[dict[str, Any]] = []
+    truncated = False
+    for pin in pins:
+        if not isinstance(pin, dict):
+            continue
+        if len(packages) >= MAX_LOCKFILE_PACKAGES:
+            truncated = True
+            break
+        identity = str(pin.get("identity") or pin.get("package") or "").strip()
+        if not identity:
+            continue
+        state = pin.get("state") if isinstance(pin.get("state"), dict) else {}
+        version = str(state.get("version") or state.get("revision") or "").strip() or None
+        lic: str | None = None
+        resolved_from = "unresolved"
+        for base in (path.parent / ".build" / "checkouts", path.parent / "Packages"):
+            for cand_name in (identity, identity.lower()):
+                hint, fname = _guess_license_from_dir(base / cand_name, input_root)
+                if hint:
+                    lic = hint
+                    resolved_from = f"local_swift_checkout:{fname}"
+                    break
+            if lic:
+                break
+        packages.append({
+            "name": identity,
+            "version": version,
+            "ecosystem": "swift",
+            "license": lic,
+            "resolved_from": resolved_from,
+        })
+    return {"ecosystem": "swift", "packages": packages, "packages_truncated": truncated}
+
+
+_PODFILE_LOCK_POD_RE = re.compile(r"^\s{2}-\s+['\"]?([^'\"(\s]+)(?:\s+\(([^)]+)\))?['\"]?\s*:?\s*$")
+
+
+def _lookup_local_pod_license(lock_dir: Path, pod_name: str, input_root: Path | None) -> tuple[str | None, str | None]:
+    root_pod = pod_name.split("/", 1)[0].strip()
+    pods_dir = lock_dir / "Pods"
+    if not pods_dir.is_dir():
+        return None, None
+    if input_root is not None and not is_safe_child_path(pods_dir, input_root):
+        return None, None
+    podspec = pods_dir / "Local Podspecs" / f"{root_pod}.podspec.json"
+    if podspec.is_file() and (input_root is None or is_safe_child_path(podspec, input_root)):
+        raw = _read_bounded_text(podspec, limit=256 * 1024)
+        if raw:
+            try:
+                ps = json.loads(raw)
+                if isinstance(ps, dict):
+                    lic = _normalize_npm_license(ps.get("license"))
+                    if lic:
+                        return lic, f"local_podspec:{podspec.name}"
+            except json.JSONDecodeError:
+                pass
+    hint, fname = _guess_license_from_dir(pods_dir / root_pod, input_root)
+    if hint:
+        return hint, f"local_pods:{fname}"
+    return None, None
+
+
+def _parse_podfile_lock(path: Path, input_root: Path | None) -> dict[str, Any]:
+    raw = _read_bounded_text(path)
+    if raw is None:
+        return {"ecosystem": "cocoapods", "parse_error": "unable to read Podfile.lock"}
+    packages: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    in_pods = False
+    truncated = False
+    for line in raw.splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        if not line[0].isspace():
+            in_pods = line.strip() == "PODS:"
+            continue
+        if not in_pods:
+            continue
+        m = _PODFILE_LOCK_POD_RE.match(line)
+        if not m:
+            continue
+        pod_name = m.group(1).strip()
+        version = (m.group(2) or "").strip() or None
+        key = (pod_name.lower(), version or "")
+        if key in seen:
+            continue
+        if len(packages) >= MAX_LOCKFILE_PACKAGES:
+            truncated = True
+            continue
+        seen.add(key)
+        lic, resolved_from = _lookup_local_pod_license(path.parent, pod_name, input_root)
+        packages.append({
+            "name": pod_name,
+            "version": version,
+            "ecosystem": "cocoapods",
+            "license": lic,
+            "resolved_from": resolved_from or "unresolved",
+        })
+    return {"ecosystem": "cocoapods", "packages": packages, "packages_truncated": truncated}
+
+
 def inspect_lockfile(path: Path, input_root: Path | None = None) -> dict[str, Any]:
-    """Offline transitive dependency parser for npm/pnpm/Cargo/Go/uv/Poetry/Composer lockfiles."""
+    """Offline transitive dependency parser for npm/pnpm/Cargo/Go/uv/Poetry/Composer/Gradle/NuGet/Swift/CocoaPods lockfiles."""
     lower_name = path.name.lower()
     if lower_name == "package-lock.json":
         parsed = _parse_package_lock(path, input_root)
@@ -639,6 +1017,16 @@ def inspect_lockfile(path: Path, input_root: Path | None = None) -> dict[str, An
         parsed = _parse_python_toml_lock(path, "uv" if lower_name == "uv.lock" else "poetry", input_root)
     elif lower_name == "composer.lock":
         parsed = _parse_composer_lock(path)
+    elif lower_name == "gradle.lockfile":
+        parsed = _parse_gradle_lockfile(path, input_root)
+    elif lower_name == "verification-metadata.xml":
+        parsed = _parse_gradle_verification_metadata(path, input_root)
+    elif lower_name == "packages.lock.json":
+        parsed = _parse_nuget_packages_lock(path, input_root)
+    elif lower_name == "package.resolved":
+        parsed = _parse_swift_package_resolved(path, input_root)
+    elif lower_name == "podfile.lock":
+        parsed = _parse_podfile_lock(path, input_root)
     else:
         return {}
 
