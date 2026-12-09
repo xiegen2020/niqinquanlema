@@ -37,29 +37,48 @@ from rights_precheck.ledger import RightsLedger
 from rights_precheck.models import UsageContext
 
 
+def _find_test_cjk_font() -> Path | None:
+    candidates = [
+        Path("C:/Windows/Fonts/msyh.ttc"),
+        Path("C:/Windows/Fonts/simhei.ttf"),
+        Path("C:/Windows/Fonts/simsun.ttc"),
+        Path("C:/Windows/Fonts/NotoSansSC-VF.ttf"),
+        Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
+        Path("/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc"),
+        Path("/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc"),
+        Path("/System/Library/Fonts/PingFang.ttc"),
+    ]
+    for fp in candidates:
+        if fp.is_file():
+            return fp
+    return None
+
+
 def _load_test_font(size: int = 36, *, prefer_cjk: bool = False) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
-    candidates = (
-        [
-            Path("C:/Windows/Fonts/msyh.ttc"),
-            Path("C:/Windows/Fonts/simhei.ttf"),
-            Path("C:/Windows/Fonts/simsun.ttc"),
-            Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
-        ]
-        if prefer_cjk
-        else [
-            Path("C:/Windows/Fonts/arialbd.ttf"),
-            Path("C:/Windows/Fonts/arial.ttf"),
-            Path("C:/Windows/Fonts/DejaVuSans.ttf"),
-            Path("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"),
-        ]
-    )
+    candidates: list[Path] = []
+    if prefer_cjk:
+        cjk = _find_test_cjk_font()
+        if cjk is not None:
+            candidates.append(cjk)
+    candidates.extend([
+        Path("C:/Windows/Fonts/arialbd.ttf"),
+        Path("C:/Windows/Fonts/arial.ttf"),
+        Path("C:/Windows/Fonts/DejaVuSans.ttf"),
+        Path("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"),
+        Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+        Path("/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf"),
+        Path("/System/Library/Fonts/Supplemental/Arial.ttf"),
+    ])
     for fp in candidates:
         if fp.is_file():
             try:
                 return ImageFont.truetype(str(fp), size)
             except Exception:
                 continue
-    return ImageFont.load_default()
+    try:
+        return ImageFont.load_default(size=size)
+    except TypeError:
+        return ImageFont.load_default()
 
 
 def _make_textured_photo(width: int = 640, height: int = 420) -> Image.Image:
@@ -1064,30 +1083,40 @@ assert rc == 0, f"unexpected rc={{rc}}"
 
 
 def test_v030_extended_platform_proof_and_custom_tiled_watermarks(tmp_path: Path) -> None:
+    from rights_precheck.detectors.watermark_inspect import _match_watermarks_in_boxes
+
     media = tmp_path / "wm_extended"
     media.mkdir()
     base = _make_textured_photo(700, 460)
+    has_cjk = _find_test_cjk_font() is not None
 
-    # 8a. Xiaohongshu explicit ID watermark
+    # 8a. Xiaohongshu explicit ID watermark (CJK or Latin RED ID on CJK-less CI hosts)
     xhs_img = base.copy()
     d_xhs = ImageDraw.Draw(xhs_img)
-    d_xhs.text((400, 405), "小红书号：95278811", font=_load_test_font(26, prefer_cjk=True), fill=(255, 255, 255))
+    xhs_text = "小红书号：95278811" if has_cjk else "RED ID: 95278811"
+    d_xhs.text((400, 405), xhs_text, font=_load_test_font(26, prefer_cjk=has_cjk), fill=(255, 255, 255))
     xhs_img.save(media / "xhs_repost.png", format="PNG")
 
-    # 8b. Douyin corner badge in bottom-right corner
+    # 8b. Douyin / TikTok corner badge in bottom-right corner
     dy_img = base.copy()
     d_dy = ImageDraw.Draw(dy_img)
-    d_dy.text((575, 402), "抖音", font=_load_test_font(32, prefer_cjk=True), fill=(255, 255, 255))
+    dy_text = "抖音" if has_cjk else "TikTok"
+    dy_x = 575 if has_cjk else 545
+    d_dy.text((dy_x, 402), dy_text, font=_load_test_font(32, prefer_cjk=has_cjk), fill=(255, 255, 255))
     dy_img.save(media / "douyin_corner.png", format="PNG")
 
     # 8c. Explicit anti-theft / proof phrase
     proof_img = base.copy()
     d_pr = ImageDraw.Draw(proof_img)
-    d_pr.text((150, 195), "盗图必究 仅供预览", font=_load_test_font(42, prefer_cjk=True), fill=(255, 240, 240))
+    proof_text = "盗图必究 仅供预览" if has_cjk else "DO NOT COPY - PROOF ONLY"
+    proof_x = 150 if has_cjk else 85
+    proof_size = 42 if has_cjk else 34
+    d_pr.text((proof_x, 195), proof_text, font=_load_test_font(proof_size, prefer_cjk=has_cjk), fill=(255, 240, 240))
     proof_img.save(media / "proof_notice.png", format="PNG")
 
     # 8d. Custom photographer diagonal tiled watermark (NOT in stock agency dict!)
-    _stamp_watermark(base, "@张三摄影", angle=35.0, opacity=135, font_size=34, prefer_cjk=True).save(
+    diag_text = "@张三摄影" if has_cjk else "@AcmePhoto"
+    _stamp_watermark(base, diag_text, angle=35.0, opacity=135, font_size=34, prefer_cjk=has_cjk).save(
         media / "custom_diag_photographer.png", format="PNG"
     )
 
@@ -1100,12 +1129,31 @@ def test_v030_extended_platform_proof_and_custom_tiled_watermarks(tmp_path: Path
             d_hg.text((xx, yy), "© AcmeStudio", font=f_hg, fill=(245, 245, 245))
     hgrid.save(media / "custom_horiz_studio.png", format="PNG")
 
-    # 8f. Negative control 1: Article/UI screenshot mentioning 小红书 & 抖音 in CENTER prose + single "Preview" button
+    # 8f. Negative control 1: Article/UI screenshot mentioning platform names in CENTER prose + single "Preview" button
     prose_ui = Image.new("RGB", (720, 480), (248, 250, 252))
     d_ui = ImageDraw.Draw(prose_ui)
-    d_ui.text((160, 210), "抖音与小红书营销数据复盘报告", font=_load_test_font(28, prefer_cjk=True), fill=(20, 25, 35))
+    prose_text = "抖音与小红书营销数据复盘报告" if has_cjk else "TikTok and social marketing review report"
+    d_ui.text((120, 210), prose_text, font=_load_test_font(26, prefer_cjk=has_cjk), fill=(20, 25, 35))
     d_ui.text((310, 280), "Preview", font=_load_test_font(24, prefer_cjk=False), fill=(40, 90, 200))
     prose_ui.save(media / "clean_prose_ui.png", format="PNG")
+
+    # Always assert deterministic CJK watermark rules regardless of runner system fonts
+    cjk_xhs = _match_watermarks_in_boxes(
+        [{"text": "小红书号：95278811", "conf": 0.96, "cx": 0.72, "cy": 0.90}], angle=0
+    )
+    assert any(h["watermark_category"] == "platform_repost" and h["agency_id"] == "platform_xiaohongshu" for h in cjk_xhs)
+    cjk_dy = _match_watermarks_in_boxes(
+        [{"text": "抖音", "conf": 0.95, "cx": 0.88, "cy": 0.92}], angle=0
+    )
+    assert any(h["watermark_category"] == "platform_repost" and h["agency_id"] == "platform_douyin" for h in cjk_dy)
+    cjk_proof = _match_watermarks_in_boxes(
+        [{"text": "盗图必究 仅供预览", "conf": 0.95, "cx": 0.50, "cy": 0.45}], angle=0
+    )
+    assert any(h["watermark_category"] == "generic_proof_or_tiled" for h in cjk_proof)
+    cjk_prose_neg = _match_watermarks_in_boxes(
+        [{"text": "抖音与小红书营销数据复盘报告", "conf": 0.96, "cx": 0.50, "cy": 0.48}], angle=0
+    )
+    assert cjk_prose_neg == []
 
     # 8g. Negative control 2: Plain repeated horizontal table label without attribution/copyright markers
     tbl = Image.new("RGB", (720, 480), (255, 255, 255))
